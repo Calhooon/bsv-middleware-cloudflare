@@ -1597,7 +1597,7 @@ fn the_default_payment_bytes_limit_is_one_mebibyte_and_the_cores() {
 /// satoshi short of the quote, so the URL doors are answered before any root
 /// is asked), and the lookup doors verify it at the quote.
 #[tokio::test]
-async fn a_payment_of_exactly_the_limit_is_read_as_before_at_every_adapter_door() {
+async fn a_payment_of_exactly_the_limit_is_read_to_its_output_at_every_adapter_door() {
     use bsv_middleware_cloudflare::PaymentVerifyError;
     let mut p = padded(LIMIT);
     p.required += 1;
