@@ -2011,7 +2011,7 @@ mod tests {
         #[test]
         fn the_size_is_read_from_the_base64_length() {
             use base64::Engine;
-            for len in [0, 1, 2, 3, 4, 5, 1000, 1_048_576, 1_048_577] {
+            for len in [0, 1, 2, 3, 4, 5, 1000, 614_400, 614_401] {
                 let text = base64::engine::general_purpose::STANDARD.encode(vec![7u8; len]);
                 assert_eq!(base64_decoded_len(&text), len, "{len}");
             }
@@ -2019,16 +2019,16 @@ mod tests {
 
         #[test]
         fn the_413_body_names_the_code_the_budget_and_the_size() {
-            let body = size_decline_body(Some(1_048_577), 1_048_576);
+            let body = size_decline_body(Some(614_401), 614_400);
             assert_eq!(body["code"], "ERR_PAYMENT_SIZE");
-            assert_eq!(body["budget"], 1_048_576);
-            assert_eq!(body["size"], 1_048_577);
+            assert_eq!(body["budget"], 614_400);
+            assert_eq!(body["size"], 614_401);
             assert_eq!(
                 body["description"],
-                "Not judged: this payment is 1048577 bytes, and this host reads at most 1048576 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+                "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
             );
             assert_eq!(body.as_object().unwrap().len(), 4, "{body}");
-            let body = size_decline_body(None, 1_048_576);
+            let body = size_decline_body(None, 614_400);
             assert!(body.get("size").is_none(), "{body}");
             assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
         }

@@ -239,8 +239,8 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 }
 
 /// The most a door reads of a payment, in bytes, unless the host names
-/// another figure: 1,048,576 (one mebibyte) of the payment itself, the BEEF
-/// or transaction as bytes, whatever encoding carried it.
+/// another figure: 614,400 (600 KiB) of the payment itself, the BEEF or
+/// transaction as bytes, whatever encoding carried it.
 ///
 /// A door that takes a payment's bytes from outside reads at most this many
 /// of them, and refuses a longer payment BEFORE it parses or verifies any of
@@ -250,15 +250,17 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 /// any reader is built; a door that takes a source counts the bytes as it
 /// pulls them, stops pulling once it holds one byte past the figure, and
 /// hands no reader and no tap a byte of a payment past it. A Worker's
-/// isolate is memory-limited, and a door bounds what it reads; an ordinary
-/// payment is a few kilobytes. The bound is this host's, not a rule of the
+/// isolate is memory-limited, and a door bounds what it reads. An ordinary
+/// payment is a few kilobytes (in 727 real payments the median was 5.4 KB
+/// and the largest 434 KB); a host that must read a larger payment names
+/// its figure. The bound is this host's, not a rule of the
 /// chain, and the answer is no verdict on the payment.
 ///
 /// The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
 ///
 /// Every verifying function of this crate applies it; a host that needs
 /// another figure names it with [`verify_brc29_payment_stream_with_limits`].
-pub const DEFAULT_PAYMENT_BYTES_LIMIT: usize = 1_048_576;
+pub const DEFAULT_PAYMENT_BYTES_LIMIT: usize = 614_400;
 
 /// `Some(word)` when a slice is longer than `budget`: the size decline, the
 /// slice's length named.

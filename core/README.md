@@ -11,7 +11,7 @@ bsv-middleware-core = "0.4.6"
 ```
 
 The SDK floor is bsv-rs 0.8.14 (caret, since core 0.4.5); core 0.4.0 provides a source API and an optional work limit.
-Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (1,048,576) bytes of a payment (below).
+Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment (below).
 A script declining under a work bound is payer-side `Unverifiable` with
 `SpendRefused`, naming the decline and input (400 `ERR_PAYMENT_INVALID` in the adapter).
 The crates set no work bound themselves; every script is held to
@@ -62,29 +62,29 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
 
 ### A payment longer than this host reads: not judged
 
-Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (1,048,576) bytes of a
+Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a
 payment, the BEEF or transaction as bytes, and refuses a longer one before it parses or
-verifies any of it. A Worker's isolate is memory-limited, and a door bounds what it reads;
-an ordinary payment is a few kilobytes. A door that takes a slice compares its length
+verifies any of it. A Worker's isolate is memory-limited, and a door bounds what it reads.
+A door that takes a slice compares its length
 before any reader is built; `verify_brc29_payment_stream` counts the bytes as it pulls
 them from the source and pulls no further once it holds one byte past the figure, so no
 reader and no tap sees a byte past it. A host that needs another figure names it with
 `verify_brc29_payment_stream_with_limits` (`verify_brc29_payment_stream_with_memory_limit`
 with a last `payment_bytes_limit: Option<usize>`; `None` means the default).
 
-The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's, and provisional: an ordinary payment is a few kilobytes (in 727 real payments the median was 5.4 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
 
 The answer is `Unverifiable` with `UnverifiableReason::SizeNotJudged { size, budget }`
 (`size` where the door knows it: a slice's length; `None` at a source door);
 `PaymentVerdict::is_size_decline()` names it, and its text is the description, one
 sentence:
 
-> Not judged: this payment is 1048577 bytes, and this host reads at most 1048576 bytes of
+> Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of
 > a payment: a bound of this host, not a rule of the chain, and no verdict on the payment.
 > Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller
 > after the next block.
 
-(With the size not known: "this payment is more than 1048576 bytes, the most this host
+(With the size not known: "this payment is more than 614400 bytes, the most this host
 reads of a payment", the rest the same.) The adapter answers it 413 `ERR_PAYMENT_SIZE`.
 A host on the core answers and counts it beside the memory arm, before any catch-all:
 
@@ -105,8 +105,6 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
     }
 }
 ```
-
-The reference's servers run under a process with no isolate ceiling: its payment middleware (bsv-blockchain/ts-stack 57c5f13, `payment-express-middleware`) refuses a multipart payment part above its own figure, 4 MiB of payment JSON by default (413), and leaves the header's budget to the HTTP server; this host differs on purpose.
 
 The SDK's `MerklePath` refuses a lone hashed leaf at a nonzero offset; the
 payment refusal is payer-side and names the offset.

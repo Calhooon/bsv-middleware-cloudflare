@@ -20,7 +20,7 @@
 //! ## The payment's bytes
 //!
 //! Every verifying door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`]
-//! bytes of a payment (1,048,576: the BEEF or transaction as bytes,
+//! bytes of a payment (614,400: the BEEF or transaction as bytes,
 //! whatever encoding carried it) unless the host names another figure, and
 //! refuses a longer one before it parses or verifies any of it (below). A
 //! payment within the figure is read ONCE through the streaming reader of
@@ -131,11 +131,23 @@
 //!
 //! (With the size not known: "this payment is more than {budget} bytes, the
 //! most this host reads of a payment".) A Worker's isolate is
-//! memory-limited, and a door bounds what it reads; an ordinary payment is a
-//! few kilobytes. It is never a 5xx and never served. Each door logs one
+//! memory-limited, and a door bounds what it reads. An ordinary payment is a
+//! few kilobytes (in 727 real payments the median was 5.4 KB and the largest
+//! 434 KB); a host that must read a larger payment names its figure. It is
+//! never a 5xx and never served. Each door logs one
 //! line per such decline (`payment.not_judged code=ERR_PAYMENT_SIZE
 //! resource=Size size=<bytes or none> budget=<bytes> payer=<the sender's
 //! public identity key>`), for a host to count them.
+//!
+//! The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13,
+//! `packages/middleware/payment-express-middleware`) names a figure for a
+//! payment carried in the body, 4 MiB of payment JSON by default
+//! (`src/index.ts:368`), refuses a larger part with 413 and the code
+//! `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to
+//! the HTTP server. The status here matches the reference's (413). The code
+//! differs on purpose: [`ERR_PAYMENT_SIZE`], because the payment is not
+//! judged, so it is not malformed. The default here is lower than the
+//! reference's.
 //!
 //! The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
 //!
@@ -215,8 +227,8 @@ pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
 pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
 
 /// The most every verifying function of this adapter reads of a payment
-/// unless the host names another figure: 1,048,576 bytes of the payment
-/// itself (the BEEF or transaction as bytes, whatever encoding carried it).
+/// unless the host names another figure: 614,400 bytes (600 KiB) of the
+/// payment itself (the BEEF or transaction as bytes, whatever encoding carried it).
 /// A longer payment is refused before it is parsed or verified,
 /// [`UnverifiableReason::SizeNotJudged`], answered 413 [`ERR_PAYMENT_SIZE`].
 /// A Worker's isolate is memory-limited, and a door bounds what it reads.
@@ -2313,7 +2325,7 @@ mod tests {
     /// catch-all, beside the memory arm.
     #[test]
     fn test_a_size_decline_is_413_not_judged_with_its_body() {
-        let error = size_decline(Some(1_048_577));
+        let error = size_decline(Some(614_401));
         assert!(error.is_size_decline() && !error.is_memory_decline() && !error.is_server_side());
         assert_eq!(error.response_class(), (413, "ERR_PAYMENT_SIZE"));
         assert_eq!(error.memory_decline_body(), None);
@@ -2321,17 +2333,17 @@ mod tests {
             error.size_decline_body().unwrap(),
             serde_json::json!({
                 "code": "ERR_PAYMENT_SIZE",
-                "description": "Not judged: this payment is 1048577 bytes, and this host reads at most 1048576 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
-                "budget": 1_048_576,
-                "size": 1_048_577,
+                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "budget": 614_400,
+                "size": 614_401,
             })
         );
         assert_eq!(
             size_decline(None).size_decline_body().unwrap(),
             serde_json::json!({
                 "code": "ERR_PAYMENT_SIZE",
-                "description": "Not judged: this payment is more than 1048576 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
-                "budget": 1_048_576,
+                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "budget": 614_400,
             })
         );
         let PaymentVerifyError::Unverifiable { reason } = &error else {
@@ -2339,14 +2351,14 @@ mod tests {
         };
         assert_eq!(
             not_judged_line(reason, "02abc").unwrap(),
-            "payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size=1048577 budget=1048576 payer=02abc"
+            "payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size=614401 budget=614400 payer=02abc"
         );
         let PaymentVerifyError::Unverifiable { reason } = size_decline(None) else {
             unreachable!()
         };
         assert_eq!(
             not_judged_line(&reason, "02abc").unwrap(),
-            "payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size=none budget=1048576 payer=02abc"
+            "payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size=none budget=614400 payer=02abc"
         );
         // The host's own match: the size arm beside the memory arm, before
         // the catch-all.

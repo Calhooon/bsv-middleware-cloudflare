@@ -94,28 +94,30 @@ SDK's `MerklePath`, with a payer-side refusal naming the offset. See [the migrat
 
 ### A payment longer than this host reads: 413, not judged
 
-Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment (1,048,576: the BEEF or
+Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment (614,400, 600 KiB: the BEEF or
 transaction as bytes, whatever encoding carried it) and refuses a longer one **before** it parses or verifies any of
 it, before anything is claimed or handed to a wallet. A Worker's isolate is memory-limited, and a door bounds what it
-reads; an ordinary payment is a few kilobytes. A door that takes a slice compares the slice's length before any reader
+reads. A door that takes a slice compares the slice's length before any reader
 is built. A door that takes a source counts the bytes as it pulls them and pulls no further once it holds one byte
 past the figure; no reader sees a byte past it. The multipart transport's source (`PaymentPart::transaction()`) is the
-payment part alone: it is counted, and the request's other parts keep whatever the host allows. The header door
+payment part alone: it is counted, and the request's other parts keep whatever the host allows. `split_multipart_payment`
+checks the base64 of the whole payment part, so a malformed encoding is the payer's 400 `ERR_MALFORMED_PAYMENT` at any
+figure a host names. The header door
 (`process_payment_with_storage`) counts the payment from its base64's length before decoding it. The cap is on the
 payment's part only.
 
-The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's, and provisional: an ordinary payment is a few kilobytes (in 727 real payments the median was 5.4 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
 
 The core's reason is `UnverifiableReason::SizeNotJudged { size, budget }` (`size` where the door knows it: a slice's
 length; absent at a source door). `response_class()` answers it 413 `ERR_PAYMENT_SIZE`
 (`PaymentVerifyError::is_size_decline()`), with the JSON body of `PaymentVerifyError::size_decline_body()`:
 
 ```json
-{"code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 1048577 bytes, and this host reads at most 1048576 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.","budget":1048576,"size":1048577}
+{"code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.","budget":614400,"size":614401}
 ```
 
 Where the size is not known the body has no `size` and the description reads "Not judged: this payment is more than
-1048576 bytes, the most this host reads of a payment: ...", the rest the same. It is never a 5xx and never served. The
+614400 bytes, the most this host reads of a payment: ...", the rest the same. It is never a 5xx and never served. The
 adapter's own doors and `response_class()` answer it by themselves. A host that maps `PaymentVerifyError` to a response
 with its own match adds one arm on `is_size_decline()` BEFORE its catch-all, beside the memory arm:
 
@@ -133,7 +135,7 @@ Each door logs one line per such decline, for a host to count them: `payment.not
 resource=Size size=<bytes or none> budget=<bytes> payer=<the sender's public identity key>`. A host that needs another
 figure names it with `verify_brc29_payment_budgeted_with_limits` (a slice) or `verify_brc29_payment_source_with_limits`
 (a source), each the `_with_memory_limit` function with a last `payment_bytes_limit: Option<usize>`; `None` means the
-default. The reference's servers run under a process with no isolate ceiling: its payment middleware (bsv-blockchain/ts-stack 57c5f13, `payment-express-middleware`) refuses a multipart payment part above its own figure, 4 MiB of payment JSON by default (413), and leaves the header's budget to the HTTP server; this host differs on purpose.
+default.
 
 ## Sources, multipart payments and work budgets
 

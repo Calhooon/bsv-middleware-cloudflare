@@ -707,8 +707,8 @@ mod tests {
         .is_memory_decline());
         let size = PaymentVerdict::Unverifiable {
             reason: UnverifiableReason::SizeNotJudged {
-                size: Some(1_048_577),
-                budget: 1_048_576,
+                size: Some(614_401),
+                budget: 614_400,
             },
         };
         assert!(size.is_size_decline() && size.is_refused());
@@ -716,15 +716,15 @@ mod tests {
         assert!(!decline.is_size_decline());
         assert_eq!(
             size.to_string(),
-            "Payment not verified: Not judged: this payment is 1048577 bytes, and this host reads at most 1048576 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            "Payment not verified: Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
         );
         assert_eq!(
             UnverifiableReason::SizeNotJudged {
                 size: None,
-                budget: 1_048_576,
+                budget: 614_400,
             }
             .to_string(),
-            "Not judged: this payment is more than 1048576 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
         );
         let s = UnverifiableReason::NoProof { txid: "cd".into() }.to_string();
         assert!(s.contains("cd") && s.contains("no merkle proof"), "{s}");

@@ -172,25 +172,21 @@ fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPay
     let start = fields.transaction.as_ptr() as usize - bytes.as_ptr() as usize;
     let end = start + fields.transaction.len();
     // Validate before exposing a source: malformed payment bytes remain
-    // payer-side. Only the groups a door at the default figure decodes are
-    // validated: those that hold the payment's first figure-plus-one bytes.
-    // A door reads no further, so the rest of a longer payment is not read.
+    // payer-side at any figure a host names. Every group is checked, each
+    // into one buffer of a group's decoded bytes, so the source's own decode
+    // never meets a malformed group, however far a door reads.
     use base64::Engine;
     let encoded = fields.transaction.as_bytes();
     if !encoded.len().is_multiple_of(4) {
         return Err(malformed("invalid transaction base64 length"));
     }
-    let read = |i: &usize| i * (BASE64_GROUP / 4 * 3) <= crate::DEFAULT_PAYMENT_BYTES_LIMIT;
-    for (i, chunk) in encoded
-        .chunks(BASE64_GROUP)
-        .enumerate()
-        .take_while(|(i, _)| read(i))
-    {
+    let mut group = [0u8; BASE64_GROUP / 4 * 3];
+    for (i, chunk) in encoded.chunks(BASE64_GROUP).enumerate() {
         if i * BASE64_GROUP + chunk.len() < encoded.len() && chunk.contains(&b'=') {
             return Err(malformed("base64 padding before end"));
         }
         base64::engine::general_purpose::STANDARD
-            .decode(chunk)
+            .decode_slice(chunk, &mut group)
             .map_err(|e| malformed(format!("transaction base64: {e}")))?;
     }
     let prefix = fields.derivation_prefix;
@@ -852,16 +848,13 @@ mod tests {
     }
 
     /// A payment part over the limit is refused after exactly the limit plus
-    /// one decoded bytes of that part; the split validates no base64 past
-    /// what a door reads; a host that names a larger figure reads it on.
+    /// one decoded bytes of that part; a host that names a larger figure
+    /// reads it on.
     #[tokio::test]
     async fn a_payment_part_over_the_limit_is_read_to_the_limit_plus_one() {
         use base64::Engine;
         let (case, _) = exact_amount();
-        let mut encoded = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * LIMIT]);
-        // A character no base64 carries, past every group a door decodes.
-        let far = encoded.len() - 8;
-        encoded.replace_range(far..far + 1, "!");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * LIMIT]);
         let (ct, body) = helper_body(&payment_json(&case, &encoded), Some(&b"product"[..]));
         let part = split_content_type(&ct, body).unwrap().payment.unwrap();
         let terms = (
@@ -910,16 +903,6 @@ mod tests {
         assert_eq!(body["budget"], LIMIT as u64);
         assert!(body.get("size").is_none(), "{body}");
 
-        // A character no base64 carries inside the first groups is still
-        // the payer's malformed payment, at the split.
-        let mut near = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * LIMIT]);
-        near.replace_range(8..9, "!");
-        let (ct, body) = helper_body(&payment_json(&case, &near), None);
-        assert!(matches!(
-            split_content_type(&ct, body),
-            Err(AuthCloudflareError::MalformedPayment(_))
-        ));
-
         // A figure the host names above the part: the reader reads it (these
         // zeros are no BEEF, the payer's refusal), past the default figure.
         let clean = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * LIMIT]);
@@ -955,6 +938,59 @@ mod tests {
             "{word:?}"
         );
         assert_eq!(source.pulled, 2 * LIMIT);
+    }
+
+    /// A malformed encoding is the payer's 400 at any figure a host names:
+    /// the split refuses a character no base64 carries wherever it falls,
+    /// inside the groups a door at the default decodes or past them, so a
+    /// door that reads past the default never meets a malformed group.
+    #[tokio::test]
+    async fn a_malformed_encoding_is_the_payers_400_at_any_figure() {
+        use base64::Engine;
+        let (case, _) = exact_amount();
+        let clean = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * LIMIT]);
+        // The first group, the group holding the default's byte plus one,
+        // and a group past every group a door at the default decodes.
+        let at_default = LIMIT / (BASE64_GROUP / 4 * 3) * BASE64_GROUP;
+        for at in [8, at_default + 8, clean.len() - 8] {
+            let mut encoded = clean.clone();
+            encoded.replace_range(at..at + 1, "!");
+            let (ct, body) = helper_body(&payment_json(&case, &encoded), Some(&b"product"[..]));
+            let error = match split_content_type(&ct, body) {
+                Err(error) => error,
+                Ok(_) => panic!("{at}: the split admits a malformed encoding"),
+            };
+            assert!(
+                matches!(error, AuthCloudflareError::MalformedPayment(_)),
+                "{at}: {error:?}"
+            );
+            assert_eq!(error.status_code(), 400, "{at}");
+            assert_eq!(error.error_code(), "ERR_MALFORMED_PAYMENT", "{at}");
+        }
+
+        // The same part well formed, at a figure the host names above it: the
+        // source decodes every group without a fault, past the default, and
+        // the reader judges the bytes (these zeros are no BEEF, the payer's
+        // refusal), never a source fault.
+        let (ct, body) = helper_body(&payment_json(&case, &clean), None);
+        let part = split_content_type(&ct, body).unwrap().payment.unwrap();
+        let error = crate::verify_brc29_payment_source_with_limits(
+            case["server_private_key"].as_str().unwrap(),
+            case["sender_identity_key"].as_str().unwrap(),
+            part.prefix(),
+            part.suffix(),
+            &mut part.transaction(),
+            0,
+            1000,
+            Some("https://headers.example.com"),
+            None,
+            None,
+            Some(3 * LIMIT),
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.is_server_side(), "{error:?}");
+        assert_eq!(error.response_class().0, 400, "{error:?}");
     }
 
     #[test]

@@ -433,7 +433,7 @@ async fn hostile_body_declines_at_one_million() {
         .unwrap()
         .unwrap_err()
         .is_size_decline());
-    let figure = Some(2 * bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT);
+    let figure = Some(2 * 1024 * 1024);
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
         let start = std::time::Instant::now();
@@ -461,7 +461,7 @@ async fn hostile_body_declines_at_one_million() {
 #[ignore = "release control: 10,000 original-digest checks take minutes"]
 async fn hostile_body_default_has_no_budget_and_verifies() {
     let (p, _) = hostile(10_000);
-    let figure = Some(2 * bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT);
+    let figure = Some(2 * 1024 * 1024);
     assert!(matches!(run_reading(&p, None, figure).await, Ok(Ok(_))));
 }
 
@@ -1555,8 +1555,8 @@ fn assert_size_decline(door: &str, word: &PaymentVerdict, size: Option<u64>) {
 }
 
 #[test]
-fn the_default_payment_bytes_limit_is_one_mebibyte() {
-    assert_eq!(LIMIT, 1_048_576);
+fn the_default_payment_bytes_limit_is_600_kib() {
+    assert_eq!(LIMIT, 614_400);
 }
 
 #[tokio::test]
