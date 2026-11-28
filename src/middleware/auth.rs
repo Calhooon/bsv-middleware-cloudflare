@@ -73,9 +73,11 @@
 
 use crate::error::{AuthCloudflareError, Result};
 use crate::storage::{KvSessionStorage, SessionStorage};
+use crate::transport::cloudflare::body_text;
 use crate::transport::{auth_headers, CloudflareTransport, HttpResponseData};
 use crate::types::{current_time_ms, AuthContext, ErrorResponse, StoredSession};
 use bsv_middleware_core::auth as core_auth;
+use bsv_middleware_core::body_bound::{self, BodyBounds, BodyRefusal};
 use bsv_middleware_core::brc104::signable_response_headers;
 use bsv_middleware_core::SessionBinding;
 use bsv_sdk::auth::types::{AuthMessage, MessageType, RequestedCertificateSet};
@@ -359,6 +361,29 @@ fn refusal_response(refusal: &AuthRefusal) -> Result<Response> {
     Ok(add_cors_headers(response))
 }
 
+/// Render a body the layer did not read (or stopped reading): 413
+/// `ERR_AUTH_BODY_TOO_LARGE` or 503 `ERR_AUTH_BODIES_FULL` with
+/// `Retry-After`, the JSON body of [`BodyRefusal::to_json`], the CORS headers,
+/// unsigned (no caller is authenticated yet), and one `auth.body_refused` line.
+fn body_refusal_response(refusal: &BodyRefusal) -> Result<Response> {
+    body_refused_log(&refusal.log_line());
+    let response = Response::from_json(&refusal.to_json())
+        .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
+        .with_status(refusal.status());
+    if let Some(seconds) = refusal.retry_after_seconds() {
+        let _ = response.headers().set("Retry-After", &seconds.to_string());
+    }
+    Ok(add_cors_headers(response))
+}
+
+/// Logs through the Workers console on wasm32; a no-op under native tests.
+fn body_refused_log(line: &str) {
+    #[cfg(target_arch = "wasm32")]
+    worker::console_warn!("{}", line);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = line;
+}
+
 /// Process authentication for a Cloudflare Worker request.
 ///
 /// This is a 1:1 port of auth-express-middleware's `createAuthMiddleware`.
@@ -373,6 +398,19 @@ pub async fn process_auth(
     env: &Env,
     options: &AuthMiddlewareOptions,
 ) -> Result<AuthResult> {
+    process_auth_with_body_bounds(req, env, options, BodyBounds::default()).await
+}
+
+/// [`process_auth`] with the host's own body bounds: the layer reads at most
+/// `bounds.max_request_body_bytes` of the request's body and holds at most
+/// `bounds.max_held_body_bytes` of request bodies at once in this isolate.
+/// [`process_auth`] applies [`BodyBounds::default`].
+pub async fn process_auth_with_body_bounds(
+    req: Request,
+    env: &Env,
+    options: &AuthMiddlewareOptions,
+    bounds: BodyBounds,
+) -> Result<AuthResult> {
     // Backward-compatible wrapper: build the default Cloudflare KV-backed
     // session storage from the `AUTH_SESSIONS` binding, then delegate to the
     // storage-generic implementation.
@@ -381,7 +419,7 @@ pub async fn process_auth(
     })?;
     let session_storage = KvSessionStorage::new(kv, "auth", options.session_ttl_seconds);
 
-    process_auth_with_storage(req, &session_storage, options).await
+    process_auth_with_storage_with_body_bounds(req, &session_storage, options, bounds).await
 }
 
 /// `process_auth` over the Durable Object session backend: the
@@ -394,9 +432,22 @@ pub async fn process_auth_do(
     options: &AuthMiddlewareOptions,
     do_binding: &str,
 ) -> Result<AuthResult> {
+    process_auth_do_with_body_bounds(req, env, options, do_binding, BodyBounds::default()).await
+}
+
+/// [`process_auth_do`] with the host's own body bounds (see
+/// [`process_auth_with_body_bounds`]). [`process_auth_do`] applies
+/// [`BodyBounds::default`].
+pub async fn process_auth_do_with_body_bounds(
+    req: Request,
+    env: &Env,
+    options: &AuthMiddlewareOptions,
+    do_binding: &str,
+    bounds: BodyBounds,
+) -> Result<AuthResult> {
     let storage =
         crate::storage::DoSessionStorage::from_env(env, do_binding, options.session_ttl_seconds)?;
-    process_auth_with_storage(req, &storage, options).await
+    process_auth_with_storage_with_body_bounds(req, &storage, options, bounds).await
 }
 
 /// Process authentication for a Cloudflare Worker request using a caller-supplied
@@ -421,7 +472,20 @@ pub async fn process_auth_with_storage<S: SessionStorage + ?Sized>(
     session_storage: &S,
     options: &AuthMiddlewareOptions,
 ) -> Result<AuthResult> {
-    settle(authenticate(req, session_storage, options).await)
+    process_auth_with_storage_with_body_bounds(req, session_storage, options, BodyBounds::default())
+        .await
+}
+
+/// [`process_auth_with_storage`] with the host's own body bounds (see
+/// [`process_auth_with_body_bounds`]). [`process_auth_with_storage`] applies
+/// [`BodyBounds::default`].
+pub async fn process_auth_with_storage_with_body_bounds<S: SessionStorage + ?Sized>(
+    req: Request,
+    session_storage: &S,
+    options: &AuthMiddlewareOptions,
+    bounds: BodyBounds,
+) -> Result<AuthResult> {
+    settle(authenticate(req, session_storage, options, bounds).await)
 }
 
 /// The reference flow over the store, before the door settles it: the
@@ -433,6 +497,7 @@ async fn authenticate<S: SessionStorage + ?Sized>(
     mut req: Request,
     session_storage: &S,
     options: &AuthMiddlewareOptions,
+    bounds: BodyBounds,
 ) -> Result<AuthResult> {
     // Create wallet from server private key
     let private_key = PrivateKey::from_hex(&options.server_private_key).map_err(|e| {
@@ -442,7 +507,7 @@ async fn authenticate<S: SessionStorage + ?Sized>(
 
     // Check if this is a handshake request
     if CloudflareTransport::is_handshake_request(&req) {
-        return handle_handshake_request(req, &wallet, session_storage, options).await;
+        return handle_handshake_request(req, &wallet, session_storage, options, bounds).await;
     }
 
     // Check for auth headers
@@ -462,12 +527,20 @@ async fn authenticate<S: SessionStorage + ?Sized>(
         }
     }
 
-    // Extract request ID before consuming body
+    // The body, bounded and counted, before any session or signature work:
+    // the declared length, the total, then the read.
+    let body = match CloudflareTransport::read_body(&mut req, bounds).await? {
+        Ok(body) => body,
+        Err(refusal) => return Ok(AuthResult::Response(body_refusal_response(&refusal)?)),
+    };
+
+    // Extract request ID
     let request_id = CloudflareTransport::get_request_id(&req).unwrap_or([0u8; 32]);
 
-    // Extract auth message from request (also returns raw body bytes)
+    // The auth message from the headers and the body (a general message keeps
+    // the body, still counted, for the handler)
     let (auth_message, request_body, digest) =
-        CloudflareTransport::extract_auth_message_digest(&mut req).await?;
+        CloudflareTransport::message_from_body(&req, true, body)?;
 
     // The door's judgement of the general message (Request/Response-free,
     // so the whole path runs under native `cargo test`): a refusal is the
@@ -503,7 +576,10 @@ async fn authenticate<S: SessionStorage + ?Sized>(
         context: AuthContext::authenticated(session.peer_identity_key),
         request: req,
         session: Some(auth_session),
-        body: request_body,
+        // Handed to the host: from here the bytes are the host's.
+        body: request_body
+            .map(body_bound::BoundedBody::into_vec)
+            .unwrap_or_default(),
     })
 }
 
@@ -838,16 +914,20 @@ async fn handle_handshake_request<S: SessionStorage + ?Sized>(
     wallet: &ProtoWallet,
     session_storage: &S,
     options: &AuthMiddlewareOptions,
+    bounds: BodyBounds,
 ) -> Result<AuthResult> {
-    // Parse the handshake message from body
-    let body = req
-        .text()
-        .await
-        .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
+    // The body, bounded and counted, before any session or signature work:
+    // the declared length, the total, then the read.
+    let body = match CloudflareTransport::read_body(&mut req, bounds).await? {
+        Ok(body) => body,
+        Err(refusal) => return Ok(AuthResult::Response(body_refusal_response(&refusal)?)),
+    };
 
-    let message: AuthMessage = serde_json::from_str(&body).map_err(|e| {
+    // Parse the handshake message from body
+    let message: AuthMessage = serde_json::from_str(&body_text(body.bytes())).map_err(|e| {
         AuthCloudflareError::InvalidAuthentication(format!("Invalid auth message: {}", e))
     })?;
+    drop(body);
 
     match message.message_type {
         MessageType::InitialRequest => {
@@ -1007,18 +1087,49 @@ pub async fn process_auth_lane(
     options: &AuthMiddlewareOptions,
     do_binding: &str,
 ) -> Result<LaneAuthResult> {
+    process_auth_lane_with_body_bounds(req, env, options, do_binding, BodyBounds::default()).await
+}
+
+/// [`process_auth_lane`] with the host's own body bounds (see
+/// [`process_auth_with_body_bounds`]). [`process_auth_lane`] applies
+/// [`BodyBounds::default`].
+pub async fn process_auth_lane_with_body_bounds(
+    req: Request,
+    env: &Env,
+    options: &AuthMiddlewareOptions,
+    do_binding: &str,
+    bounds: BodyBounds,
+) -> Result<LaneAuthResult> {
     let storage =
         crate::storage::DoSessionStorage::from_env(env, do_binding, options.session_ttl_seconds)?;
-    process_auth_lane_with_storage(req, &storage, options).await
+    process_auth_lane_with_storage_with_body_bounds(req, &storage, options, bounds).await
 }
 
 /// [`process_auth_lane`] over a caller-supplied store. A store that keeps no
 /// lanes (the KV default) answers a laned call 503 `lane-unsupported` (the
 /// client falls back to the reference path) and never offers one.
 pub async fn process_auth_lane_with_storage<S: SessionStorage + ?Sized>(
+    req: Request,
+    session_storage: &S,
+    options: &AuthMiddlewareOptions,
+) -> Result<LaneAuthResult> {
+    process_auth_lane_with_storage_with_body_bounds(
+        req,
+        session_storage,
+        options,
+        BodyBounds::default(),
+    )
+    .await
+}
+
+/// [`process_auth_lane_with_storage`] with the host's own body bounds (see
+/// [`process_auth_with_body_bounds`]). [`process_auth_lane_with_storage`]
+/// applies [`BodyBounds::default`].
+pub async fn process_auth_lane_with_storage_with_body_bounds<S: SessionStorage + ?Sized>(
     mut req: Request,
     session_storage: &S,
     options: &AuthMiddlewareOptions,
+    bounds: BodyBounds,
 ) -> Result<LaneAuthResult> {
     let (parsed, ask_header, client_nonce_header) = {
         let headers = req.headers();
@@ -1051,17 +1162,23 @@ pub async fn process_auth_lane_with_storage<S: SessionStorage + ?Sized>(
             .url()
             .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
         let path_and_query = lane::path_and_query(url.path(), url.query());
-        let body = req
-            .bytes()
-            .await
-            .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
+        // The body, bounded and counted, before the store verifies the lane:
+        // the declared length, the total, then the read.
+        let body = match CloudflareTransport::read_body(&mut req, bounds).await? {
+            Ok(body) => body,
+            Err(refusal) => {
+                return Ok(LaneAuthResult::Reference(AuthResult::Response(
+                    body_refusal_response(&refusal)?,
+                )))
+            }
+        };
         let ask = LaneVerifyAsk {
             id: lr.id.clone(),
             identity: lr.identity.clone(),
             h: lr.h,
             method,
             path_and_query,
-            body_sha256: hex::encode(lane::body_digest(&body)),
+            body_sha256: hex::encode(lane::body_digest(body.bytes())),
             mac: lr.mac.clone(),
         };
         let verdict = match session_storage.lane_verify(&ask).await {
@@ -1088,7 +1205,8 @@ pub async fn process_auth_lane_with_storage<S: SessionStorage + ?Sized>(
         return Ok(LaneAuthResult::Laned {
             context: AuthContext::authenticated(identity.clone()),
             request: req,
-            body,
+            // Handed to the host: from here the bytes are the host's.
+            body: body.into_vec(),
             lane: LaneAuth {
                 id: lr.id,
                 identity,
@@ -1103,7 +1221,7 @@ pub async fn process_auth_lane_with_storage<S: SessionStorage + ?Sized>(
         })?;
         let wallet = ProtoWallet::new(Some(private_key));
         return Ok(LaneAuthResult::Reference(settle(
-            handle_handshake_request(req, &wallet, session_storage, options).await,
+            handle_handshake_request(req, &wallet, session_storage, options, bounds).await,
         )?));
     }
     // The reference path judges the general message (the BRC-104 signature
@@ -1111,7 +1229,8 @@ pub async fn process_auth_lane_with_storage<S: SessionStorage + ?Sized>(
     // AUTHENTICATED can earn a lane: the ask + the request's own nonce + the
     // session's server nonce mint one under the VERIFIED identity, and the
     // offer rides the adopter's signed answer (`x-bsv-lane-offer`).
-    let auth = process_auth_with_storage(req, session_storage, options).await?;
+    let auth =
+        process_auth_with_storage_with_body_bounds(req, session_storage, options, bounds).await?;
     let ask = lane::parse_ask(ask_header.as_deref());
     if let (Some(lane_opts), Some(ask), Some(client_nonce)) =
         (options.session_lane.as_ref(), ask, client_nonce_header)
@@ -1533,8 +1652,9 @@ mod tests {
             "the mint sits inside the Authenticated arm"
         );
         assert!(
-            lane_fn[..mint_at]
-                .contains("process_auth_with_storage(req, session_storage, options).await?"),
+            lane_fn[..mint_at].contains(
+                "process_auth_with_storage_with_body_bounds(req, session_storage, options, bounds)"
+            ),
             "the reference path judges the message BEFORE any mint"
         );
         assert_eq!(
@@ -2456,14 +2576,20 @@ mod tests {
         }
         let whole = include_str!("auth.rs");
         let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
-        let door = body_of(src, "pub async fn process_auth_with_storage");
+        let door = body_of(
+            src,
+            "pub async fn process_auth_with_storage_with_body_bounds",
+        );
         assert!(
-            door.contains("settle(authenticate(req, session_storage, options).await)"),
+            door.contains("settle(authenticate(req, session_storage, options, bounds).await)"),
             "the door settles"
         );
-        let lane = body_of(src, "pub async fn process_auth_lane_with_storage");
+        let lane = body_of(
+            src,
+            "pub async fn process_auth_lane_with_storage_with_body_bounds",
+        );
         let handshake = lane
-            .find("handle_handshake_request(req, &wallet, session_storage, options).await")
+            .find("handle_handshake_request(req, &wallet, session_storage, options, bounds).await")
             .unwrap();
         assert!(
             lane[..handshake].trim_end().ends_with("settle("),
@@ -2523,5 +2649,271 @@ mod tests {
                 .await;
         assert!(matches!(refused(answer), AuthRefusal::InvalidSignature(_)));
         assert_eq!(clean.consumed_count(), 0);
+    }
+
+    // ===========================================
+    // 0.7.8: the body is bounded and counted before any session or signature work
+    // ===========================================
+
+    /// At each of the three places the layer reads a body (a general message,
+    /// the handshake, the session lane), the ONE bounded reader runs with the
+    /// host's two figures, and its refusal is answered before the message is
+    /// built, before any session is looked up or written and before any
+    /// signature is verified; no whole-body read remains.
+    #[test]
+    fn each_place_bounds_the_body_before_any_session_or_signature_work() {
+        fn body_of<'a>(src: &'a str, name: &str) -> &'a str {
+            let from = &src[src.find(name).unwrap_or_else(|| panic!("{name}"))..];
+            &from[..from.find("\n}\n").unwrap()]
+        }
+        let whole = include_str!("auth.rs");
+        let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
+        let read_call = "CloudflareTransport::read_body(&mut req, bounds)";
+        let places: [(&str, &[&str]); 3] = [
+            (
+                "async fn authenticate<",
+                &[
+                    "CloudflareTransport::message_from_body(",
+                    "judge_general_message_digest(",
+                    "AuthResult::Authenticated {\n        context: AuthContext::authenticated",
+                ],
+            ),
+            (
+                "async fn handle_handshake_request<",
+                &[
+                    "serde_json::from_str(",
+                    "handle_initial_request(",
+                    "handle_certificate_response(",
+                    "handle_certificate_request(",
+                ],
+            ),
+            (
+                "pub async fn process_auth_lane_with_storage_with_body_bounds<",
+                &["session_storage.lane_verify(", "LaneAuthResult::Laned {"],
+            ),
+        ];
+        for (place, later) in places {
+            let body = body_of(src, place);
+            let read = body
+                .find(read_call)
+                .unwrap_or_else(|| panic!("{place}: the bounded read with the host's figures"));
+            let refused = read
+                + body[read..]
+                    .find("body_refusal_response(&refusal)?")
+                    .unwrap_or_else(|| panic!("{place}: the refusal is answered"));
+            for step in later {
+                let at = body.find(step).unwrap_or_else(|| panic!("{place}: {step}"));
+                assert!(refused < at, "{place}: {step} comes after the bounded read");
+            }
+            let before = &body[..read];
+            for work in ["session_storage.", "verify_", "save_session", "lane_verify"] {
+                assert!(!before.contains(work), "{place}: no {work} before the read");
+            }
+            let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(!flat.contains(".bytes().await") && !flat.contains(".text().await"));
+        }
+        let flat: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!flat.contains("req.bytes()") && !flat.contains("req.text()"));
+        assert!(!flat.contains("extract_auth_message_digest(&mutreq)"));
+        let render = body_of(src, "fn body_refusal_response(");
+        for part in [
+            "body_refused_log(&refusal.log_line())",
+            "Response::from_json(&refusal.to_json())",
+            ".with_status(refusal.status())",
+            "\"Retry-After\"",
+            "add_cors_headers(response)",
+        ] {
+            assert!(render.contains(part), "the refusal renderer: {part}");
+        }
+    }
+
+    /// The count is released when the request ends at a refusal later in the
+    /// layer (a signature that does not verify), as on every other path: the
+    /// body read under the bounds is dropped with the answer.
+    #[tokio::test]
+    async fn the_count_is_released_at_a_refusal_later_in_the_layer() {
+        use crate::transport::cloudflare::read_bounded;
+        use bsv_middleware_core::body_bound::BodyLedger;
+        let count: &'static BodyLedger = Box::leak(Box::new(BodyLedger::new()));
+        let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
+        let message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "later-nonce");
+        let judged = async {
+            let body = read_bounded(count, Some("64"), BodyBounds::new(1024, 4096), || {
+                Ok(Some(futures::stream::iter(vec![Ok::<_, String>(vec![
+                    9u8;
+                    64
+                ])])))
+            })
+            .await?
+            .expect("read under the bounds");
+            assert_eq!(count.held(), 64);
+            let wallet = test_wallet(SERVER_KEY_HEX);
+            let judgement = judge_general_message_digest(
+                &wallet,
+                &message,
+                &store,
+                &door(),
+                NOW_MS,
+                Some([0u8; 32]),
+            )
+            .await;
+            drop(body);
+            judgement
+        }
+        .await;
+        assert!(matches!(refused(judged), AuthRefusal::InvalidSignature(_)));
+        assert_eq!(count.held(), 0);
+    }
+
+    /// The five entry points without the suffix keep their signatures and
+    /// apply the default bounds (8 MiB and 32 MiB) through their
+    /// `_with_body_bounds` twins.
+    #[test]
+    fn the_entry_points_without_the_suffix_apply_the_default_bounds() {
+        let whole = include_str!("auth.rs");
+        let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
+        for (name, open) in ENTRY_POINTS {
+            let body = fn_body(src, &format!("pub async fn {name}{open}"));
+            let twin = format!("{name}_with_body_bounds(");
+            assert!(body.contains(&twin), "{name} calls {twin}");
+            assert!(
+                body.contains("BodyBounds::default()"),
+                "{name}: the defaults"
+            );
+            assert!(
+                !body.contains("read_body("),
+                "{name}: reads only through its twin"
+            );
+        }
+        assert_eq!(
+            BodyBounds::default(),
+            BodyBounds::new(8_388_608, 33_554_432)
+        );
+        assert_eq!(
+            BodyBounds::default(),
+            BodyBounds::new(
+                body_bound::DEFAULT_MAX_REQUEST_BODY_BYTES,
+                body_bound::DEFAULT_MAX_HELD_BODY_BYTES
+            )
+        );
+        let lib = include_str!("../lib.rs");
+        for (name, _) in ENTRY_POINTS {
+            assert!(
+                lib.contains(&format!("{name}_with_body_bounds")),
+                "{name}: exported"
+            );
+        }
+    }
+
+    /// A host's own bound on one request reaches the reader: the twins pass
+    /// the host's `BodyBounds` down to each read, never the defaults, and the
+    /// reader refuses at the host's figure.
+    #[test]
+    fn a_hosts_bound_on_one_request_reaches_the_reader() {
+        use crate::transport::cloudflare::read_bounded;
+        use bsv_middleware_core::body_bound::BodyLedger;
+        let whole = include_str!("auth.rs");
+        let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
+        for (name, open) in ENTRY_POINTS {
+            let body = fn_body(src, &format!("pub async fn {name}_with_body_bounds{open}"));
+            assert!(
+                body.contains("bounds: BodyBounds,"),
+                "{name}: takes the bounds"
+            );
+            assert!(
+                body.contains("bounds)") || body.contains("bounds,"),
+                "{name}: passes them"
+            );
+            assert!(
+                !body.contains("BodyBounds::default()"),
+                "{name}: never the defaults"
+            );
+        }
+        let count: &'static BodyLedger = Box::leak(Box::new(BodyLedger::new()));
+        let bounds = BodyBounds::default().with_max_request_body_bytes(64);
+        let one = |len: usize| futures::stream::iter(vec![Ok::<_, String>(vec![7u8; len])]);
+        let refused = futures::executor::block_on(read_bounded(count, Some("65"), bounds, || {
+            Ok(Some(one(65)))
+        }))
+        .unwrap();
+        assert_eq!(
+            refused.err(),
+            Some(BodyRefusal::TooLarge {
+                size: Some(65),
+                budget: 64
+            })
+        );
+        let unread =
+            futures::executor::block_on(read_bounded(count, None, bounds, || Ok(Some(one(65)))))
+                .unwrap();
+        assert_eq!(
+            unread.err(),
+            Some(BodyRefusal::TooLarge {
+                size: None,
+                budget: 64
+            })
+        );
+        let read = futures::executor::block_on(read_bounded(count, Some("64"), bounds, || {
+            Ok(Some(one(64)))
+        }))
+        .unwrap()
+        .expect("at the host's figure");
+        assert_eq!(read.into_vec(), vec![7u8; 64]);
+        assert_eq!(count.held(), 0);
+    }
+
+    /// A host's own total reaches the isolate's count: a body that would take
+    /// the count past the host's figure is not read (503), and is read once
+    /// the earlier body ends.
+    #[test]
+    fn a_hosts_total_reaches_the_count() {
+        use crate::transport::cloudflare::read_bounded;
+        use bsv_middleware_core::body_bound::BodyLedger;
+        let count: &'static BodyLedger = Box::leak(Box::new(BodyLedger::new()));
+        let bounds = BodyBounds::new(64, 100);
+        let one = |len: usize| futures::stream::iter(vec![Ok::<_, String>(vec![7u8; len])]);
+        let earlier = futures::executor::block_on(read_bounded(count, Some("60"), bounds, || {
+            Ok(Some(one(60)))
+        }))
+        .unwrap()
+        .expect("under the host's total");
+        let held = count.held();
+        assert!(held >= 60);
+        let opened = std::cell::Cell::new(false);
+        let refused = futures::executor::block_on(read_bounded(count, Some("64"), bounds, || {
+            opened.set(true);
+            Ok(Some(one(64)))
+        }))
+        .unwrap();
+        assert_eq!(
+            refused.err(),
+            Some(BodyRefusal::BodiesFull { held, total: 100 })
+        );
+        assert!(!opened.get(), "not read");
+        assert_eq!(count.held(), held);
+        drop(earlier);
+        let later = futures::executor::block_on(read_bounded(count, Some("64"), bounds, || {
+            Ok(Some(one(64)))
+        }))
+        .unwrap()
+        .expect("read once the earlier body ends");
+        drop(later);
+        assert_eq!(count.held(), 0);
+    }
+
+    /// The five public entry points through which a host runs the auth layer
+    /// on a request, and how each one's signature opens.
+    const ENTRY_POINTS: [(&str, &str); 5] = [
+        ("process_auth", "("),
+        ("process_auth_do", "("),
+        ("process_auth_with_storage", "<"),
+        ("process_auth_lane", "("),
+        ("process_auth_lane_with_storage", "<"),
+    ];
+
+    /// The text of the top-level function whose definition starts `head`.
+    fn fn_body<'a>(src: &'a str, head: &str) -> &'a str {
+        let from = &src[src.find(head).unwrap_or_else(|| panic!("{head}"))..];
+        &from[..from.find("\n}\n").unwrap()]
     }
 }

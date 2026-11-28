@@ -8,14 +8,79 @@
 //! `worker::Request` into them.
 
 use crate::error::{AuthCloudflareError, Result};
+use bsv_middleware_core::body_bound::{
+    declared_length, BodyBounds, BodyLedger, BodyRefusal, BoundedBody,
+};
 use bsv_sdk::auth::types::{AuthMessage, MessageType, AUTH_VERSION};
 use bsv_sdk::primitives::{from_base64, PublicKey};
+use futures::{Stream, StreamExt};
 use worker::{Headers, Request};
 
 pub use bsv_middleware_core::brc104::{auth_headers, HttpRequestData, HttpResponseData};
 use bsv_middleware_core::brc104::{
     build_request_payload, message_to_headers, request_payload_digest, signable_request_headers,
 };
+
+/// The isolate's count of the request-body bytes the auth layer holds at
+/// this moment: one `static` per isolate, shared by every request it serves.
+pub(crate) fn isolate_bodies() -> &'static BodyLedger {
+    static BODIES: BodyLedger = BodyLedger::new();
+    &BODIES
+}
+
+/// A body read under the bounds, or the refusal to answer with.
+pub(crate) type BodyRead = std::result::Result<BoundedBody<'static>, BodyRefusal>;
+
+/// The ONE bounded reader of a request's body, under the host's `bounds`
+/// (`budget` = `bounds.max_request_body_bytes`, `total` =
+/// `bounds.max_held_body_bytes`). First the declared length
+/// (`content_length`): over `budget`, the body is refused and `open` is never
+/// called, so nothing is read. Then the total: room for the declared length is
+/// charged to `ledger` under `total`, or the body is refused and nothing is
+/// read. Only then is the body opened and read as it arrives, each chunk
+/// pushed through [`BoundedBody`], which keeps at most `budget` + 1 bytes and
+/// is refused once it holds one byte past `budget`; no chunk is pulled after
+/// that. `open` answers `None` for a request with no body. A read that fails
+/// is a transport fault (`Err`), and the charge is released with the body.
+pub(crate) async fn read_bounded<S, E, F>(
+    ledger: &'static BodyLedger,
+    content_length: Option<&str>,
+    bounds: BodyBounds,
+    open: F,
+) -> Result<BodyRead>
+where
+    F: FnOnce() -> Result<Option<S>>,
+    S: Stream<Item = std::result::Result<Vec<u8>, E>>,
+    E: std::fmt::Display,
+{
+    let mut body = match BoundedBody::admit(
+        ledger,
+        declared_length(content_length),
+        bounds.max_request_body_bytes,
+        bounds.max_held_body_bytes,
+    ) {
+        Ok(body) => body,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let Some(stream) = open()? else {
+        return Ok(Ok(body));
+    };
+    futures::pin_mut!(stream);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
+        if let Err(refusal) = body.push(&chunk) {
+            return Ok(Err(refusal));
+        }
+    }
+    Ok(Ok(body))
+}
+
+/// A body's bytes as text, decoded as a Worker's `Request.text()` decodes
+/// them: UTF-8, a leading byte-order mark dropped, an invalid sequence
+/// replaced by U+FFFD.
+pub(crate) fn body_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+}
 
 /// Transport utilities for Cloudflare Workers.
 ///
@@ -89,23 +154,71 @@ impl CloudflareTransport {
     /// Returns `(AuthMessage, Vec<u8>)` where the second element is the raw request
     /// body bytes. For General messages this is the body consumed during auth payload
     /// construction. For handshake messages this is empty (handshake body is protocol JSON).
+    ///
+    /// The body is read by the auth layer's bounded reader at
+    /// `DEFAULT_MAX_REQUEST_BODY_BYTES` and under the isolate's total of
+    /// `DEFAULT_MAX_HELD_BODY_BYTES`; a body refused under them is
+    /// `Err(AuthCloudflareError::TransportError(..))` carrying the refusal's
+    /// description.
     pub async fn extract_auth_message(req: &mut Request) -> Result<(AuthMessage, Vec<u8>)> {
-        let (message, body, _) = Self::extract_auth_message_inner(req, false).await?;
-        Ok((message, body))
+        let body = Self::read_body_at_defaults(req).await?;
+        let (message, body, _) = Self::message_from_body(req, false, body)?;
+        Ok((message, body.map(BoundedBody::into_vec).unwrap_or_default()))
     }
 
     /// Extract a message and one owned body, hashing its signed frame incrementally.
     /// General messages have no payload copy; verify the returned digest.
+    ///
+    /// The body is read as [`Self::extract_auth_message`] reads it.
     pub async fn extract_auth_message_digest(
         req: &mut Request,
     ) -> Result<(AuthMessage, Vec<u8>, Option<[u8; 32]>)> {
-        Self::extract_auth_message_inner(req, true).await
+        let body = Self::read_body_at_defaults(req).await?;
+        let (message, body, digest) = Self::message_from_body(req, true, body)?;
+        Ok((
+            message,
+            body.map(BoundedBody::into_vec).unwrap_or_default(),
+            digest,
+        ))
     }
 
-    async fn extract_auth_message_inner(
-        req: &mut Request,
+    /// Read the request's body with [`read_bounded`], the ONE bounded
+    /// reader: the declared length (`Content-Length`) first, then the total,
+    /// then the body as it arrives from the request's stream, under the host's
+    /// `bounds` and the isolate's one count.
+    pub(crate) async fn read_body(req: &mut Request, bounds: BodyBounds) -> Result<BodyRead> {
+        let content_length = req.headers().get("content-length").ok().flatten();
+        read_bounded(
+            isolate_bodies(),
+            content_length.as_deref(),
+            bounds,
+            || match req.stream() {
+                Ok(stream) => Ok(Some(stream)),
+                Err(e @ worker::Error::BodyUsed) => {
+                    Err(AuthCloudflareError::TransportError(e.to_string()))
+                }
+                // A request with no body reads as an empty body.
+                Err(_) => Ok(None),
+            },
+        )
+        .await
+    }
+
+    /// [`Self::read_body`] at the default figures, a refusal as a transport `Err`.
+    async fn read_body_at_defaults(req: &mut Request) -> Result<BoundedBody<'static>> {
+        Self::read_body(req, BodyBounds::default())
+            .await?
+            .map_err(|refusal| AuthCloudflareError::TransportError(refusal.to_string()))
+    }
+
+    /// Build the BRC-103 message from the request's headers and its body,
+    /// already read under the bounds. A general message keeps the body (still
+    /// counted) for the host; any other message type's body is parsed and let go.
+    pub(crate) fn message_from_body(
+        req: &Request,
         digest_only: bool,
-    ) -> Result<(AuthMessage, Vec<u8>, Option<[u8; 32]>)> {
+        body: BoundedBody<'static>,
+    ) -> Result<(AuthMessage, Option<BoundedBody<'static>>, Option<[u8; 32]>)> {
         let mut digest = None;
         // Extract header values first before consuming the body
         let version = req
@@ -185,13 +298,8 @@ impl CloudflareTransport {
         // Handle body based on message type
         let raw_body_bytes;
         if message_type == MessageType::General {
-            // For general messages, build payload from HTTP request
-            let body = req
-                .bytes()
-                .await
-                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
-
-            // Capture raw body bytes for passthrough to handlers
+            // For general messages, build payload from HTTP request;
+            // the raw body bytes pass through to handlers.
 
             let search = full_url
                 .query()
@@ -211,7 +319,7 @@ impl CloudflareTransport {
                     full_url.path(),
                     &search,
                     &signable_headers,
-                    &body,
+                    body.bytes(),
                 ));
             } else {
                 let payload = build_request_payload(
@@ -220,19 +328,16 @@ impl CloudflareTransport {
                     full_url.path(),
                     &search,
                     &signable_headers,
-                    &body,
+                    body.bytes(),
                 );
                 msg.payload = Some(payload);
             }
-            raw_body_bytes = body;
+            raw_body_bytes = Some(body);
         } else {
             // For handshake messages, body is JSON (not passed through)
-            raw_body_bytes = vec![];
+            raw_body_bytes = None;
 
-            let body_text = req
-                .text()
-                .await
-                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
+            let body_text = body_text(body.bytes());
 
             if !body_text.is_empty() {
                 // Parse as JSON and merge fields
@@ -630,5 +735,266 @@ mod tests {
             body: vec![],
         };
         assert_eq!(data.url(), "/api/data");
+    }
+}
+
+/// The ONE bounded reader, driven natively over small figures: what it reads,
+/// where it stops, what it pulls, and the count it keeps.
+#[cfg(test)]
+mod body_bound_tests {
+    use super::*;
+    use futures::executor::block_on;
+    use futures::stream;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const FIGURE: u64 = 1024;
+    const PLENTY: u64 = 1 << 20;
+    /// A host's figures: the bound and a total well above it.
+    const BOUNDS: BodyBounds = BodyBounds::new(FIGURE, PLENTY);
+
+    /// A count of its own, so the tests never share one.
+    fn ledger() -> &'static BodyLedger {
+        Box::leak(Box::new(BodyLedger::new()))
+    }
+
+    /// `body` in chunks of `size`, adding each chunk's bytes to `pulled` as
+    /// the reader pulls it.
+    fn chunks(
+        body: &[u8],
+        size: usize,
+        pulled: Rc<Cell<usize>>,
+    ) -> impl Stream<Item = std::result::Result<Vec<u8>, String>> {
+        let parts: Vec<Vec<u8>> = body.chunks(size).map(<[u8]>::to_vec).collect();
+        stream::iter(parts).map(move |chunk| {
+            pulled.set(pulled.get() + chunk.len());
+            Ok(chunk)
+        })
+    }
+
+    fn body_of(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn exactly_the_figure_is_read_and_handed_over_unchanged() {
+        let body = body_of(FIGURE as usize);
+        for size in [1, 7, 512, 1024, 4096] {
+            for declared in [None, Some("1024")] {
+                let count = ledger();
+                let pulled = Rc::new(Cell::new(0));
+                let read = block_on(read_bounded(count, declared, BOUNDS, || {
+                    Ok(Some(chunks(&body, size, pulled.clone())))
+                }))
+                .unwrap()
+                .unwrap();
+                assert!(read.capacity() <= FIGURE as usize + 1);
+                assert_eq!(count.held(), read.capacity() as u64);
+                assert_eq!(read.into_vec(), body, "chunks of {size}");
+                assert_eq!(pulled.get(), body.len());
+                assert_eq!(count.held(), 0, "handed over: released");
+            }
+        }
+    }
+
+    #[test]
+    fn one_byte_over_is_refused_after_at_most_the_figure_plus_one_pulled() {
+        let body = body_of(FIGURE as usize + 1);
+        let refusal = BodyRefusal::TooLarge {
+            size: None,
+            budget: FIGURE,
+        };
+        let count = ledger();
+        let pulled = Rc::new(Cell::new(0));
+        let read = block_on(read_bounded(count, None, BOUNDS, || {
+            Ok(Some(chunks(&body, 1, pulled.clone())))
+        }))
+        .unwrap();
+        assert_eq!(read.unwrap_err(), refusal);
+        assert_eq!(pulled.get(), FIGURE as usize + 1);
+        assert_eq!(count.held(), 0);
+        // Larger chunks: nothing is pulled after the chunk that crosses.
+        let longer = body_of(4 * FIGURE as usize);
+        for size in [7, 100, 1000, 1025, 5000] {
+            let count = ledger();
+            let pulled = Rc::new(Cell::new(0));
+            let read = block_on(read_bounded(count, None, BOUNDS, || {
+                Ok(Some(chunks(&longer, size, pulled.clone())))
+            }))
+            .unwrap();
+            assert_eq!(read.unwrap_err(), refusal, "chunks of {size}");
+            let crossing = (FIGURE as usize + 1).div_ceil(size) * size;
+            assert_eq!(pulled.get(), crossing.min(longer.len()), "chunks of {size}");
+            assert_eq!(count.held(), 0);
+        }
+    }
+
+    #[test]
+    fn a_declared_length_over_the_figure_is_refused_with_nothing_read() {
+        let count = ledger();
+        let opened = Cell::new(false);
+        let read = block_on(read_bounded(count, Some("1025"), BOUNDS, || {
+            opened.set(true);
+            Ok(Some(chunks(&body_of(1025), 1, Rc::default())))
+        }))
+        .unwrap();
+        assert_eq!(
+            read.unwrap_err(),
+            BodyRefusal::TooLarge {
+                size: Some(1025),
+                budget: FIGURE
+            }
+        );
+        assert!(!opened.get(), "the body was never opened");
+        assert_eq!(count.held(), 0);
+    }
+
+    #[test]
+    fn near_the_total_a_body_is_refused_unread_and_read_once_the_earlier_one_ends() {
+        let count = ledger();
+        let total = 2000;
+        let earlier = block_on(read_bounded(
+            count,
+            Some("1000"),
+            BodyBounds::new(FIGURE, total),
+            || Ok(Some(chunks(&body_of(1000), 64, Rc::default()))),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(count.held(), 1000);
+        let opened = Cell::new(false);
+        let refused = block_on(read_bounded(
+            count,
+            Some("1001"),
+            BodyBounds::new(FIGURE, total),
+            || {
+                opened.set(true);
+                Ok(Some(chunks(&body_of(1001), 64, Rc::default())))
+            },
+        ))
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            refused,
+            BodyRefusal::BodiesFull {
+                held: 1000,
+                total: 2000
+            }
+        );
+        assert_eq!(refused.retry_after_seconds(), Some(2));
+        assert!(!opened.get(), "nothing read");
+        assert_eq!(count.held(), 1000);
+        drop(earlier);
+        let later = block_on(read_bounded(
+            count,
+            Some("1001"),
+            BodyBounds::new(FIGURE, total),
+            || Ok(Some(chunks(&body_of(1001), 64, Rc::default()))),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(later.bytes(), &body_of(1001)[..]);
+        drop(later);
+        assert_eq!(count.held(), 0);
+    }
+
+    #[test]
+    fn the_count_is_released_on_success_refusal_error_and_a_dropped_read() {
+        // Success: handed over.
+        let count = ledger();
+        let read = block_on(read_bounded(count, None, BOUNDS, || {
+            Ok(Some(chunks(&body_of(300), 50, Rc::default())))
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(count.held() >= 300);
+        let _bytes = read.into_vec();
+        assert_eq!(count.held(), 0);
+        // A refusal.
+        let read = block_on(read_bounded(count, None, BOUNDS, || {
+            Ok(Some(chunks(&body_of(2000), 50, Rc::default())))
+        }))
+        .unwrap();
+        assert!(read.is_err());
+        assert_eq!(count.held(), 0);
+        // An error from the body's stream: a transport fault.
+        let failing = stream::iter(vec![
+            Ok(vec![1u8; 100]),
+            Err("the stream failed".to_string()),
+        ]);
+        let read = block_on(read_bounded(count, Some("200"), BOUNDS, || {
+            Ok(Some(failing))
+        }));
+        assert!(
+            matches!(read, Err(AuthCloudflareError::TransportError(m)) if m == "the stream failed")
+        );
+        assert_eq!(count.held(), 0);
+        // An error opening the body.
+        let read = block_on(read_bounded(count, Some("200"), BOUNDS, || {
+            Err::<Option<stream::Empty<std::result::Result<Vec<u8>, String>>>, _>(
+                AuthCloudflareError::TransportError("Body has already been read".into()),
+            )
+        }));
+        assert!(read.is_err());
+        assert_eq!(count.held(), 0);
+        // A read dropped part way (the request went away): one chunk, then
+        // nothing more arrives; the future is polled once and dropped.
+        let stalled = stream::iter(vec![Ok::<_, String>(vec![1u8; 100])]).chain(stream::pending());
+        let mut reading = Box::pin(read_bounded(count, Some("500"), BOUNDS, || {
+            Ok(Some(stalled))
+        }));
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(reading.as_mut(), &mut cx).is_pending());
+        assert_eq!(count.held(), 500);
+        drop(reading);
+        assert_eq!(count.held(), 0);
+    }
+
+    #[test]
+    fn a_request_with_no_body_reads_as_an_empty_body() {
+        let count = ledger();
+        let read = block_on(read_bounded(count, None, BOUNDS, || {
+            Ok(None::<stream::Empty<std::result::Result<Vec<u8>, String>>>)
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(read.is_empty());
+        drop(read);
+        assert_eq!(count.held(), 0);
+    }
+
+    #[test]
+    fn body_text_decodes_as_request_text_does() {
+        assert_eq!(body_text(b"{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(body_text(b"\xEF\xBB\xBF{}"), "{}");
+        assert_eq!(body_text(b"a\xFFb"), "a\u{FFFD}b");
+        assert_eq!(body_text(b""), "");
+    }
+
+    /// The transport's public readers go through the same reader, at the
+    /// default figures, before the message is built.
+    #[test]
+    fn the_transport_reads_through_the_one_reader() {
+        let whole = include_str!("cloudflare.rs");
+        let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
+        let flat: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!flat.contains(".bytes().await"), "no whole-body read");
+        assert!(!flat.contains(".text().await"), "no whole-text read");
+        for name in [
+            "pub async fn extract_auth_message(",
+            "pub async fn extract_auth_message_digest(",
+        ] {
+            let from = &src[src.find(name).unwrap()..];
+            let body = &from[..from.find("\n    }\n").unwrap()];
+            let read = body
+                .find("Self::read_body_at_defaults(req).await?")
+                .expect(name);
+            let build = body.find("Self::message_from_body(").expect(name);
+            assert!(read < build, "{name}: the read comes first");
+        }
+        assert!(src.contains("Self::read_body(req, BodyBounds::default())"));
+        assert_eq!(src.matches("BoundedBody::admit(").count(), 1, "one reader");
+        assert_eq!(src.matches("req.stream()").count(), 1, "one stream taken");
     }
 }
