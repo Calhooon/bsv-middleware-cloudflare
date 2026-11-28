@@ -251,7 +251,7 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 /// pulls them, stops pulling once it holds one byte past the figure, and
 /// hands no reader and no tap a byte of a payment past it. A Worker's
 /// isolate is memory-limited, and a door bounds what it reads. An ordinary
-/// payment is a few kilobytes (in 727 real payments the median was 5.4 KB
+/// payment is about a kilobyte (in 727 real payments the median was 1.2 KB
 /// and the largest 434 KB); a host that must read a larger payment names
 /// its figure. The bound is this host's, not a rule of the
 /// chain, and the answer is no verdict on the payment.
@@ -279,7 +279,8 @@ fn size_decline_of_slice(tx_bytes: &[u8], budget: usize) -> Option<PaymentVerdic
 /// The payment's bytes from `source`, at most `budget` of them: `Ok(None)`
 /// once the source gives one byte past `budget`, without pulling again and
 /// without keeping that chunk. The bytes are counted as they are pulled; no
-/// reader or tap sees any of them here.
+/// reader or tap sees any of them here. The buffer grows by doubling and is
+/// never reserved past `budget + 1` bytes.
 async fn read_at_most<S: AsyncByteSource>(
     source: &mut S,
     budget: usize,
@@ -289,9 +290,22 @@ async fn read_at_most<S: AsyncByteSource>(
         if chunk.len() > budget - bytes.len() {
             return Ok(None);
         }
+        reserve_within(&mut bytes, chunk.len(), budget.saturating_add(1));
         bytes.extend_from_slice(&chunk);
     }
     Ok(Some(bytes))
+}
+
+/// Room in `bytes` for `extra` more, growing by doubling as `Vec` does but
+/// never reserving past `ceiling` bytes in all. The caller keeps
+/// `bytes.len() + extra` at or below `ceiling`.
+fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
+    let need = bytes.len() + extra;
+    if need <= bytes.capacity() {
+        return;
+    }
+    let target = need.max(bytes.capacity().saturating_mul(2)).min(ceiling);
+    bytes.reserve_exact(target - bytes.len());
 }
 
 /// The per-stack memory budget, in bytes, every script this door runs is held
@@ -947,6 +961,66 @@ fn describe_refusal(refusal: &Refusal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source giving `total` bytes in chunks of `chunk` bytes.
+    struct Chunks {
+        left: usize,
+        chunk: usize,
+    }
+    impl AsyncByteSource for Chunks {
+        async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            if self.left == 0 {
+                return Ok(None);
+            }
+            let n = self.left.min(self.chunk);
+            self.left -= n;
+            Ok(Some(vec![0u8; n]))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_payment_buffer_never_reserves_past_the_figure_plus_one() {
+        let limit = DEFAULT_PAYMENT_BYTES_LIMIT;
+        for budget in [1, 3_072, 100_000, limit - 1, limit, limit + 1, 921_600] {
+            for chunk in [1, 3_072, 64 * 1024, budget] {
+                // Every step of the growth, at and over the figure.
+                let mut bytes = Vec::new();
+                while bytes.len() < budget {
+                    let extra = chunk.min(budget - bytes.len());
+                    reserve_within(&mut bytes, extra, budget + 1);
+                    assert!(bytes.capacity() >= bytes.len() + extra);
+                    assert!(bytes.capacity() <= budget + 1, "{budget} {chunk}");
+                    bytes.resize(bytes.len() + extra, 0);
+                }
+                if chunk <= 64 * 1024 {
+                    // A payment of exactly the figure is held whole.
+                    let held = read_at_most(
+                        &mut Chunks {
+                            left: budget,
+                            chunk,
+                        },
+                        budget,
+                    )
+                    .await
+                    .unwrap()
+                    .expect("within the figure");
+                    assert_eq!(held.len(), budget);
+                    assert!(held.capacity() <= budget + 1, "{budget} {chunk}");
+                    // One byte past it is refused.
+                    let over = read_at_most(
+                        &mut Chunks {
+                            left: budget + 1,
+                            chunk,
+                        },
+                        budget,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(over.is_none());
+                }
+            }
+        }
+    }
     use crate::brc29::test_support::*;
     use crate::header_service::{MerkleRoot, NoService, ServiceError};
     use bsv_sdk::transaction::beef_stream::{InputRef, OutputRef, TxBody};

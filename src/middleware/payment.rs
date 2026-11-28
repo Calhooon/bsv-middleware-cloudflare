@@ -2008,6 +2008,67 @@ mod tests {
             }
         }
 
+        /// The header door counts the payment from the base64's length before
+        /// it decodes any of it: a payment over the limit whose base64 is
+        /// malformed is not judged (413 `ERR_PAYMENT_SIZE`), not the payer's
+        /// malformed payment (400). Within the limit, malformed base64 is
+        /// still the payer's 400.
+        #[tokio::test]
+        async fn an_over_size_header_payment_with_malformed_base64_is_413_not_400() {
+            use base64::Engine;
+            let limit = crate::DEFAULT_PAYMENT_BYTES_LIMIT;
+            let mut text = base64::engine::general_purpose::STANDARD.encode(vec![0xff; limit + 1]);
+            text.replace_range(8..9, "!");
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let header = serde_json::json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": "c3VmZml4",
+                "transaction": text,
+            })
+            .to_string();
+            let decision = decide_payment(
+                &auth(),
+                || PRICE,
+                Some(header),
+                TEST_KEY_HEX,
+                &store,
+                wallet_unreachable,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                decision,
+                PaymentDecision::SizeNotJudged {
+                    size: Some(limit as u64 + 1),
+                    budget: limit as u64,
+                }
+            );
+            assert_eq!(store.consumed_count(), 0);
+
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let header = serde_json::json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": "c3VmZml4",
+                "transaction": "AA!A",
+            })
+            .to_string();
+            let err = decide_payment(
+                &auth(),
+                || PRICE,
+                Some(header),
+                TEST_KEY_HEX,
+                &store,
+                wallet_unreachable,
+            )
+            .await
+            .expect_err("malformed base64 within the limit");
+            assert_eq!(err.status_code(), 400);
+            assert_eq!(err.error_code(), "ERR_MALFORMED_PAYMENT");
+            assert_eq!(store.consumed_count(), 0);
+        }
+
         #[test]
         fn the_size_is_read_from_the_base64_length() {
             use base64::Engine;

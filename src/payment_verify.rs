@@ -131,9 +131,9 @@
 //!
 //! (With the size not known: "this payment is more than {budget} bytes, the
 //! most this host reads of a payment".) A Worker's isolate is
-//! memory-limited, and a door bounds what it reads. An ordinary payment is a
-//! few kilobytes (in 727 real payments the median was 5.4 KB and the largest
-//! 434 KB); a host that must read a larger payment names its figure. It is
+//! memory-limited, and a door bounds what it reads. An ordinary payment is
+//! about a kilobyte (in 727 real payments the median was 1.2 KB and the
+//! largest 434 KB); a host that must read a larger payment names its figure. It is
 //! never a 5xx and never served. Each door logs one
 //! line per such decline (`payment.not_judged code=ERR_PAYMENT_SIZE
 //! resource=Size size=<bytes or none> budget=<bytes> payer=<the sender's
