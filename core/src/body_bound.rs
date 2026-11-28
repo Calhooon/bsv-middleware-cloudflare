@@ -9,11 +9,19 @@
 //! [`BodyRefusal::TooLarge`], 413 [`ERR_AUTH_BODY_TOO_LARGE`].
 //!
 //! A Worker's isolate is memory-limited and serves several requests at once,
-//! so the layer also keeps a count of the request bodies it is holding at
-//! this moment ([`BodyLedger`], one per isolate), and does not read a body
-//! that would take the count past [`DEFAULT_MAX_HELD_BODY_BYTES`] unless the
-//! host names another figure: [`BodyRefusal::BodiesFull`], 503
-//! [`ERR_AUTH_BODIES_FULL`] with `Retry-After`.
+//! so the layer also keeps a count of the request-body bytes it is holding at
+//! this moment ([`BodyLedger`], one per isolate). A body is charged to the
+//! count as it arrives, each chunk before it is kept, and a chunk that would
+//! take the count past [`DEFAULT_MAX_HELD_BODY_BYTES`] (unless the host names
+//! another figure) ends that body's read: [`BodyRefusal::BodiesFull`], 503
+//! [`ERR_AUTH_BODIES_FULL`] with `Retry-After`. The count covers the bodies the
+//! layer holds while their callers are not yet authenticated; a body handed to
+//! the host leaves the count, so the bodies an authenticated request's handler
+//! is still holding are not counted, and a host bounds those by its own work.
+//!
+//! A body that has not arrived in full within [`DEFAULT_BODY_DEADLINE`]
+//! (unless the host names another) is not read further:
+//! [`BodyRefusal::TimedOut`], 408 [`ERR_AUTH_BODY_TIMEOUT`].
 //!
 //! The bounds are this host's, not a rule of the protocol. Everything here
 //! is data: the host reads the body, pushes each chunk through
@@ -21,6 +29,7 @@
 //! [`BodyRefusal::to_json`] and [`BodyRefusal::log_line`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// The most bytes of one request's body the auth layer reads unless the host
 /// names another figure: 8,388,608 (8 MiB), the figure of the reference's
@@ -32,19 +41,29 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 8 * 1024 * 1024;
 /// bodies at [`DEFAULT_MAX_REQUEST_BODY_BYTES`].
 ///
 /// The layer keeps one total for the isolate (see the module's text), smaller
-/// than the reference's 64 MiB. A host names another figure at least its bound on a request, or a
-/// body at the bound is never read. One total serves every caller: it does not
+/// than the reference's 64 MiB. The total bounds the bodies the layer is
+/// holding while their callers are not yet authenticated; a body is given back
+/// to the count when it is handed to the host, so the bodies authenticated
+/// requests' handlers are still holding are not counted: a host bounds those
+/// by its own work. A host names another figure at least its bound on a
+/// request, or a body at the bound is never read. One total serves every caller: it does not
 /// tell a known caller from an unknown one, because the layer holds no session
 /// in the isolate and telling them apart would take a storage round trip
 /// before every read.
 pub const DEFAULT_MAX_HELD_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The two figures of the auth layer's body bounds, as a host names them to
-/// the `_with_body_bounds` entry points of the adapter. [`Default`] is
-/// [`DEFAULT_MAX_REQUEST_BODY_BYTES`] and [`DEFAULT_MAX_HELD_BODY_BYTES`], the
-/// figures the entry points without the suffix apply. Built with
-/// [`BodyBounds::new`] or from the default with the `with_` methods; a later
-/// figure joins without changing a host's code. Both figures are this host's.
+/// The longest the auth layer waits for a request's body to arrive in full
+/// unless the host names another: 30 seconds, the reference's figure. The
+/// deadline covers the whole read, not each chunk.
+pub const DEFAULT_BODY_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The figures of the auth layer's body bounds, as a host names them to the
+/// `_with_body_bounds` entry points of the adapter. [`Default`] is
+/// [`DEFAULT_MAX_REQUEST_BODY_BYTES`], [`DEFAULT_MAX_HELD_BODY_BYTES`] and
+/// [`DEFAULT_BODY_DEADLINE`], the figures the entry points without the suffix
+/// apply. Built with [`BodyBounds::new`] (the deadline at its default) or from
+/// the default with the `with_` methods; a later figure joins without changing
+/// a host's code. Every figure is this host's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BodyBounds {
@@ -52,19 +71,27 @@ pub struct BodyBounds {
     /// authenticates the caller: 413 [`ERR_AUTH_BODY_TOO_LARGE`] past it.
     pub max_request_body_bytes: u64,
     /// The most bytes of request bodies the layer holds at once in this
-    /// isolate, every request it serves counted together: 503
-    /// [`ERR_AUTH_BODIES_FULL`] past it. Name a figure at least
-    /// `max_request_body_bytes`.
+    /// isolate, every request it is reading counted together, each body
+    /// charged as it arrives: 503 [`ERR_AUTH_BODIES_FULL`] past it. It bounds
+    /// the bodies the layer holds while their callers are not yet
+    /// authenticated; a body is given back to the count when it is handed to
+    /// the host, so the bodies authenticated requests' handlers are still
+    /// holding are not counted: a host bounds those by its own work. Name a
+    /// figure at least `max_request_body_bytes`.
     pub max_held_body_bytes: u64,
+    /// The longest the layer waits for one request's body to arrive in full,
+    /// over the whole read: 408 [`ERR_AUTH_BODY_TIMEOUT`] past it.
+    pub body_deadline: Duration,
 }
 
 impl BodyBounds {
-    /// The two figures: the bound on one request's body and the total held
-    /// at once in the isolate.
+    /// The bound on one request's body and the total held at once in the
+    /// isolate, with the deadline at [`DEFAULT_BODY_DEADLINE`].
     pub const fn new(max_request_body_bytes: u64, max_held_body_bytes: u64) -> Self {
         Self {
             max_request_body_bytes,
             max_held_body_bytes,
+            body_deadline: DEFAULT_BODY_DEADLINE,
         }
     }
 
@@ -77,6 +104,12 @@ impl BodyBounds {
     /// These bounds with another total held at once in the isolate.
     pub const fn with_max_held_body_bytes(mut self, bytes: u64) -> Self {
         self.max_held_body_bytes = bytes;
+        self
+    }
+
+    /// These bounds with another deadline for one request's body to arrive.
+    pub const fn with_body_deadline(mut self, deadline: Duration) -> Self {
+        self.body_deadline = deadline;
         self
     }
 }
@@ -97,6 +130,10 @@ pub const ERR_AUTH_BODY_TOO_LARGE: &str = "ERR_AUTH_BODY_TOO_LARGE";
 /// request bodies as it reads at once (503).
 pub const ERR_AUTH_BODIES_FULL: &str = "ERR_AUTH_BODIES_FULL";
 
+/// The code of a body that did not arrive in full within the host's deadline
+/// (408).
+pub const ERR_AUTH_BODY_TIMEOUT: &str = "ERR_AUTH_BODY_TIMEOUT";
+
 /// Why the auth layer did not read (or stopped reading) a request's body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -105,33 +142,44 @@ pub enum BodyRefusal {
     /// length where one was declared (and nothing was read), `None` where the
     /// read stopped at the bound; `budget` is the bound in force. 413.
     TooLarge { size: Option<u64>, budget: u64 },
-    /// The body would take the bytes the layer holds at once past the total:
-    /// `held` is the count when the body was refused, `total` the figure in
-    /// force. 503 with `Retry-After`.
+    /// The next chunk of the body would take the bytes the layer holds at
+    /// once past the total: `held` is the count when the chunk was refused,
+    /// `total` the figure in force. 503 with `Retry-After`.
     BodiesFull { held: u64, total: u64 },
+    /// The body did not arrive in full within the deadline: `held` is the
+    /// bytes of it that had arrived, `waited_ms` how long the read ran,
+    /// `deadline_ms` the deadline in force. 408.
+    TimedOut {
+        held: u64,
+        waited_ms: u64,
+        deadline_ms: u64,
+    },
 }
 
 impl BodyRefusal {
-    /// The HTTP status: 413 or 503.
+    /// The HTTP status: 413, 503 or 408.
     pub fn status(&self) -> u16 {
         match self {
             Self::TooLarge { .. } => 413,
             Self::BodiesFull { .. } => 503,
+            Self::TimedOut { .. } => 408,
         }
     }
 
-    /// The wire code: [`ERR_AUTH_BODY_TOO_LARGE`] or [`ERR_AUTH_BODIES_FULL`].
+    /// The wire code: [`ERR_AUTH_BODY_TOO_LARGE`], [`ERR_AUTH_BODIES_FULL`]
+    /// or [`ERR_AUTH_BODY_TIMEOUT`].
     pub fn code(&self) -> &'static str {
         match self {
             Self::TooLarge { .. } => ERR_AUTH_BODY_TOO_LARGE,
             Self::BodiesFull { .. } => ERR_AUTH_BODIES_FULL,
+            Self::TimedOut { .. } => ERR_AUTH_BODY_TIMEOUT,
         }
     }
 
     /// The `Retry-After` seconds of the answer, where it has one.
     pub fn retry_after_seconds(&self) -> Option<u64> {
         match self {
-            Self::TooLarge { .. } => None,
+            Self::TooLarge { .. } | Self::TimedOut { .. } => None,
             Self::BodiesFull { .. } => Some(BODIES_FULL_RETRY_AFTER_SECONDS),
         }
     }
@@ -164,7 +212,25 @@ impl BodyRefusal {
             Self::BodiesFull { held, total } => {
                 format!("auth.body_refused code={ERR_AUTH_BODIES_FULL} held={held} total={total}")
             }
+            Self::TimedOut {
+                held, waited_ms, ..
+            } => format!(
+                "auth.body_refused code={ERR_AUTH_BODY_TIMEOUT} held={held} waited={waited_ms}"
+            ),
         }
+    }
+}
+
+/// A deadline in milliseconds as seconds for the answer's text: whole seconds
+/// as an integer (`30`), otherwise with the fraction (`0.25`).
+fn seconds_text(ms: u64) -> String {
+    let (whole, rest) = (ms / 1000, ms % 1000);
+    if rest == 0 {
+        whole.to_string()
+    } else {
+        format!("{whole}.{rest:03}")
+            .trim_end_matches('0')
+            .to_string()
     }
 }
 
@@ -185,6 +251,11 @@ impl std::fmt::Display for BodyRefusal {
             Self::BodiesFull { .. } => f.write_str(
                 "This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this host, not a fault of the request.",
             ),
+            Self::TimedOut { deadline_ms, .. } => write!(
+                f,
+                "This request's body did not arrive within {} seconds, the longest this host waits for one: a bound of this host.",
+                seconds_text(*deadline_ms)
+            ),
         }
     }
 }
@@ -204,9 +275,10 @@ pub fn declared_length(content_length: Option<&str>) -> Option<u64> {
 }
 
 /// The count of request-body bytes the auth layer holds at this moment: one
-/// per isolate (a host keeps it in a `static`). [`BoundedBody`] charges it as
-/// it reserves room for a body and releases its charge when it is dropped or
-/// hands its bytes over ([`BoundedBody::into_vec`]), on every path.
+/// per isolate (a host keeps it in a `static`). [`BoundedBody`] charges it
+/// with each chunk as it arrives, before the chunk is kept, and gives its
+/// charge back when it is dropped or hands its bytes over
+/// ([`BoundedBody::into_vec`]), on every path.
 #[derive(Debug, Default)]
 pub struct BodyLedger {
     held: AtomicU64,
@@ -248,11 +320,13 @@ impl BodyLedger {
     }
 }
 
-/// One request's body as the layer reads it: admitted against the bound and
-/// the total before any byte is read ([`BoundedBody::admit`]), then filled
-/// chunk by chunk ([`BoundedBody::push`]) up to the bound plus one byte. Its
-/// room is charged to the [`BodyLedger`] before it is reserved, and the
-/// charge is released when the value is dropped or its bytes are handed over.
+/// One request's body as the layer reads it: admitted against the bound
+/// before any byte is read ([`BoundedBody::admit`], which charges nothing and
+/// reserves nothing), then filled chunk by chunk ([`BoundedBody::push`]) up
+/// to the bound plus one byte. Each chunk is charged to the [`BodyLedger`]
+/// under the total before it is kept, and the charge is given back when the
+/// value is dropped or its bytes are handed over. The buffer grows with what
+/// has arrived and never has room past the bound plus one.
 #[derive(Debug)]
 pub struct BoundedBody<'a> {
     ledger: &'a BodyLedger,
@@ -264,9 +338,9 @@ pub struct BoundedBody<'a> {
 
 impl<'a> BoundedBody<'a> {
     /// Admit a body before any of it is read: a declared length over `budget`
-    /// is [`BodyRefusal::TooLarge`] with the length as its `size`; then room
-    /// for the declared length (none where no length was declared) is charged
-    /// to `ledger` under `total`, or the body is [`BodyRefusal::BodiesFull`].
+    /// is [`BodyRefusal::TooLarge`] with the length as its `size`, the only
+    /// use of the declared length. Admission charges nothing to `ledger` and
+    /// reserves nothing; `total` is the figure each chunk is charged under.
     pub fn admit(
         ledger: &'a BodyLedger,
         declared: Option<u64>,
@@ -279,20 +353,13 @@ impl<'a> BoundedBody<'a> {
                 budget,
             });
         }
-        let room = declared.unwrap_or(0);
-        ledger
-            .charge(room, total)
-            .map_err(|held| BodyRefusal::BodiesFull { held, total })?;
-        let mut body = Self {
+        Ok(Self {
             ledger,
             bytes: Vec::new(),
-            charged: room,
+            charged: 0,
             budget,
             total,
-        };
-        body.bytes
-            .reserve_exact(usize::try_from(room).unwrap_or(usize::MAX));
-        Ok(body)
+        })
     }
 
     /// The most bytes this body keeps: the bound plus one.
@@ -300,30 +367,37 @@ impl<'a> BoundedBody<'a> {
         self.budget.saturating_add(1)
     }
 
-    /// Append the next chunk. At most the bound plus one byte is kept; once
-    /// the body holds one byte past the bound it is
-    /// [`BodyRefusal::TooLarge`] with no `size`, and the caller reads no
-    /// further. Room past the charged room is charged first, never past the
-    /// bound plus one, or the body is [`BodyRefusal::BodiesFull`].
+    /// Append the next chunk, charged to the count before it is kept. At most
+    /// the bound plus one byte is kept; once the body holds one byte past the
+    /// bound it is [`BodyRefusal::TooLarge`] with no `size`, and the caller
+    /// reads no further. A chunk whose bytes would take the count past the
+    /// total is not kept: [`BodyRefusal::BodiesFull`] (or `TooLarge` where the
+    /// chunk also crosses the bound, the bound answered first), and the caller
+    /// reads no further.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), BodyRefusal> {
         let len = self.bytes.len() as u64;
         let take = (chunk.len() as u64).min(self.ceiling() - len);
         let needed = len + take;
-        if needed > self.charged {
-            let room = needed
-                .max(self.charged.saturating_mul(2))
-                .min(self.ceiling());
-            self.ledger
-                .charge(room - self.charged, self.total)
-                .map_err(|held| BodyRefusal::BodiesFull {
+        if let Err(held) = self.ledger.charge(take, self.total) {
+            return Err(if needed > self.budget {
+                BodyRefusal::TooLarge {
+                    size: None,
+                    budget: self.budget,
+                }
+            } else {
+                BodyRefusal::BodiesFull {
                     held,
                     total: self.total,
-                })?;
-            self.charged = room;
+                }
+            });
         }
-        if needed as usize > self.bytes.capacity() {
+        self.charged += take;
+        if needed > self.bytes.capacity() as u64 {
+            let room = needed
+                .max((self.bytes.capacity() as u64).saturating_mul(2))
+                .min(self.ceiling());
             self.bytes
-                .reserve_exact(self.charged as usize - self.bytes.len());
+                .reserve_exact(usize::try_from(room).unwrap_or(usize::MAX) - self.bytes.len());
         }
         self.bytes.extend_from_slice(&chunk[..take as usize]);
         if self.bytes.len() as u64 > self.budget {
@@ -356,7 +430,7 @@ impl<'a> BoundedBody<'a> {
     }
 
     /// Hand the bytes over: from here they are the caller's, and the charge
-    /// is released.
+    /// is given back to the count.
     pub fn into_vec(mut self) -> Vec<u8> {
         std::mem::take(&mut self.bytes)
     }
@@ -384,6 +458,14 @@ mod tests {
             .with_max_held_body_bytes(256);
         assert_eq!(host, BodyBounds::new(64, 256));
         assert_eq!(BodyBounds::new(64, 256).max_held_body_bytes, 256);
+        assert_eq!(d.body_deadline, Duration::from_secs(30));
+        assert_eq!(
+            BodyBounds::new(64, 256).body_deadline,
+            DEFAULT_BODY_DEADLINE
+        );
+        let short = d.with_body_deadline(Duration::from_millis(250));
+        assert_eq!(short.body_deadline, Duration::from_millis(250));
+        assert_eq!(short.max_request_body_bytes, d.max_request_body_bytes);
     }
 
     #[test]
@@ -455,36 +537,46 @@ mod tests {
     }
 
     #[test]
-    fn the_total_refuses_a_body_that_would_pass_it_and_admits_it_once_released() {
+    fn the_total_refuses_a_chunk_that_would_pass_it_and_reads_once_released() {
         let ledger = BodyLedger::new();
-        let first = BoundedBody::admit(&ledger, Some(60), 64, 100).unwrap();
+        let mut first = BoundedBody::admit(&ledger, Some(60), 64, 100).unwrap();
+        first.push(&[1u8; 60]).unwrap();
         assert_eq!(ledger.held(), 60);
-        let refused = BoundedBody::admit(&ledger, Some(41), 64, 100).unwrap_err();
+        let mut refused = BoundedBody::admit(&ledger, Some(41), 64, 100).unwrap();
+        assert_eq!(ledger.held(), 60, "admission charges nothing");
+        let refusal = refused.push(&[2u8; 41]).unwrap_err();
         assert_eq!(
-            refused,
+            refusal,
             BodyRefusal::BodiesFull {
                 held: 60,
                 total: 100
             }
         );
-        assert_eq!(refused.status(), 503);
-        assert_eq!(refused.retry_after_seconds(), Some(2));
-        assert_eq!(ledger.held(), 60, "a refused body charges nothing");
-        let fits = BoundedBody::admit(&ledger, Some(40), 64, 100).unwrap();
+        assert_eq!(refusal.status(), 503);
+        assert_eq!(refusal.retry_after_seconds(), Some(2));
+        assert!(refused.is_empty(), "the refused chunk is not kept");
+        assert_eq!(ledger.held(), 60, "a refused chunk charges nothing");
+        drop(refused);
+        let mut fits = BoundedBody::admit(&ledger, Some(40), 64, 100).unwrap();
+        fits.push(&[3u8; 40]).unwrap();
         assert_eq!(ledger.held(), 100);
         drop(fits);
         drop(first);
         assert_eq!(ledger.held(), 0);
-        let again = BoundedBody::admit(&ledger, Some(41), 64, 100).unwrap();
+        let mut again = BoundedBody::admit(&ledger, Some(41), 64, 100).unwrap();
+        again.push(&[2u8; 41]).unwrap();
         assert_eq!(ledger.held(), 41);
         drop(again);
+        assert_eq!(ledger.held(), 0);
     }
 
     #[test]
     fn an_undeclared_body_is_charged_as_it_grows_and_refused_at_the_total() {
         let ledger = BodyLedger::new();
-        let one = BoundedBody::admit(&ledger, Some(45), 64, 100).unwrap();
-        let other = BoundedBody::admit(&ledger, Some(45), 64, 100).unwrap();
+        let mut one = BoundedBody::admit(&ledger, Some(45), 64, 100).unwrap();
+        let mut other = BoundedBody::admit(&ledger, None, 64, 100).unwrap();
+        one.push(&[0u8; 45]).unwrap();
+        other.push(&[0u8; 45]).unwrap();
         let mut read = BoundedBody::admit(&ledger, None, 64, 100).unwrap();
         assert_eq!(ledger.held(), 90);
         read.push(&[0u8; 10]).unwrap();
@@ -496,9 +588,53 @@ mod tests {
                 total: 100
             }
         );
+        assert_eq!(read.len(), 10);
         drop(read);
+        assert_eq!(ledger.held(), 90, "the refused body's charge is given back");
         drop(other);
         drop(one);
+        assert_eq!(ledger.held(), 0);
+    }
+
+    #[test]
+    fn a_declared_length_within_the_figure_charges_nothing_before_bytes_arrive() {
+        let ledger = BodyLedger::new();
+        let held: Vec<_> = (0..4)
+            .map(|_| BoundedBody::admit(&ledger, Some(64), 64, 100).unwrap())
+            .collect();
+        assert_eq!(
+            ledger.held(),
+            0,
+            "four admitted at the figure, none charged"
+        );
+        assert!(held.iter().all(|b| b.capacity() == 0), "nothing reserved");
+        let mut read = BoundedBody::admit(&ledger, Some(64), 64, 100).unwrap();
+        for part in [[5u8; 16]; 4] {
+            read.push(&part).unwrap();
+            assert_eq!(ledger.held(), read.len() as u64, "charged as it arrives");
+            assert!(read.capacity() <= 65);
+        }
+        assert_eq!(read.into_vec(), vec![5u8; 64]);
+        assert_eq!(ledger.held(), 0);
+        drop(held);
+    }
+
+    #[test]
+    fn a_chunk_that_crosses_the_bound_and_the_total_is_answered_by_the_bound() {
+        let ledger = BodyLedger::new();
+        let mut first = BoundedBody::admit(&ledger, None, 64, 100).unwrap();
+        first.push(&[0u8; 50]).unwrap();
+        let mut read = BoundedBody::admit(&ledger, None, 64, 100).unwrap();
+        read.push(&[0u8; 40]).unwrap();
+        assert_eq!(
+            read.push(&[0u8; 30]).unwrap_err(),
+            BodyRefusal::TooLarge {
+                size: None,
+                budget: 64
+            }
+        );
+        drop(read);
+        drop(first);
         assert_eq!(ledger.held(), 0);
     }
 
@@ -557,9 +693,42 @@ mod tests {
     }
 
     #[test]
+    fn the_timeout_answer_and_its_line() {
+        let timed_out = BodyRefusal::TimedOut {
+            held: 100,
+            waited_ms: 30_004,
+            deadline_ms: 30_000,
+        };
+        assert_eq!(timed_out.status(), 408);
+        assert_eq!(timed_out.code(), "ERR_AUTH_BODY_TIMEOUT");
+        assert_eq!(timed_out.retry_after_seconds(), None);
+        assert_eq!(
+            timed_out.to_json().to_string(),
+            r#"{"code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 30 seconds, the longest this host waits for one: a bound of this host."}"#
+        );
+        assert_eq!(
+            timed_out.log_line(),
+            "auth.body_refused code=ERR_AUTH_BODY_TIMEOUT held=100 waited=30004"
+        );
+        let short = BodyRefusal::TimedOut {
+            held: 0,
+            waited_ms: 251,
+            deadline_ms: 250,
+        };
+        assert_eq!(
+            short.to_string(),
+            "This request's body did not arrive within 0.25 seconds, the longest this host waits for one: a bound of this host."
+        );
+        assert_eq!(seconds_text(1500), "1.5");
+        assert_eq!(seconds_text(1001), "1.001");
+        assert_eq!(seconds_text(0), "0");
+    }
+
+    #[test]
     fn the_defaults() {
         assert_eq!(DEFAULT_MAX_REQUEST_BODY_BYTES, 8_388_608);
         assert_eq!(DEFAULT_MAX_HELD_BODY_BYTES, 33_554_432);
+        assert_eq!(DEFAULT_BODY_DEADLINE.as_millis(), 30_000);
         assert_eq!(
             DEFAULT_MAX_HELD_BODY_BYTES,
             4 * DEFAULT_MAX_REQUEST_BODY_BYTES

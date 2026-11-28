@@ -13,7 +13,9 @@ use bsv_middleware_core::body_bound::{
 };
 use bsv_sdk::auth::types::{AuthMessage, MessageType, AUTH_VERSION};
 use bsv_sdk::primitives::{from_base64, PublicKey};
+use futures::future::Either;
 use futures::{Stream, StreamExt};
+use std::future::Future;
 use worker::{Headers, Request};
 
 pub use bsv_middleware_core::brc104::{auth_headers, HttpRequestData, HttpResponseData};
@@ -35,23 +37,31 @@ pub(crate) type BodyRead = std::result::Result<BoundedBody<'static>, BodyRefusal
 /// (`budget` = `bounds.max_request_body_bytes`, `total` =
 /// `bounds.max_held_body_bytes`). First the declared length
 /// (`content_length`): over `budget`, the body is refused and `open` is never
-/// called, so nothing is read. Then the total: room for the declared length is
-/// charged to `ledger` under `total`, or the body is refused and nothing is
-/// read. Only then is the body opened and read as it arrives, each chunk
-/// pushed through [`BoundedBody`], which keeps at most `budget` + 1 bytes and
-/// is refused once it holds one byte past `budget`; no chunk is pulled after
-/// that. `open` answers `None` for a request with no body. A read that fails
-/// is a transport fault (`Err`), and the charge is released with the body.
-pub(crate) async fn read_bounded<S, E, F>(
+/// called, so nothing is read; the declared length charges nothing. Then the
+/// body is opened and read as it arrives, each chunk pushed through
+/// [`BoundedBody`], which charges it to `ledger` under `total` before it keeps
+/// it, keeps at most `budget` + 1 bytes and is refused once it holds one byte
+/// past `budget` or a chunk would pass the total; no chunk is pulled after
+/// that. The whole read races `deadline` (the host's `bounds.body_deadline`
+/// as a timer): a body that has not ended when it fires is refused
+/// [`BodyRefusal::TimedOut`], `now_ms` timing the wait for its line. `open`
+/// answers `None` for a request with no body. A read that fails is a
+/// transport fault (`Err`). Every refusal and fault gives the body's charge
+/// back as the body is dropped.
+pub(crate) async fn read_bounded<S, E, F, D, C>(
     ledger: &'static BodyLedger,
     content_length: Option<&str>,
     bounds: BodyBounds,
+    deadline: D,
+    now_ms: C,
     open: F,
 ) -> Result<BodyRead>
 where
     F: FnOnce() -> Result<Option<S>>,
     S: Stream<Item = std::result::Result<Vec<u8>, E>>,
     E: std::fmt::Display,
+    D: Future<Output = ()>,
+    C: Fn() -> u64,
 {
     let mut body = match BoundedBody::admit(
         ledger,
@@ -65,14 +75,47 @@ where
     let Some(stream) = open()? else {
         return Ok(Ok(body));
     };
-    futures::pin_mut!(stream);
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
-        if let Err(refusal) = body.push(&chunk) {
-            return Ok(Err(refusal));
+    let started = now_ms();
+    let ended = {
+        let reading = async {
+            futures::pin_mut!(stream);
+            while let Some(chunk) = stream.next().await {
+                let chunk =
+                    chunk.map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
+                if let Err(refusal) = body.push(&chunk) {
+                    return Ok(Some(refusal));
+                }
+            }
+            Ok(None)
+        };
+        futures::pin_mut!(reading);
+        futures::pin_mut!(deadline);
+        match futures::future::select(reading, deadline).await {
+            Either::Left((ended, _)) => Some(ended),
+            Either::Right(((), _)) => None,
         }
+    };
+    match ended {
+        Some(Ok(None)) => Ok(Ok(body)),
+        Some(Ok(Some(refusal))) => Ok(Err(refusal)),
+        Some(Err(fault)) => Err(fault),
+        None => Ok(Err(BodyRefusal::TimedOut {
+            held: body.len() as u64,
+            waited_ms: now_ms().saturating_sub(started),
+            deadline_ms: u64::try_from(bounds.body_deadline.as_millis()).unwrap_or(u64::MAX),
+        })),
     }
-    Ok(Ok(body))
+}
+
+/// The Worker's timer for a body's deadline (`setTimeout`, through
+/// `worker::Delay`), at most `i32::MAX` milliseconds, the most it takes.
+fn body_timer(deadline: std::time::Duration) -> worker::Delay {
+    worker::Delay::from(deadline.min(std::time::Duration::from_millis(i32::MAX as u64)))
+}
+
+/// The Worker's clock in milliseconds, for a body's wait.
+fn worker_now_ms() -> u64 {
+    worker::Date::now().as_millis()
 }
 
 /// A body's bytes as text, decoded as a Worker's `Request.text()` decodes
@@ -156,8 +199,9 @@ impl CloudflareTransport {
     /// construction. For handshake messages this is empty (handshake body is protocol JSON).
     ///
     /// The body is read by the auth layer's bounded reader at
-    /// `DEFAULT_MAX_REQUEST_BODY_BYTES` and under the isolate's total of
-    /// `DEFAULT_MAX_HELD_BODY_BYTES`; a body refused under them is
+    /// `DEFAULT_MAX_REQUEST_BODY_BYTES`, under the isolate's total of
+    /// `DEFAULT_MAX_HELD_BODY_BYTES` and within `DEFAULT_BODY_DEADLINE`; a
+    /// body refused under them is
     /// `Err(AuthCloudflareError::TransportError(..))` carrying the refusal's
     /// description.
     pub async fn extract_auth_message(req: &mut Request) -> Result<(AuthMessage, Vec<u8>)> {
@@ -183,15 +227,17 @@ impl CloudflareTransport {
     }
 
     /// Read the request's body with [`read_bounded`], the ONE bounded
-    /// reader: the declared length (`Content-Length`) first, then the total,
-    /// then the body as it arrives from the request's stream, under the host's
-    /// `bounds` and the isolate's one count.
+    /// reader: the declared length (`Content-Length`) first, then the body as
+    /// it arrives from the request's stream, each chunk charged to the
+    /// isolate's one count, under the host's `bounds` and within its deadline.
     pub(crate) async fn read_body(req: &mut Request, bounds: BodyBounds) -> Result<BodyRead> {
         let content_length = req.headers().get("content-length").ok().flatten();
         read_bounded(
             isolate_bodies(),
             content_length.as_deref(),
             bounds,
+            body_timer(bounds.body_deadline),
+            worker_now_ms,
             || match req.stream() {
                 Ok(stream) => Ok(Some(stream)),
                 Err(e @ worker::Error::BodyUsed) => {
@@ -738,6 +784,31 @@ mod tests {
     }
 }
 
+/// [`read_bounded`] with a deadline that never fires and a clock at zero,
+/// for the tests that are not about the deadline.
+#[cfg(test)]
+pub(crate) async fn read_untimed<S, E, F>(
+    ledger: &'static BodyLedger,
+    content_length: Option<&str>,
+    bounds: BodyBounds,
+    open: F,
+) -> Result<BodyRead>
+where
+    F: FnOnce() -> Result<Option<S>>,
+    S: Stream<Item = std::result::Result<Vec<u8>, E>>,
+    E: std::fmt::Display,
+{
+    read_bounded(
+        ledger,
+        content_length,
+        bounds,
+        futures::future::pending(),
+        || 0,
+        open,
+    )
+    .await
+}
+
 /// The ONE bounded reader, driven natively over small figures: what it reads,
 /// where it stops, what it pulls, and the count it keeps.
 #[cfg(test)]
@@ -783,13 +854,13 @@ mod body_bound_tests {
             for declared in [None, Some("1024")] {
                 let count = ledger();
                 let pulled = Rc::new(Cell::new(0));
-                let read = block_on(read_bounded(count, declared, BOUNDS, || {
+                let read = block_on(read_untimed(count, declared, BOUNDS, || {
                     Ok(Some(chunks(&body, size, pulled.clone())))
                 }))
                 .unwrap()
                 .unwrap();
                 assert!(read.capacity() <= FIGURE as usize + 1);
-                assert_eq!(count.held(), read.capacity() as u64);
+                assert_eq!(count.held(), read.len() as u64, "charged as it arrived");
                 assert_eq!(read.into_vec(), body, "chunks of {size}");
                 assert_eq!(pulled.get(), body.len());
                 assert_eq!(count.held(), 0, "handed over: released");
@@ -806,7 +877,7 @@ mod body_bound_tests {
         };
         let count = ledger();
         let pulled = Rc::new(Cell::new(0));
-        let read = block_on(read_bounded(count, None, BOUNDS, || {
+        let read = block_on(read_untimed(count, None, BOUNDS, || {
             Ok(Some(chunks(&body, 1, pulled.clone())))
         }))
         .unwrap();
@@ -818,7 +889,7 @@ mod body_bound_tests {
         for size in [7, 100, 1000, 1025, 5000] {
             let count = ledger();
             let pulled = Rc::new(Cell::new(0));
-            let read = block_on(read_bounded(count, None, BOUNDS, || {
+            let read = block_on(read_untimed(count, None, BOUNDS, || {
                 Ok(Some(chunks(&longer, size, pulled.clone())))
             }))
             .unwrap();
@@ -833,7 +904,7 @@ mod body_bound_tests {
     fn a_declared_length_over_the_figure_is_refused_with_nothing_read() {
         let count = ledger();
         let opened = Cell::new(false);
-        let read = block_on(read_bounded(count, Some("1025"), BOUNDS, || {
+        let read = block_on(read_untimed(count, Some("1025"), BOUNDS, || {
             opened.set(true);
             Ok(Some(chunks(&body_of(1025), 1, Rc::default())))
         }))
@@ -850,10 +921,10 @@ mod body_bound_tests {
     }
 
     #[test]
-    fn near_the_total_a_body_is_refused_unread_and_read_once_the_earlier_one_ends() {
+    fn a_chunk_that_would_pass_the_total_ends_the_read_with_503_and_gives_its_charge_back() {
         let count = ledger();
         let total = 2000;
-        let earlier = block_on(read_bounded(
+        let earlier = block_on(read_untimed(
             count,
             Some("1000"),
             BodyBounds::new(FIGURE, total),
@@ -862,30 +933,29 @@ mod body_bound_tests {
         .unwrap()
         .unwrap();
         assert_eq!(count.held(), 1000);
-        let opened = Cell::new(false);
-        let refused = block_on(read_bounded(
+        // 15 chunks of 64 fit (1,960 held), the 16th (41 bytes) would pass.
+        let pulled = Rc::new(Cell::new(0));
+        let refused = block_on(read_untimed(
             count,
             Some("1001"),
             BodyBounds::new(FIGURE, total),
-            || {
-                opened.set(true);
-                Ok(Some(chunks(&body_of(1001), 64, Rc::default())))
-            },
+            || Ok(Some(chunks(&body_of(1001), 64, pulled.clone()))),
         ))
         .unwrap()
         .unwrap_err();
         assert_eq!(
             refused,
             BodyRefusal::BodiesFull {
-                held: 1000,
+                held: 1960,
                 total: 2000
             }
         );
+        assert_eq!(refused.status(), 503);
         assert_eq!(refused.retry_after_seconds(), Some(2));
-        assert!(!opened.get(), "nothing read");
-        assert_eq!(count.held(), 1000);
+        assert_eq!(pulled.get(), 1001, "no chunk after the one refused");
+        assert_eq!(count.held(), 1000, "the refused body's charge given back");
         drop(earlier);
-        let later = block_on(read_bounded(
+        let later = block_on(read_untimed(
             count,
             Some("1001"),
             BodyBounds::new(FIGURE, total),
@@ -902,7 +972,7 @@ mod body_bound_tests {
     fn the_count_is_released_on_success_refusal_error_and_a_dropped_read() {
         // Success: handed over.
         let count = ledger();
-        let read = block_on(read_bounded(count, None, BOUNDS, || {
+        let read = block_on(read_untimed(count, None, BOUNDS, || {
             Ok(Some(chunks(&body_of(300), 50, Rc::default())))
         }))
         .unwrap()
@@ -911,7 +981,7 @@ mod body_bound_tests {
         let _bytes = read.into_vec();
         assert_eq!(count.held(), 0);
         // A refusal.
-        let read = block_on(read_bounded(count, None, BOUNDS, || {
+        let read = block_on(read_untimed(count, None, BOUNDS, || {
             Ok(Some(chunks(&body_of(2000), 50, Rc::default())))
         }))
         .unwrap();
@@ -922,7 +992,7 @@ mod body_bound_tests {
             Ok(vec![1u8; 100]),
             Err("the stream failed".to_string()),
         ]);
-        let read = block_on(read_bounded(count, Some("200"), BOUNDS, || {
+        let read = block_on(read_untimed(count, Some("200"), BOUNDS, || {
             Ok(Some(failing))
         }));
         assert!(
@@ -930,7 +1000,7 @@ mod body_bound_tests {
         );
         assert_eq!(count.held(), 0);
         // An error opening the body.
-        let read = block_on(read_bounded(count, Some("200"), BOUNDS, || {
+        let read = block_on(read_untimed(count, Some("200"), BOUNDS, || {
             Err::<Option<stream::Empty<std::result::Result<Vec<u8>, String>>>, _>(
                 AuthCloudflareError::TransportError("Body has already been read".into()),
             )
@@ -940,21 +1010,183 @@ mod body_bound_tests {
         // A read dropped part way (the request went away): one chunk, then
         // nothing more arrives; the future is polled once and dropped.
         let stalled = stream::iter(vec![Ok::<_, String>(vec![1u8; 100])]).chain(stream::pending());
-        let mut reading = Box::pin(read_bounded(count, Some("500"), BOUNDS, || {
+        let mut reading = Box::pin(read_untimed(count, Some("500"), BOUNDS, || {
             Ok(Some(stalled))
         }));
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(std::future::Future::poll(reading.as_mut(), &mut cx).is_pending());
-        assert_eq!(count.held(), 500);
+        assert_eq!(
+            count.held(),
+            100,
+            "the bytes that arrived, not the declared 500"
+        );
         drop(reading);
+        assert_eq!(count.held(), 0);
+    }
+
+    /// Poll a read once, as the runtime would when something arrives.
+    fn poll_once<F: Future>(read: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        let waker = futures::task::noop_waker();
+        read.poll(&mut std::task::Context::from_waker(&waker))
+    }
+
+    type Chunks = futures::channel::mpsc::UnboundedSender<std::result::Result<Vec<u8>, String>>;
+    type Arriving = futures::channel::mpsc::UnboundedReceiver<std::result::Result<Vec<u8>, String>>;
+
+    /// A body the test feeds chunk by chunk, and ends by dropping the sender.
+    fn arriving() -> (Chunks, Arriving) {
+        futures::channel::mpsc::unbounded()
+    }
+
+    /// A deadline the test fires, and a clock the test sets.
+    fn deadline() -> (
+        futures::channel::oneshot::Sender<()>,
+        impl Future<Output = ()>,
+    ) {
+        let (fire, fired) = futures::channel::oneshot::channel::<()>();
+        (fire, futures::FutureExt::map(fired, |_| ()))
+    }
+
+    #[test]
+    fn a_declared_length_within_the_figure_charges_nothing_at_admission() {
+        let count = ledger();
+        let (send, body) = arriving();
+        let mut reading = Box::pin(read_untimed(count, Some("1024"), BOUNDS, || Ok(Some(body))));
+        assert!(poll_once(reading.as_mut()).is_pending());
+        assert_eq!(count.held(), 0, "admitted at the figure, nothing charged");
+        send.unbounded_send(Ok(vec![1u8; 100])).unwrap();
+        assert!(poll_once(reading.as_mut()).is_pending());
+        assert_eq!(count.held(), 100, "charged as it arrives");
+        drop(send);
+        let read = match poll_once(reading.as_mut()) {
+            std::task::Poll::Ready(read) => read.unwrap(),
+            std::task::Poll::Pending => panic!("the body ended"),
+        };
+        assert_eq!(read.expect("served").into_vec(), vec![1u8; 100]);
+        drop(reading);
+        assert_eq!(count.held(), 0);
+    }
+
+    #[test]
+    fn bodies_that_declare_the_figure_and_send_nothing_do_not_stop_another_body() {
+        let count = ledger();
+        let bounds = BodyBounds::new(FIGURE, 2 * FIGURE);
+        let mut silent = Vec::new();
+        let mut senders = Vec::new();
+        for _ in 0..3 {
+            let (send, body) = arriving();
+            let mut reading =
+                Box::pin(read_untimed(count, Some("1024"), bounds, || Ok(Some(body))));
+            assert!(poll_once(reading.as_mut()).is_pending());
+            silent.push(reading);
+            senders.push(send);
+        }
+        assert_eq!(
+            count.held(),
+            0,
+            "three declared the figure, none sent a byte"
+        );
+        let body = body_of(FIGURE as usize);
+        let served = block_on(read_untimed(count, Some("1024"), bounds, || {
+            Ok(Some(chunks(&body, 256, Rc::default())))
+        }))
+        .unwrap()
+        .expect("read and served while the three are open");
+        assert_eq!(served.into_vec(), body);
+        assert_eq!(count.held(), 0);
+        drop(silent);
+        drop(senders);
+        assert_eq!(count.held(), 0);
+    }
+
+    #[test]
+    fn a_body_that_stops_arriving_is_ended_at_the_deadline_with_its_charge_given_back() {
+        let count = ledger();
+        let bounds = BOUNDS.with_body_deadline(std::time::Duration::from_millis(250));
+        let clock = Cell::new(1_000u64);
+        let (fire, at_deadline) = deadline();
+        let (send, body) = arriving();
+        let mut reading = Box::pin(read_bounded(
+            count,
+            Some("500"),
+            bounds,
+            at_deadline,
+            || clock.get(),
+            || Ok(Some(body)),
+        ));
+        // The read starts at 1,000; chunks keep arriving, and the deadline
+        // covers the whole read, not each chunk.
+        assert!(poll_once(reading.as_mut()).is_pending());
+        for at in [1_050, 1_150] {
+            clock.set(at);
+            send.unbounded_send(Ok(vec![2u8; 50])).unwrap();
+            assert!(poll_once(reading.as_mut()).is_pending());
+        }
+        assert_eq!(count.held(), 100);
+        clock.set(1_250);
+        fire.send(()).unwrap();
+        let refused = match poll_once(reading.as_mut()) {
+            std::task::Poll::Ready(read) => read.unwrap().unwrap_err(),
+            std::task::Poll::Pending => panic!("ended at the deadline"),
+        };
+        assert_eq!(
+            refused,
+            BodyRefusal::TimedOut {
+                held: 100,
+                waited_ms: 250,
+                deadline_ms: 250
+            }
+        );
+        assert_eq!(count.held(), 0, "its charge given back");
+        assert_eq!(refused.status(), 408);
+        assert_eq!(
+            refused.to_json().to_string(),
+            r#"{"code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 0.25 seconds, the longest this host waits for one: a bound of this host."}"#
+        );
+        assert_eq!(
+            refused.log_line(),
+            "auth.body_refused code=ERR_AUTH_BODY_TIMEOUT held=100 waited=250"
+        );
+        drop(send);
+    }
+
+    #[test]
+    fn a_body_that_completes_just_inside_the_deadline_is_served() {
+        let count = ledger();
+        let bounds = BOUNDS.with_body_deadline(std::time::Duration::from_millis(250));
+        let (fire, at_deadline) = deadline();
+        let (send, body) = arriving();
+        let mut reading = Box::pin(read_bounded(
+            count,
+            None,
+            bounds,
+            at_deadline,
+            || 0,
+            || Ok(Some(body)),
+        ));
+        assert!(poll_once(reading.as_mut()).is_pending());
+        let whole = body_of(600);
+        for part in whole.chunks(200) {
+            send.unbounded_send(Ok(part.to_vec())).unwrap();
+        }
+        // The body's end arrives, and the deadline fires, before the read is
+        // next polled: the body had ended inside the deadline.
+        drop(send);
+        fire.send(()).unwrap();
+        let read = match poll_once(reading.as_mut()) {
+            std::task::Poll::Ready(read) => read.unwrap().expect("served"),
+            std::task::Poll::Pending => panic!("the body ended"),
+        };
+        assert_eq!(count.held(), 600);
+        assert_eq!(read.into_vec(), whole);
         assert_eq!(count.held(), 0);
     }
 
     #[test]
     fn a_request_with_no_body_reads_as_an_empty_body() {
         let count = ledger();
-        let read = block_on(read_bounded(count, None, BOUNDS, || {
+        let read = block_on(read_untimed(count, None, BOUNDS, || {
             Ok(None::<stream::Empty<std::result::Result<Vec<u8>, String>>>)
         }))
         .unwrap()

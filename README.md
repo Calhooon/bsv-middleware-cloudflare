@@ -137,33 +137,36 @@ figure names it with `verify_brc29_payment_budgeted_with_limits` (a slice) or `v
 (a source), each the `_with_memory_limit` function with a last `payment_bytes_limit: Option<usize>`; `None` means the
 default.
 
-### A request body larger than this host reads: 413, and 503 while it holds as many as it reads at once
+### A request body larger than this host reads: 413; 503 while it holds as many as it reads at once; 408 when it does not arrive in time
 
 The auth layer reads a request's body before it authenticates the caller (the BRC-104 signature covers the body), at
 three places: a general message (`process_auth*`), the handshake (`/.well-known/auth`) and the session lane
 (`process_auth_lane*`). At each it runs one bounded reader, in this order, before any session is looked up or written
 and before any signature is verified:
 
-1. **The declared length.** A `Content-Length` over `max_request_body_bytes` is refused with nothing read.
-2. **The total.** The layer keeps one count per isolate of the request-body bytes it holds at this moment, every
-   request counted together. A body whose declared length would take the count past `max_held_body_bytes` is not
-   read. A body with no declared length is counted as it arrives, and is refused once the next chunk would take the
-   count past the total.
-3. **The read.** The body is read from the request's stream as it arrives into one buffer, which never has room for
-   more than `max_request_body_bytes` + 1 bytes; once it holds one byte past the figure no further chunk is pulled and
-   the body is refused. That buffer is the `body` handed to the host.
+1. **The declared length.** A `Content-Length` over `max_request_body_bytes` is refused with nothing read. This is the
+   only use of the declared length: it charges nothing to the total and reserves nothing.
+2. **The read, charged as it arrives.** The body is read from the request's stream as it arrives. Each chunk is
+   charged to the isolate's count (below) before it is kept, into one buffer that grows with what has arrived and
+   never has room for more than `max_request_body_bytes` + 1 bytes. Once the buffer holds one byte past the figure no
+   further chunk is pulled and the body is refused (413). A chunk that would take the count past
+   `max_held_body_bytes` ends the read (503), and everything the body had charged is given back. That buffer is the
+   `body` handed to the host.
+3. **The deadline.** The whole read, not each chunk, has `body_deadline` to complete. A body that has not arrived in
+   full by then is not read further (408), and everything it had charged is given back.
 
-Both figures are this host's, held in one `BodyBounds` value. The defaults apply by themselves; to name its own
+The figures are this host's, held in one `BodyBounds` value. The defaults apply by themselves; to name its own
 figures a host calls the `_with_body_bounds` twin of the entry point it already calls:
 
 ```rust,ignore
-// The defaults (8 MiB and 32 MiB) apply by themselves:
+// The defaults (8 MiB, 32 MiB and 30 seconds) apply by themselves:
 let auth = process_auth(req, &env, &auth_options).await?;
 
 // A host's own figures: the same call through its `_with_body_bounds` twin.
 let bounds = BodyBounds::default()
     .with_max_request_body_bytes(12 * 1024 * 1024) // the most of one request's body
-    .with_max_held_body_bytes(48 * 1024 * 1024); // the most held at once in this isolate
+    .with_max_held_body_bytes(48 * 1024 * 1024) // the most held at once in this isolate
+    .with_body_deadline(std::time::Duration::from_secs(20)); // the longest a body's read runs
 let auth = process_auth_with_body_bounds(req, &env, &auth_options, bounds).await?;
 ```
 
@@ -176,13 +179,18 @@ the suffix apply `BodyBounds::default()`.
 |---|---|---|
 | `max_request_body_bytes` | `DEFAULT_MAX_REQUEST_BODY_BYTES`, 8,388,608 (8 MiB) | the reference's figure |
 | `max_held_body_bytes` | `DEFAULT_MAX_HELD_BODY_BYTES`, 33,554,432 (32 MiB): four bodies at the default bound | one total for the isolate, smaller than the reference's (below) |
+| `body_deadline` | `DEFAULT_BODY_DEADLINE`, 30 seconds | the reference's figure |
 
-A host names a total at least its bound on one request, or a body at the bound is never read. The count covers what
-the layer holds: a body is counted from the moment it is admitted until the layer hands it to the host (the `body` of
-`AuthResult::Authenticated` or `LaneAuthResult::Laned`, from then on the host's) or drops it, on every path: an answer,
-a refusal, a fault, a request that goes away while it is read. The total is one figure for the isolate and does not
-tell a known caller from an unknown one: the layer holds no session in the isolate (sessions live in the host's
-store), and telling them apart would cost a storage round trip before every read.
+The layer keeps one count per isolate of the request-body bytes it holds at this moment, every request it is reading
+counted together. A host names a total at least its bound on one request, or a body at the bound is never read. A
+body is counted from its first byte until the layer hands it to the host (the `body` of `AuthResult::Authenticated` or
+`LaneAuthResult::Laned`, from then on the host's) or drops it, on every path: an answer, a refusal, a fault, a request
+that goes away while it is read. The total bounds the bodies this layer is holding while their callers are not yet
+authenticated; it does not bound the bodies that authenticated requests' handlers are still holding, because a body
+is given back to the count when it is handed to the host, and a host bounds those by its own work. The total is one
+figure for the isolate and does not tell a known caller from an unknown one: the layer holds no session in the isolate
+(sessions live in the host's store), and telling them apart would cost a storage round trip before every read. The
+deadline runs on the Worker's timer (`worker::Delay`, `setTimeout`).
 
 The answers are the layer's own, unsigned (no caller is authenticated yet), with the CORS headers:
 
@@ -190,38 +198,43 @@ The answers are the layer's own, unsigned (no caller is authenticated yet), with
 |---|---|---|
 | a declared length over `max_request_body_bytes` (nothing read) | 413 | `ERR_AUTH_BODY_TOO_LARGE` |
 | a body that reaches one byte past `max_request_body_bytes` as it is read | 413 | `ERR_AUTH_BODY_TOO_LARGE` |
-| a body that would take the isolate's count past `max_held_body_bytes` | 503, `Retry-After: 2` | `ERR_AUTH_BODIES_FULL` |
+| a chunk that would take the isolate's count past `max_held_body_bytes` | 503, `Retry-After: 2` | `ERR_AUTH_BODIES_FULL` |
+| a body that has not arrived in full within `body_deadline` | 408 | `ERR_AUTH_BODY_TIMEOUT` |
 
 ```json
 {"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is 8388609 bytes, and this host reads at most 8388608 bytes of a request: a bound of this host.","budget":8388608,"size":8388609}
 {"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is more than 8388608 bytes, the most this host reads of a request: a bound of this host.","budget":8388608}
 {"code":"ERR_AUTH_BODIES_FULL","description":"This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this host, not a fault of the request."}
+{"code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 30 seconds, the longest this host waits for one: a bound of this host."}
 ```
 
 Each refusal logs one line, for a host to count them: `auth.body_refused code=ERR_AUTH_BODY_TOO_LARGE size=<bytes or
-none> budget=<bytes>` or `auth.body_refused code=ERR_AUTH_BODIES_FULL held=<bytes> total=<bytes>`. A
-`Content-Length` that is not decimal digits is read as no declared length. A request with no auth headers is not read
-by the layer (it answers 401, or passes the request through under `allow_unauthenticated`), so the bounds do not apply
-to it. `CloudflareTransport::extract_auth_message` and `extract_auth_message_digest` read through the same reader at
-the two defaults; a body refused there is `Err(AuthCloudflareError::TransportError(..))` carrying the description.
-The core's `body_bound` module holds the figures, the count (`BodyLedger`), the buffer (`BoundedBody`) and the refusal
-(`BodyRefusal`), re-exported at this crate's root.
+none> budget=<bytes>`, `auth.body_refused code=ERR_AUTH_BODIES_FULL held=<bytes> total=<bytes>` (the isolate's count
+when the chunk was refused) or `auth.body_refused code=ERR_AUTH_BODY_TIMEOUT held=<bytes> waited=<ms>` (the bytes of
+that body that had arrived). A `Content-Length` that is not decimal digits is read as no declared length. A request
+with no auth headers is not read by the layer (it answers 401, or passes the request through under
+`allow_unauthenticated`), so the bounds do not apply to it. `CloudflareTransport::extract_auth_message` and
+`extract_auth_message_digest` read through the same reader at the defaults; a body refused there is
+`Err(AuthCloudflareError::TransportError(..))` carrying the description. The core's `body_bound` module holds the
+figures, the count (`BodyLedger`), the buffer (`BoundedBody`) and the refusal (`BodyRefusal`), re-exported at this
+crate's root.
 
 The reference's auth middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/auth-express-middleware`)
 names 8 MiB for one request (`DEFAULT_MAX_REQUEST_BYTES`, `src/index.ts:52`) and, when it collects the raw body in the
 layer, refuses a declared length over it before reading and stops at it while reading, both 413
-(`src/rawRequestBody.ts:50-51`, `:87`), and keeps a total across the bodies it is collecting, 64 MiB
-(`rawRequestBody.ts:19`), over which a request is answered 503 (`:88`). The first default here matches the
-reference's. The total differs in figure, because a Worker's isolate is memory-limited and serves several requests at
-once, and matches in the 503. Other differences: the reference collects the raw body in the layer only when the host sets
-`captureRawBody` (`index.ts:149`, `:2209-2220`), and this layer always does; the reference answers one code,
-`ERR_AUTH_BODY`, with `Connection: close` and no `Retry-After` (`index.ts:2252-2258`), and this layer answers two
-codes, with `budget` and `size`, and `Retry-After` on the 503; the reference releases its count when the response
-finishes or closes (`rawRequestBody.ts:55-64`), and this layer when it hands the body to the host, which owns it from
-then on; the reference's total is not a setting (its constructor's default, `index.ts:2211-2215`), and here it is;
-the reference also refuses a malformed `Content-Length` (400, `rawRequestBody.ts:41-49`), a non-identity
-`Content-Encoding` (415, `:35-40`), a body that differs from its declared length (400, `:94`), a read past its timeout
-(408, `:101`) and captures past a count of pending ones (503, `:34`), and this layer adds none of those answers.
+(`src/rawRequestBody.ts:50-51`, `:87`); it counts each chunk as it arrives against a total across the bodies it is
+collecting, 64 MiB (`rawRequestBody.ts:19`), answered 503 (`:88-90`); and it gives the read 30 seconds
+(`index.ts:2213`), answered 408 (`rawRequestBody.ts:101`). The bound on one request, the deadline, the counting as a
+body arrives and the three statuses match the reference's. The total differs in figure, because a Worker's isolate
+is memory-limited and serves several requests at once. Other differences: the reference collects the raw body in the
+layer only when the host sets `captureRawBody` (`index.ts:149`, `:2209-2220`), and this layer always does; the
+reference answers one code, `ERR_AUTH_BODY`, with `Connection: close` and no `Retry-After` (`index.ts:2252-2258`),
+and this layer answers three codes, with `budget` and `size` on a 413 and `Retry-After` on the 503; the reference gives
+a body's count back when the response finishes or closes (`rawRequestBody.ts:55-64`), and this layer when it hands
+the body to the host; the reference's total is not a setting (its constructor's default, `index.ts:2211-2215`), and
+here it is; the reference also refuses a malformed `Content-Length` (400, `rawRequestBody.ts:41-49`), a non-identity
+`Content-Encoding` (415, `:35-40`), a body that differs from its declared length (400, `:94`) and captures past a
+count of pending ones (503, `:34`), and this layer adds none of those answers.
 
 ## Sources, multipart payments and work budgets
 

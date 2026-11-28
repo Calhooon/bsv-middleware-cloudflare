@@ -152,13 +152,14 @@ mod api_surface_tests;
 /// module, so an adopter can reach the words and the traits without a second
 /// dependency line (`bsv_middleware_cloudflare::core::PaymentVerdict`).
 pub use bsv_middleware_core as core;
-/// The auth layer's bounds on request bodies: the two figures a host names
-/// to the `process_auth*_with_body_bounds` entry points ([`BodyBounds`]), the
+/// The auth layer's bounds on request bodies: the figures a host names to
+/// the `process_auth*_with_body_bounds` entry points ([`BodyBounds`]), the
 /// defaults the entry points without the suffix apply, the refusal and its
-/// two codes.
+/// three codes.
 pub use bsv_middleware_core::body_bound::{
-    BodyBounds, BodyRefusal, DEFAULT_MAX_HELD_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES,
-    ERR_AUTH_BODIES_FULL, ERR_AUTH_BODY_TOO_LARGE,
+    BodyBounds, BodyRefusal, DEFAULT_BODY_DEADLINE, DEFAULT_MAX_HELD_BODY_BYTES,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, ERR_AUTH_BODIES_FULL, ERR_AUTH_BODY_TIMEOUT,
+    ERR_AUTH_BODY_TOO_LARGE,
 };
 pub use bsv_middleware_core::{
     payment_subject_txid, HeaderService, PaymentFault, PaymentPrefixStore, PaymentVerdict,

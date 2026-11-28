@@ -31,9 +31,10 @@
 //!   payloads, the header pairs a message is sent as.
 //! - [`body_bound`]: the auth layer's bounds on request bodies: at most
 //!   [`DEFAULT_MAX_REQUEST_BODY_BYTES`] of one request, and at most
-//!   [`DEFAULT_MAX_HELD_BODY_BYTES`] held at once in one isolate
-//!   ([`BodyLedger`], [`BoundedBody`], [`BodyRefusal`]), unless the host
-//!   names other figures.
+//!   [`DEFAULT_MAX_HELD_BODY_BYTES`] held at once in one isolate, each body
+//!   charged as it arrives, and a body that has not arrived within
+//!   [`DEFAULT_BODY_DEADLINE`] not read further ([`BodyLedger`],
+//!   [`BoundedBody`], [`BodyRefusal`]), unless the host names other figures.
 //! - [`auth`]: BRC-103 message build and verify over a [`SessionBinding`]:
 //!   sign, verify against the session's identity, the handshake's
 //!   `InitialResponse`, the signed general message that carries a response.
@@ -90,8 +91,9 @@ pub mod verdict;
 pub use auth::{AuthError, SessionBinding};
 pub use body_bound::{
     declared_length, BodyBounds, BodyLedger, BodyRefusal, BoundedBody,
-    BODIES_FULL_RETRY_AFTER_SECONDS, DEFAULT_MAX_HELD_BODY_BYTES, DEFAULT_MAX_REQUEST_BODY_BYTES,
-    ERR_AUTH_BODIES_FULL, ERR_AUTH_BODY_TOO_LARGE,
+    BODIES_FULL_RETRY_AFTER_SECONDS, DEFAULT_BODY_DEADLINE, DEFAULT_MAX_HELD_BODY_BYTES,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, ERR_AUTH_BODIES_FULL, ERR_AUTH_BODY_TIMEOUT,
+    ERR_AUTH_BODY_TOO_LARGE,
 };
 pub use brc104::{auth_headers, HttpRequestData, HttpResponseData};
 pub use brc29::{

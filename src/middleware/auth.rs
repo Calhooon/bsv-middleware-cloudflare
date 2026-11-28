@@ -362,8 +362,8 @@ fn refusal_response(refusal: &AuthRefusal) -> Result<Response> {
 }
 
 /// Render a body the layer did not read (or stopped reading): 413
-/// `ERR_AUTH_BODY_TOO_LARGE` or 503 `ERR_AUTH_BODIES_FULL` with
-/// `Retry-After`, the JSON body of [`BodyRefusal::to_json`], the CORS headers,
+/// `ERR_AUTH_BODY_TOO_LARGE`, 503 `ERR_AUTH_BODIES_FULL` with `Retry-After`,
+/// or 408 `ERR_AUTH_BODY_TIMEOUT`, the JSON body of [`BodyRefusal::to_json`], the CORS headers,
 /// unsigned (no caller is authenticated yet), and one `auth.body_refused` line.
 fn body_refusal_response(refusal: &BodyRefusal) -> Result<Response> {
     body_refused_log(&refusal.log_line());
@@ -402,9 +402,10 @@ pub async fn process_auth(
 }
 
 /// [`process_auth`] with the host's own body bounds: the layer reads at most
-/// `bounds.max_request_body_bytes` of the request's body and holds at most
-/// `bounds.max_held_body_bytes` of request bodies at once in this isolate.
-/// [`process_auth`] applies [`BodyBounds::default`].
+/// `bounds.max_request_body_bytes` of the request's body, within
+/// `bounds.body_deadline`, and holds at most `bounds.max_held_body_bytes` of
+/// request bodies at once in this isolate while their callers are not yet
+/// authenticated. [`process_auth`] applies [`BodyBounds::default`].
 pub async fn process_auth_with_body_bounds(
     req: Request,
     env: &Env,
@@ -528,7 +529,8 @@ async fn authenticate<S: SessionStorage + ?Sized>(
     }
 
     // The body, bounded and counted, before any session or signature work:
-    // the declared length, the total, then the read.
+    // the declared length, then the read, each chunk charged to the total,
+    // within the deadline.
     let body = match CloudflareTransport::read_body(&mut req, bounds).await? {
         Ok(body) => body,
         Err(refusal) => return Ok(AuthResult::Response(body_refusal_response(&refusal)?)),
@@ -917,7 +919,8 @@ async fn handle_handshake_request<S: SessionStorage + ?Sized>(
     bounds: BodyBounds,
 ) -> Result<AuthResult> {
     // The body, bounded and counted, before any session or signature work:
-    // the declared length, the total, then the read.
+    // the declared length, then the read, each chunk charged to the total,
+    // within the deadline.
     let body = match CloudflareTransport::read_body(&mut req, bounds).await? {
         Ok(body) => body,
         Err(refusal) => return Ok(AuthResult::Response(body_refusal_response(&refusal)?)),
@@ -1163,7 +1166,8 @@ pub async fn process_auth_lane_with_storage_with_body_bounds<S: SessionStorage +
             .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?;
         let path_and_query = lane::path_and_query(url.path(), url.query());
         // The body, bounded and counted, before the store verifies the lane:
-        // the declared length, the total, then the read.
+        // the declared length, then the read, each chunk charged to the total,
+        // within the deadline.
         let body = match CloudflareTransport::read_body(&mut req, bounds).await? {
             Ok(body) => body,
             Err(refusal) => {
@@ -2732,13 +2736,13 @@ mod tests {
     /// body read under the bounds is dropped with the answer.
     #[tokio::test]
     async fn the_count_is_released_at_a_refusal_later_in_the_layer() {
-        use crate::transport::cloudflare::read_bounded;
+        use crate::transport::cloudflare::read_untimed;
         use bsv_middleware_core::body_bound::BodyLedger;
         let count: &'static BodyLedger = Box::leak(Box::new(BodyLedger::new()));
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
         let message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "later-nonce");
         let judged = async {
-            let body = read_bounded(count, Some("64"), BodyBounds::new(1024, 4096), || {
+            let body = read_untimed(count, Some("64"), BodyBounds::new(1024, 4096), || {
                 Ok(Some(futures::stream::iter(vec![Ok::<_, String>(vec![
                     9u8;
                     64
@@ -2810,7 +2814,7 @@ mod tests {
     /// reader refuses at the host's figure.
     #[test]
     fn a_hosts_bound_on_one_request_reaches_the_reader() {
-        use crate::transport::cloudflare::read_bounded;
+        use crate::transport::cloudflare::read_untimed;
         use bsv_middleware_core::body_bound::BodyLedger;
         let whole = include_str!("auth.rs");
         let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
@@ -2832,7 +2836,7 @@ mod tests {
         let count: &'static BodyLedger = Box::leak(Box::new(BodyLedger::new()));
         let bounds = BodyBounds::default().with_max_request_body_bytes(64);
         let one = |len: usize| futures::stream::iter(vec![Ok::<_, String>(vec![7u8; len])]);
-        let refused = futures::executor::block_on(read_bounded(count, Some("65"), bounds, || {
+        let refused = futures::executor::block_on(read_untimed(count, Some("65"), bounds, || {
             Ok(Some(one(65)))
         }))
         .unwrap();
@@ -2844,7 +2848,7 @@ mod tests {
             })
         );
         let unread =
-            futures::executor::block_on(read_bounded(count, None, bounds, || Ok(Some(one(65)))))
+            futures::executor::block_on(read_untimed(count, None, bounds, || Ok(Some(one(65)))))
                 .unwrap();
         assert_eq!(
             unread.err(),
@@ -2853,7 +2857,7 @@ mod tests {
                 budget: 64
             })
         );
-        let read = futures::executor::block_on(read_bounded(count, Some("64"), bounds, || {
+        let read = futures::executor::block_on(read_untimed(count, Some("64"), bounds, || {
             Ok(Some(one(64)))
         }))
         .unwrap()
@@ -2862,26 +2866,24 @@ mod tests {
         assert_eq!(count.held(), 0);
     }
 
-    /// A host's own total reaches the isolate's count: a body that would take
-    /// the count past the host's figure is not read (503), and is read once
-    /// the earlier body ends.
+    /// A host's own total reaches the isolate's count: a chunk that would take
+    /// the count past the host's figure ends that body's read (503), and the
+    /// body is read once the earlier body ends.
     #[test]
     fn a_hosts_total_reaches_the_count() {
-        use crate::transport::cloudflare::read_bounded;
+        use crate::transport::cloudflare::read_untimed;
         use bsv_middleware_core::body_bound::BodyLedger;
         let count: &'static BodyLedger = Box::leak(Box::new(BodyLedger::new()));
         let bounds = BodyBounds::new(64, 100);
         let one = |len: usize| futures::stream::iter(vec![Ok::<_, String>(vec![7u8; len])]);
-        let earlier = futures::executor::block_on(read_bounded(count, Some("60"), bounds, || {
+        let earlier = futures::executor::block_on(read_untimed(count, Some("60"), bounds, || {
             Ok(Some(one(60)))
         }))
         .unwrap()
         .expect("under the host's total");
         let held = count.held();
-        assert!(held >= 60);
-        let opened = std::cell::Cell::new(false);
-        let refused = futures::executor::block_on(read_bounded(count, Some("64"), bounds, || {
-            opened.set(true);
+        assert_eq!(held, 60);
+        let refused = futures::executor::block_on(read_untimed(count, Some("64"), bounds, || {
             Ok(Some(one(64)))
         }))
         .unwrap();
@@ -2889,10 +2891,9 @@ mod tests {
             refused.err(),
             Some(BodyRefusal::BodiesFull { held, total: 100 })
         );
-        assert!(!opened.get(), "not read");
-        assert_eq!(count.held(), held);
+        assert_eq!(count.held(), held, "the refused body's charge given back");
         drop(earlier);
-        let later = futures::executor::block_on(read_bounded(count, Some("64"), bounds, || {
+        let later = futures::executor::block_on(read_untimed(count, Some("64"), bounds, || {
             Ok(Some(one(64)))
         }))
         .unwrap()
