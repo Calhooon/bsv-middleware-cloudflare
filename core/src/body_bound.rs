@@ -228,11 +228,19 @@ impl BodyLedger {
     /// Charge `bytes` if the count stays at or under `total`; otherwise the
     /// count as it stood.
     fn charge(&self, bytes: u64, total: u64) -> Result<(), u64> {
-        self.held
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
-                held.checked_add(bytes).filter(|after| *after <= total)
-            })
-            .map(|_| ())
+        let mut held = self.held.load(Ordering::SeqCst);
+        loop {
+            let Some(after) = held.checked_add(bytes).filter(|after| *after <= total) else {
+                return Err(held);
+            };
+            match self
+                .held
+                .compare_exchange_weak(held, after, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Ok(()),
+                Err(now) => held = now,
+            }
+        }
     }
 
     fn release(&self, bytes: u64) {
