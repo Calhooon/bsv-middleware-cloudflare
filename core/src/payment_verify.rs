@@ -317,9 +317,9 @@ fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
 /// about 13 times the bytes on its stack. A Worker holds the request and its
 /// own state beside the verifier, so this door names a figure well under that
 /// ceiling. An ordinary payment's scripts hold well under a kilobyte of
-/// stack, so no ordinary payment is near it. bsv-rs's own default,
-/// 32,000,000 bytes, is above what an isolate can afford, so this door never
-/// leaves the budget to it. An input whose script the interpreter declines
+/// stack, so no ordinary payment is near it. bsv-rs's own default sets no
+/// budget, so this door never leaves the budget to it. The budget bounds a
+/// script step's working memory as it bounds an element's storage. An input whose script the interpreter declines
 /// memory for under the budget is not judged:
 /// [`UnverifiableReason::MemoryNotJudged`], naming the unproven transaction
 /// (the payment itself or one of its ancestors), the input and this budget. The bound
@@ -370,7 +370,7 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
 /// script to `n` bytes per stack (the advisory asks for a figure at or below
 /// a sixteenth of the host's memory ceiling; `n` is passed to bsv-rs as
 /// given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
-/// own 32,000,000-byte default. A decline under the budget is
+/// own default (no budget). A decline under the budget is
 /// [`Unverifiable`](PaymentVerdict::Unverifiable) with
 /// [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged)
 /// ([`PaymentVerdict::is_memory_decline`]): not judged at this host's bound,

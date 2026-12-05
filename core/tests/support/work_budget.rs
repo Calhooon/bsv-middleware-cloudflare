@@ -980,7 +980,7 @@ async fn a_spend_past_the_default_memory_budget_is_declined_by_every_door() {
         .unwrap(),
     );
     // The new door given `None` holds every script to the default, not to
-    // bsv-rs's 32,000,000.
+    // bsv-rs's own default (no budget).
     assert_memory_decline(&run_with_memory(&p, None).await.unwrap().unwrap_err());
     assert_memory_decline(
         &run_with_memory(&p, Some(bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT))
