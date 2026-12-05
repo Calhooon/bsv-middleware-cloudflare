@@ -3,6 +3,18 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## 0.5.0 (adapter 0.8.0) - 2026-12-05
+
+- Builds on bsv-rs 0.9: the requirement is `bsv-rs = "0.9"` (caret, any 0.9.x), feature lists and Rust 1.88 unchanged. The public items that carry bsv-rs types (`ChainTip`, the wallet and key types the auth and refund rules take) are bsv-rs 0.9's, so a host moves to bsv-rs 0.9 with this release.
+- A host's own `HeaderService::mining_tip` builds its `ChainTip` through bsv-rs 0.9's constructor: `ChainTip::new(height, median_time_past).with_genesis_height(..).with_csv_height(..)`.
+- The full check (`verify_brc29_payment`, `verify_brc29_payment_verified`, the stream doors) runs an unproven spend under bsv-rs 0.9's default evaluation mode: an unlocking script must be push-only at a transaction version of 1 or below alone, and the Chronicle opcodes run at every version.
+- The per-stack memory budget (`DEFAULT_STACK_MEMORY_LIMIT`, 1,000,000 bytes, or the host's figure) bounds a script step's working memory as it bounds an element's storage: a spend whose step needs more is `MemoryNotJudged` naming the budget in force.
+- The streaming reader judges a BEEF whatever the order of its entries. An `InvalidBeef` refusal's `kind` names one of bsv-rs 0.9's kinds (which add `DuplicateOffset`, `LeftDuplicateBelow`, `ElementDisagrees` and `StepIsTransaction`).
+- A spend the reader does not judge under the door's work limit is `SpendRefused` (the payer's side), its `why` naming the cause: `script declined under a work resource bound: WorkBudgetExceeded { input, budget, work_done }`. An answer of the reader this version does not read is `MalformedTransaction`, never accepted.
+- Session nonces and derivation prefixes are issued and checked by bsv-rs 0.9's nonce helpers; hosts that check each other's prefixes move together.
+- Pinned by `tests/spend_default_mode.rs` and `payment_verify`'s `a_work_decline_is_spend_refused_on_the_payers_side`.
+- Migration: a lock move to core 0.5.0 (adapter 0.8.0) and bsv-rs 0.9, with the `ChainTip` constructor above where a host builds one. The 22 vectors are unchanged.
+
 ## 0.4.8 (adapter 0.7.9) - 2026-11-28
 
 - The SDK floor moves from `bsv-rs = "0.8.14"` to `bsv-rs = "0.8.15"` (caret, so a later 0.8 patch resolves), feature lists and Rust 1.88 unchanged. bsv-rs 0.8.15 is the patched version named by six published bsv-rs advisories: GHSA-f2rq-878r-pgxv, GHSA-jx5m-j63r-7fgw, GHSA-pfv3-7r7f-mhgh, GHSA-jjhc-7hvh-c3hm, GHSA-mp9c-g2q9-q3qw and GHSA-jgrp-wvcx-vxf3. A requirement of `"0.8.15"` admits no bsv-rs below it, so a host's lock holds 0.8.15 or later.

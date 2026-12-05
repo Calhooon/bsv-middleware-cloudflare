@@ -3,6 +3,16 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## Core 0.5.0 and adapter 0.8.0 - 2026-12-05
+
+- Both crates build on bsv-rs 0.9: the requirement is `bsv-rs = "0.9"` (caret, any 0.9.x), feature lists and Rust 1.88 unchanged; the adapter depends on core `0.5.0`. The public items that carry bsv-rs types are bsv-rs 0.9's, so a host moves to bsv-rs 0.9 with this release; the test Worker's lock (`tests/workerd/Cargo.lock`) resolves bsv-rs 0.9.1.
+- The core's answers that differ, each as it is now (the core's changelog has them in full): the full check runs an unproven spend under bsv-rs 0.9's default evaluation mode (push-only unlocking scripts at version 1 or below alone; the Chronicle opcodes at every version); the per-stack memory budget bounds a script step's working memory as it bounds an element's storage (422 `ERR_PAYMENT_MEMORY` past it); the streaming reader judges a BEEF whatever the order of its entries; a work decline is `SpendRefused` (400), its reason naming `WorkBudgetExceeded { input, budget, work_done }`.
+- The auth layer validates a peer's certificates with bsv-rs 0.9's `validate_certificates`, which checks each certificate against the requested set and takes at most 100 in a message.
+- Session nonces and derivation prefixes are issued and checked by bsv-rs 0.9's nonce helpers; deploy each Worker at 100 percent, so hosts that check each other's prefixes move together.
+- `issue_refund` (feature `refund`): a merge bsv-rs refuses while the refund's Atomic BEEF is built is `RefundError::BeefConstruction`.
+- `UrlHeaderService`'s mining tip is built through bsv-rs 0.9's `ChainTip` constructor; a host's own `HeaderService::mining_tip` builds it as `ChainTip::new(height, median_time_past).with_genesis_height(..).with_csv_height(..)`.
+- Migration: a lock move to adapter 0.8.0 / core 0.5.0 and bsv-rs 0.9, with the `ChainTip` constructor above where a host builds one. No other call shape moves. The 22 vectors are unchanged.
+
 ## Core 0.4.8 and adapter 0.7.9 - 2026-11-28
 
 - Both SDK floors move from `bsv-rs = "0.8.14"` to `bsv-rs = "0.8.15"` (caret, so a later 0.8 patch resolves), feature lists and Rust 1.88 unchanged; the adapter depends on core `0.4.8`. A requirement of `"0.8.15"` admits no bsv-rs below it, so a host's lock holds 0.8.15 or later.
