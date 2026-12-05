@@ -230,7 +230,10 @@ lives here; the caller may bound work per input.
 `verify_brc29_payment` runs, in order: the service gate (`None` is `NoHeaderService`, fail closed, before the bytes
 are read); the reader (a valid BEEF whose unproven transactions spend the parent outputs it carries; invalid bytes
 are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, a refused spend `SpendRefused { txid, input, .. }`, at
-the soonest fault in stream order); the subject's output (`WrongScript`, then `Underpaid`); a proof's presence (none
+the soonest fault in stream order); with no Atomic prefix, a transaction written last that no other entry of the BEEF
+spends (else `Unverifiable` with `SubjectNotLast { last, spent_by }`, the door's own answer: "This door judges the
+transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before
+it, spends it."; the adapter's 400 `ERR_SUBJECT_NOT_LAST`); the subject's output (`WrongScript`, then `Underpaid`); a proof's presence (none
 is `Unverifiable` with `NoProof { txid }`, the transaction whose proof is absent); then SPV through the header
 service, each distinct root lowest height first: a root that differs from its header is `RootMismatch`; a root the
 service could not answer makes the verdict `Unverifiable` with `HeaderLookupFailed { height, .. }`, a refusal (fail
@@ -303,7 +306,8 @@ and single-process hosts. `PAYMENT_NONCE_SCOPE` is deprecated and retained as a 
 
 - `brc29`: BRC-29 derivation (`expected_locking_script`, the sender's side, the derivation-prefix HMAC nonce)
   and the pays-us-correctly check (`verify_payment_output`). `payment_subject_txid` uses the same
-  subject selection: the Atomic BEEF's named transaction, otherwise the last transaction.
+  subject selection: the Atomic BEEF's named transaction, otherwise the last transaction, which no other entry may
+  spend (else `SubjectNotLast`).
 - `spv`: the per-root decision (`decide_root`, pinned by a table) and the loop over a proof's roots
   (`check_roots`: the first mismatch decides, the lowest unanswered height is the `HeaderLookupFailed` height).
 - `brc104`: BRC-104 header names, the signed request and response payloads, the header pairs a message is sent as.

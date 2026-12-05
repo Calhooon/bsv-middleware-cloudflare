@@ -108,6 +108,18 @@ payment's part only.
 
 The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's. An ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
 
+A payment BEEF with no Atomic prefix is judged by the transaction written last, which no other entry of the BEEF may
+spend (no input of another entry names it). When one does, the door's own answer is the core's
+`UnverifiableReason::SubjectNotLast { last, spent_by }`: the stock payment door answers 400 `ERR_SUBJECT_NOT_LAST`
+before the prefix is claimed or the wallet called, the quote kept, and `response_class()` answers it
+(400, `ERR_SUBJECT_NOT_LAST`) with the body of `PaymentVerifyError::subject_not_last_body()`:
+
+```json
+{"status":"error","code":"ERR_SUBJECT_NOT_LAST","description":"This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spentBy}, written before it, spends it.","last":"{last}","spentBy":"{spentBy}"}
+```
+
+A BEEF with an Atomic prefix is judged by the transaction the prefix names.
+
 The core's reason is `UnverifiableReason::SizeNotJudged { size, budget }` (`size` where the door knows it: a slice's
 length; absent at a source door). `response_class()` answers it 413 `ERR_PAYMENT_SIZE`
 (`PaymentVerifyError::is_size_decline()`), with the JSON body of `PaymentVerifyError::size_decline_body()`:

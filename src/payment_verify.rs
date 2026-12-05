@@ -39,6 +39,7 @@
 //! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
+//! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and another entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
 //! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
 //! | `Underpaid { paid, required }` | `Err(Underpaid { satoshis: paid, required })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
 //! | `WrongScript { expected, actual }` | `Err(WrongScript { expected, actual })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
@@ -242,6 +243,13 @@ pub use bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT;
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::size_decline_body`]).
 pub const ERR_PAYMENT_SIZE: &str = "ERR_PAYMENT_SIZE";
 
+/// The code of the door's own answer to a payment BEEF with no Atomic prefix
+/// whose transaction written last is spent by another entry of the same BEEF
+/// (HTTP 400, [`UnverifiableReason::SubjectNotLast`]): the door judges the
+/// transaction written last, and the payment is one no other entry spends
+/// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::subject_not_last_body`]).
+pub const ERR_SUBJECT_NOT_LAST: &str = "ERR_SUBJECT_NOT_LAST";
+
 /// Placeholder header-service base URL: **never a working default.**
 ///
 /// `.invalid` is a reserved top-level domain (RFC 2606) that never resolves.
@@ -339,6 +347,9 @@ impl PaymentVerifyError {
                 (422, ERR_PAYMENT_MEMORY)
             }
             Self::Unverifiable { reason } if reason.is_size_decline() => (413, ERR_PAYMENT_SIZE),
+            Self::Unverifiable {
+                reason: UnverifiableReason::SubjectNotLast { .. },
+            } => (400, ERR_SUBJECT_NOT_LAST),
             Self::Unverifiable { .. }
             | Self::WrongScript { .. }
             | Self::Underpaid { .. }
@@ -443,6 +454,45 @@ impl PaymentVerifyError {
         };
         size_decline_json(reason)
     }
+
+    /// The JSON body of the 400 [`ERR_SUBJECT_NOT_LAST`] answer, for
+    /// [`UnverifiableReason::SubjectNotLast`] alone (`None` for every other
+    /// error): `status`, `code`, `description`, `last` (the transaction
+    /// written last) and `spentBy` (an entry that spends it), display hex.
+    ///
+    /// The description is the reason's text: "This door judges the
+    /// transaction written last: write the payment last. The transaction
+    /// written last is {last}; {spentBy}, written before it, spends it."
+    ///
+    /// A host that maps [`PaymentVerifyError`] to a response itself answers
+    /// this body once it has an arm for it before its catch-all:
+    ///
+    /// ```rust,ignore
+    /// e if e.subject_not_last_body().is_some() => (400, e.subject_not_last_body().unwrap()),
+    /// ```
+    pub fn subject_not_last_body(&self) -> Option<serde_json::Value> {
+        let PaymentVerifyError::Unverifiable { reason } = self else {
+            return None;
+        };
+        subject_not_last_json(reason)
+    }
+}
+
+/// The 400 body of the door's own answer to a BEEF with no Atomic prefix
+/// whose transaction written last another entry spends (`None` for every
+/// other reason), one shape at every door, the middleware's header door
+/// included.
+pub(crate) fn subject_not_last_json(reason: &UnverifiableReason) -> Option<serde_json::Value> {
+    let UnverifiableReason::SubjectNotLast { last, spent_by } = reason else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "status": "error",
+        "code": ERR_SUBJECT_NOT_LAST,
+        "description": reason.to_string(),
+        "last": last,
+        "spentBy": spent_by,
+    }))
 }
 
 /// The 413 body of a size decline (`None` for every other reason), one
@@ -2313,6 +2363,33 @@ mod tests {
             },
         })
         .unwrap_err()
+    }
+
+    /// The door's own answer to a BEEF with no Atomic prefix whose
+    /// transaction written last another entry spends: 400
+    /// `ERR_SUBJECT_NOT_LAST`, its body, payer-side, never served.
+    #[test]
+    fn test_a_last_transaction_another_entry_spends_is_400_err_subject_not_last() {
+        let error = PaymentVerifyError::Unverifiable {
+            reason: UnverifiableReason::SubjectNotLast {
+                last: "ab".into(),
+                spent_by: "cd".into(),
+            },
+        };
+        assert!(!error.is_server_side() && !error.is_size_decline() && !error.is_memory_decline());
+        assert_eq!(error.response_class(), (400, ERR_SUBJECT_NOT_LAST));
+        assert_eq!(error.size_decline_body(), None);
+        assert_eq!(
+            error.subject_not_last_body().unwrap(),
+            serde_json::json!({
+                "status": "error",
+                "code": "ERR_SUBJECT_NOT_LAST",
+                "description": "This door judges the transaction written last: write the payment last. The transaction written last is ab; cd, written before it, spends it.",
+                "last": "ab",
+                "spentBy": "cd",
+            })
+        );
+        assert_eq!(size_decline(Some(614_401)).subject_not_last_body(), None);
     }
 
     /// A payment longer than this host reads: 413 `ERR_PAYMENT_SIZE`, the
