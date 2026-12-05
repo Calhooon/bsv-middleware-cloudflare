@@ -681,13 +681,13 @@ impl<'p> Tap<'p> {
         match element {
             Element::Bump(bump) => {
                 if bump.block_height > u64::from(u32::MAX) && self.beyond_headers.is_none() {
-                    self.beyond_headers = Some(Refusal {
-                        offset: bump.offset,
-                        reason: Reason::RootNotCarried {
+                    self.beyond_headers = Some(Refusal::new(
+                        bump.offset,
+                        Reason::RootNotCarried {
                             height: bump.block_height,
                             root: bump.root,
                         },
-                    });
+                    ));
                 }
             }
             Element::Tx {
@@ -754,14 +754,15 @@ impl<'p> Tap<'p> {
                 check,
             } => {
                 let check = match check {
-                    MiningCheck::Finality => "Finality",
-                    MiningCheck::CoinbaseMaturity => "CoinbaseMaturity",
+                    MiningCheck::Finality => "Finality".to_string(),
+                    MiningCheck::CoinbaseMaturity => "CoinbaseMaturity".to_string(),
+                    other => format!("{other:?}"),
                 };
                 return Err(unverifiable(UnverifiableReason::MiningContextUnavailable {
                     offset,
                     txid: display_hex(&txid),
                     input,
-                    check: check.into(),
+                    check,
                 }));
             }
             Verdict::Invalid {
@@ -772,7 +773,7 @@ impl<'p> Tap<'p> {
                 return Err(unverifiable(UnverifiableReason::InvalidBeef {
                     offset,
                     kind: format!("{kind:?}"),
-                    reason: describe_refusal(&Refusal { offset, reason }),
+                    reason: describe_refusal(&Refusal::new(offset, reason)),
                 }))
             }
             Verdict::SpendRefused {
@@ -811,6 +812,7 @@ impl<'p> Tap<'p> {
                                 bsv_sdk::script::ScriptResource::Stack
                                 | bsv_sdk::script::ScriptResource::AltStack
                                 | bsv_sdk::script::ScriptResource::ElementSize => "memory",
+                                _ => "memory",
                             };
                             format!("script declined under a {bound} resource bound: {limit:?}")
                         }
@@ -822,8 +824,32 @@ impl<'p> Tap<'p> {
                         | SpendRefusal::P2shOutput { .. }
                         | SpendRefusal::NonFinal { .. }
                         | SpendRefusal::PrematureCoinbase { .. }) => format!("{why:?}"),
+                        why => format!("{why:?}"),
                     },
                 }))
+            }
+            // A local work bound (the only cause this door's settings reach):
+            // the input was not judged. The same word as a decline under a
+            // work resource bound.
+            Verdict::NotJudged {
+                offset,
+                txid,
+                input,
+                cause,
+            } => {
+                return Err(unverifiable(UnverifiableReason::SpendRefused {
+                    offset,
+                    txid: display_hex(&txid),
+                    input: Some(input),
+                    why: format!("script declined under a work resource bound: {cause:?}"),
+                }))
+            }
+            // An answer of a later release this version does not read: never
+            // accepted.
+            other => {
+                return Err(unverifiable(UnverifiableReason::MalformedTransaction(
+                    format!("the reader's answer is not one this version reads: {other:?}"),
+                )))
             }
         };
         let satoshis = match paid {
@@ -954,6 +980,7 @@ fn describe_refusal(refusal: &Refusal) -> String {
         | Reason::NullOutpoint
         | Reason::DuplicateInput
         | Reason::ValueOutOfRange) => format!("{reason:?}"),
+        reason => format!("{reason:?}"),
     };
     format!("invalid BEEF at byte {}: {data}", refusal.offset)
 }
@@ -1115,7 +1142,7 @@ mod tests {
             "the script's place in the raw bytes"
         );
         let inputs = tx
-            .inputs
+            .inputs()
             .iter()
             .map(|_| InputRef {
                 at: 0,
@@ -1135,7 +1162,7 @@ mod tests {
                 inputs,
                 outputs: vec![OutputRef {
                     at: 0,
-                    satoshis: tx.outputs[0].satoshis.unwrap(),
+                    satoshis: tx.outputs()[0].satoshis.unwrap(),
                     script: located,
                 }],
                 lock_time: 0,
@@ -1152,12 +1179,10 @@ mod tests {
             ScriptResource::AltStack,
             ScriptResource::ElementSize,
         ] {
-            let limit = ScriptResourceLimit {
-                resource,
-                limit: 10,
-                attempted: 11,
-                work_spent: (resource == ScriptResource::Work).then_some(10),
-            };
+            let mut limit = ScriptResourceLimit::new(resource, 10, 11);
+            if resource == ScriptResource::Work {
+                limit = limit.with_work_spent(10);
+            }
             let mut tap = Tap::new("", 0, 0);
             tap.memory_budget = 10;
             let verdict = tap
@@ -1214,6 +1239,36 @@ mod tests {
     }
 
     #[test]
+    fn a_work_decline_is_spend_refused_on_the_payers_side() {
+        use bsv_sdk::script::NotJudgedCause;
+        let verdict = Tap::new("", 0, 0)
+            .settle(Verdict::NotJudged {
+                offset: 42,
+                txid: [7; 32],
+                input: 3,
+                cause: NotJudgedCause::WorkBudgetExceeded {
+                    input: 3,
+                    budget: 10,
+                    work_done: 4,
+                },
+            })
+            .err()
+            .unwrap();
+        assert!(!verdict.is_memory_decline());
+        assert!(!verdict.is_server_side_unverifiable());
+        let reason = reason_of(&verdict);
+        assert_eq!(
+            reason,
+            &UnverifiableReason::SpendRefused {
+                offset: 42,
+                txid: "07".repeat(32),
+                input: Some(3),
+                why: "script declined under a work resource bound: WorkBudgetExceeded { input: 3, budget: 10, work_done: 4 }".into(),
+            }
+        );
+    }
+
+    #[test]
     fn a_memory_decline_names_the_budget_in_force_whatever_the_limit_reports() {
         use bsv_sdk::script::{ScriptResource, ScriptResourceLimit};
         let txid = "07".repeat(32);
@@ -1231,12 +1286,11 @@ mod tests {
                             offset: 42,
                             txid: [7; 32],
                             input: Some(1),
-                            why: SpendRefusal::Resource(ScriptResourceLimit {
+                            why: SpendRefusal::Resource(ScriptResourceLimit::new(
                                 resource,
-                                limit: reported,
-                                attempted: reported + 1,
-                                work_spent: None,
-                            }),
+                                reported,
+                                reported + 1,
+                            )),
                         })
                         .err()
                         .unwrap();
@@ -1272,14 +1326,17 @@ mod tests {
         let mut beef = Beef::from_binary(&bytes).unwrap();
         let path = MerklePath {
             block_height: PROOF_HEIGHT,
-            path: vec![vec![MerklePathLeaf::new_txid(1, root.clone())]],
+            path: vec![vec![MerklePathLeaf::new_txid(
+                1,
+                bsv_sdk::Txid::from_hex(&root).unwrap(),
+            )]],
         };
         let sdk_reason = path.compute_root(None).unwrap_err().to_string();
         assert!(sdk_reason.contains("0"), "{sdk_reason}");
-        assert!(MerklePath::from_binary(&path.to_binary()).is_err());
-        beef.bumps[0] = path;
+        assert!(MerklePath::from_binary(&path.to_binary().unwrap()).is_err());
+        beef.edit_bump(0, |bump| *bump = path).unwrap();
         let headers = Stub::root(&root);
-        let verdict = full(&beef.to_binary(), &headers).await;
+        let verdict = full(&beef.to_binary().unwrap(), &headers).await;
         let reason = reason_of(&verdict);
         assert!(!reason.is_server_side());
         assert!(matches!(reason, UnverifiableReason::InvalidBeef { .. }));
@@ -1816,7 +1873,7 @@ mod tests {
     #[tokio::test]
     async fn no_transaction_and_no_output_are_the_payers_side() {
         let headers = Stub::root("00".repeat(32).as_str());
-        let empty = Beef::new().to_binary();
+        let empty = Beef::new().to_binary().unwrap();
         assert_eq!(
             *reason_of(&full(&empty, &headers).await),
             UnverifiableReason::NoTransaction
@@ -2003,7 +2060,7 @@ mod tests {
                 PROOF_HEIGHT,
                 vec![vec![bsv_sdk::transaction::MerklePathLeaf::new_txid(
                     0,
-                    forged.id(),
+                    forged.txid(),
                 )]],
             )
             .unwrap(),
@@ -2012,12 +2069,12 @@ mod tests {
         // last so it stays the subject.
         let subject = Transaction::from_beef(&honest, None).unwrap();
         let mut rebuilt = Beef::new();
-        for bump in beef.bumps.clone() {
+        for bump in beef.bumps().to_vec() {
             rebuilt.merge_bump(bump);
         }
-        rebuilt.merge_raw_tx(forged.to_binary(), Some(1));
-        rebuilt.merge_raw_tx(subject.to_binary(), Some(0));
-        let bytes = rebuilt.to_binary();
+        rebuilt.merge_raw_tx(forged.to_binary(), Some(1)).unwrap();
+        rebuilt.merge_raw_tx(subject.to_binary(), Some(0)).unwrap();
+        let bytes = rebuilt.to_binary().unwrap();
         let headers = Stub::root(&honest_root);
         let verdict = full(&bytes, &headers).await;
         assert_eq!(

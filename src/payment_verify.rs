@@ -861,13 +861,11 @@ where
         parent = header.previous_hash;
     }
     times.sort_unstable();
-    Ok(Some(bsv_middleware_core::ChainTip {
-        height: tip.height,
-        median_time_past: times[times.len() / 2],
-        genesis_height,
-        csv_height,
-        next_block_time: None,
-    }))
+    Ok(Some(
+        bsv_middleware_core::ChainTip::new(tip.height, times[times.len() / 2])
+            .with_genesis_height(genesis_height)
+            .with_csv_height(csv_height),
+    ))
 }
 /// The core's [`HeaderService`] over a ChainTracks-compatible base URL,
 /// fetched with Workers `fetch`: `GET {base}/findHeaderHexForHeight?height={h}`.
@@ -1492,7 +1490,7 @@ mod tests {
     fn payment_tx(script_hex: &str, satoshis: u64) -> Transaction {
         let mut tx = Transaction::new();
         tx.add_input(TransactionInput {
-            source_txid: Some("11".repeat(32)),
+            source_txid: Some(bsv_sdk::Txid::from_hex(&"11".repeat(32)).unwrap()),
             source_output_index: 0,
             ..Default::default()
         })
@@ -1513,7 +1511,7 @@ mod tests {
     fn beef_with_unproven_payment(script_hex: &str, satoshis: u64) -> Vec<u8> {
         let mut beef = Beef::new();
         beef.merge_transaction(payment_tx(script_hex, satoshis));
-        beef.to_binary()
+        beef.to_binary().unwrap()
     }
 
     /// A BEEF holding ONE transaction proven by a one-leaf BUMP at
@@ -1523,16 +1521,13 @@ mod tests {
     /// Returns the bytes and the txid (= the root the lookup must answer).
     fn beef_with_proven_payment(script_hex: &str, satoshis: u64) -> (Vec<u8>, String) {
         let tx = payment_tx(script_hex, satoshis);
-        let txid = tx.id();
-        let bump = MerklePath::new(
-            PROOF_HEIGHT,
-            vec![vec![MerklePathLeaf::new_txid(0, txid.clone())]],
-        )
-        .unwrap();
+        let txid = tx.txid();
+        let bump =
+            MerklePath::new(PROOF_HEIGHT, vec![vec![MerklePathLeaf::new_txid(0, txid)]]).unwrap();
         let mut beef = Beef::new();
         beef.merge_bump(bump);
         beef.merge_transaction(tx);
-        (beef.to_binary(), txid)
+        (beef.to_binary().unwrap(), txid.to_string())
     }
 
     /// A transaction with no input paying `outputs` (satoshis, script bytes).
@@ -1551,9 +1546,9 @@ mod tests {
     /// A transaction spending `parent:0` with an EMPTY unlocking script.
     fn spending(parent: &Transaction, outputs: &[(u64, Vec<u8>)]) -> Transaction {
         let mut tx = rootless(outputs);
-        let mut input = TransactionInput::new(parent.id(), 0);
+        let mut input = TransactionInput::new(parent.txid(), 0);
         input.unlocking_script = Some(UnlockingScript::new());
-        tx.inputs.push(input);
+        tx.inputs_mut().push(input);
         tx
     }
 
@@ -1561,20 +1556,18 @@ mod tests {
     /// `proven`; the bytes and the first txid (the root).
     fn beef_of(txs: &[&Transaction], proven: bool) -> (Vec<u8>, String) {
         let mut beef = Beef::new();
-        let root = txs[0].id();
+        let root = txs[0].txid();
         let bump = proven.then(|| {
             beef.merge_bump(
-                MerklePath::new(
-                    PROOF_HEIGHT,
-                    vec![vec![MerklePathLeaf::new_txid(0, root.clone())]],
-                )
-                .unwrap(),
+                MerklePath::new(PROOF_HEIGHT, vec![vec![MerklePathLeaf::new_txid(0, root)]])
+                    .unwrap(),
             )
         });
         for (i, tx) in txs.iter().enumerate() {
-            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0));
+            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0))
+                .unwrap();
         }
-        (beef.to_binary(), root)
+        (beef.to_binary().unwrap(), root.to_string())
     }
 
     fn p2pkh(hash: &[u8; 20]) -> Vec<u8> {
@@ -1653,6 +1646,9 @@ mod tests {
                     PublicKey::from_hex(&server_identity).unwrap(),
                 )),
                 for_self: Some(false),
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
         let pkh = hash160(&hex::decode(&derived.public_key).unwrap());

@@ -517,7 +517,7 @@ where
     let Some(payment_json) = payment_header else {
         // No payment provided - generate nonce and return 402
         // Matches Express: `const derivationPrefix = await createNonce(wallet)`
-        let derivation_prefix = create_nonce(&wallet, None, ORIGINATOR).await?;
+        let derivation_prefix = create_nonce(&wallet, None, Some(ORIGINATOR)).await?;
         return Ok(PaymentDecision::Challenge {
             price,
             derivation_prefix,
@@ -537,7 +537,7 @@ where
 
     // Step 6: Verify derivation prefix (nonce)
     // Express: `const valid = await verifyNonce(paymentData.derivationPrefix, wallet)`
-    let nonce_valid = verify_nonce(&payment.derivation_prefix, &wallet, None, ORIGINATOR)
+    let nonce_valid = verify_nonce(&payment.derivation_prefix, &wallet, None, Some(ORIGINATOR))
         .await
         .unwrap_or_default();
 
@@ -648,7 +648,7 @@ where
             // A missing/non-boolean `accepted` field counts as
             // rejected — never fail open on the money path.
             if !internalize_accepted(&result) {
-                let fresh_prefix = create_nonce(&wallet, None, ORIGINATOR).await?;
+                let fresh_prefix = create_nonce(&wallet, None, Some(ORIGINATOR)).await?;
                 return Ok(PaymentDecision::WalletRejected {
                     price,
                     fresh_prefix,
@@ -1254,11 +1254,11 @@ mod tests {
         let wallet = ProtoWallet::new(Some(pk));
 
         // Create a nonce (derivation prefix)
-        let nonce = create_nonce(&wallet, None, ORIGINATOR).await.unwrap();
+        let nonce = create_nonce(&wallet, None, Some(ORIGINATOR)).await.unwrap();
         assert!(!nonce.is_empty(), "Nonce should not be empty");
 
         // Verify the nonce - should succeed
-        let valid = verify_nonce(&nonce, &wallet, None, ORIGINATOR)
+        let valid = verify_nonce(&nonce, &wallet, None, Some(ORIGINATOR))
             .await
             .unwrap();
         assert!(valid, "Valid nonce should verify");
@@ -1276,10 +1276,12 @@ mod tests {
         let wallet2 = ProtoWallet::new(Some(pk2));
 
         // Create with wallet1
-        let nonce = create_nonce(&wallet1, None, ORIGINATOR).await.unwrap();
+        let nonce = create_nonce(&wallet1, None, Some(ORIGINATOR))
+            .await
+            .unwrap();
 
         // Verify with wallet2 - should fail
-        let valid = verify_nonce(&nonce, &wallet2, None, ORIGINATOR)
+        let valid = verify_nonce(&nonce, &wallet2, None, Some(ORIGINATOR))
             .await
             .unwrap();
         assert!(!valid, "Nonce created with different key should not verify");
@@ -1290,7 +1292,7 @@ mod tests {
         let pk = PrivateKey::from_hex(TEST_KEY_HEX).unwrap();
         let wallet = ProtoWallet::new(Some(pk));
 
-        let nonce = create_nonce(&wallet, None, ORIGINATOR).await.unwrap();
+        let nonce = create_nonce(&wallet, None, Some(ORIGINATOR)).await.unwrap();
 
         // Tamper with the nonce — with a byte that DIFFERS from the original's
         // first (a fixed "x" equalled the original one run in sixty-four: the
@@ -1298,7 +1300,7 @@ mod tests {
         let first = nonce.as_bytes()[0] as char;
         let tampered = format!("{}{}", if first == 'x' { 'y' } else { 'x' }, &nonce[1..]);
 
-        let valid = verify_nonce(&tampered, &wallet, None, ORIGINATOR)
+        let valid = verify_nonce(&tampered, &wallet, None, Some(ORIGINATOR))
             .await
             .unwrap_or(false);
         assert!(!valid, "Tampered nonce should not verify");
@@ -1309,16 +1311,16 @@ mod tests {
         let pk = PrivateKey::from_hex(TEST_KEY_HEX).unwrap();
         let wallet = ProtoWallet::new(Some(pk));
 
-        let nonce1 = create_nonce(&wallet, None, ORIGINATOR).await.unwrap();
-        let nonce2 = create_nonce(&wallet, None, ORIGINATOR).await.unwrap();
+        let nonce1 = create_nonce(&wallet, None, Some(ORIGINATOR)).await.unwrap();
+        let nonce2 = create_nonce(&wallet, None, Some(ORIGINATOR)).await.unwrap();
 
         assert_ne!(nonce1, nonce2, "Each nonce should be unique");
 
         // Both should still verify
-        let valid1 = verify_nonce(&nonce1, &wallet, None, ORIGINATOR)
+        let valid1 = verify_nonce(&nonce1, &wallet, None, Some(ORIGINATOR))
             .await
             .unwrap();
-        let valid2 = verify_nonce(&nonce2, &wallet, None, ORIGINATOR)
+        let valid2 = verify_nonce(&nonce2, &wallet, None, Some(ORIGINATOR))
             .await
             .unwrap();
         assert!(valid1 && valid2, "Both nonces should verify");
@@ -1744,7 +1746,7 @@ mod tests {
         /// A server-issued 402 challenge prefix, exactly as `Challenge`
         /// (and the deployed 402 builders) would hand to a client.
         async fn issued_prefix() -> String {
-            create_nonce(&server_wallet(), None, ORIGINATOR)
+            create_nonce(&server_wallet(), None, Some(ORIGINATOR))
                 .await
                 .unwrap()
         }
@@ -1886,7 +1888,7 @@ mod tests {
                 } => {
                     assert_eq!(price, PRICE);
                     let valid =
-                        verify_nonce(&derivation_prefix, &server_wallet(), None, ORIGINATOR)
+                        verify_nonce(&derivation_prefix, &server_wallet(), None, Some(ORIGINATOR))
                             .await
                             .unwrap();
                     assert!(valid, "issued challenge prefix must verify");
@@ -2187,9 +2189,10 @@ mod tests {
                 } => {
                     assert_eq!(price, PRICE);
                     assert_ne!(fresh_prefix, prefix, "challenge must be fresh");
-                    let valid = verify_nonce(&fresh_prefix, &server_wallet(), None, ORIGINATOR)
-                        .await
-                        .unwrap();
+                    let valid =
+                        verify_nonce(&fresh_prefix, &server_wallet(), None, Some(ORIGINATOR))
+                            .await
+                            .unwrap();
                     assert!(valid, "fresh challenge prefix must verify");
                 }
                 other => panic!("expected WalletRejected, got {other:?}"),
@@ -2426,6 +2429,9 @@ mod tests {
                         PublicKey::from_hex(CLIENT_IDENTITY).unwrap(),
                     )),
                     for_self: Some(true),
+                    privileged: None,
+                    privileged_reason: None,
+                    seek_permission: None,
                 })
                 .unwrap();
             p2pkh(&PublicKey::from_hex(&derived.public_key).unwrap().hash160())

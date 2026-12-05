@@ -42,11 +42,11 @@ fn verdict_of(terms: &Terms, read: Result<Transaction, bsv_sdk::Error>) -> Payme
             }
         }
     };
-    let Some(output) = tx.outputs.get(terms.output_index) else {
+    let Some(output) = tx.outputs().get(terms.output_index) else {
         return PaymentVerdict::Unverifiable {
             reason: UnverifiableReason::OutputMissing {
                 output_index: u32::try_from(terms.output_index).unwrap_or(u32::MAX),
-                output_count: tx.outputs.len(),
+                output_count: tx.outputs().len(),
             },
         };
     };

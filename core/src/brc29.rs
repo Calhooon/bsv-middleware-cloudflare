@@ -106,6 +106,9 @@ pub(crate) fn derive_expected_script(
             key_id: Some(brc29_key_id(derivation_prefix, derivation_suffix)),
             counterparty: Some(Counterparty::Other(sender_pubkey)),
             for_self: Some(true),
+            privileged: None,
+            privileged_reason: None,
+            seek_permission: None,
         })
         .map_err(|e| PaymentFault::KeyDerivation(e.to_string()))?;
 
@@ -136,6 +139,9 @@ pub fn sender_locking_script(
             key_id: Some(brc29_key_id(derivation_prefix, derivation_suffix)),
             counterparty: Some(Counterparty::Other(server_pubkey)),
             for_self: Some(false),
+            privileged: None,
+            privileged_reason: None,
+            seek_permission: None,
         })
         .map_err(|e| PaymentFault::KeyDerivation(e.to_string()))?;
     let pubkey_bytes = hex::decode(&derived.public_key)
@@ -261,14 +267,14 @@ pub fn verify_payment_output(
     };
 
     let output = tx
-        .outputs
+        .outputs()
         .get(output_index)
         .map(|o| (o.satoshis.unwrap_or(0), o.locking_script.to_binary()));
     Ok(
         match judge_output(
             &expected,
             output_index,
-            tx.outputs.len(),
+            tx.outputs().len(),
             output.as_ref().map(|(sats, script)| (*sats, &script[..])),
             required_satoshis,
         ) {
@@ -285,7 +291,7 @@ pub async fn create_derivation_prefix(
     wallet: &ProtoWallet,
     originator: &str,
 ) -> Result<String, bsv_sdk::Error> {
-    create_nonce(wallet, None, originator).await
+    create_nonce(wallet, None, Some(originator)).await
 }
 
 /// Whether `derivation_prefix` is a nonce this server minted under
@@ -296,7 +302,7 @@ pub async fn verify_derivation_prefix(
     wallet: &ProtoWallet,
     originator: &str,
 ) -> bool {
-    verify_nonce(derivation_prefix, wallet, None, originator)
+    verify_nonce(derivation_prefix, wallet, None, Some(originator))
         .await
         .unwrap_or_default()
 }
@@ -335,7 +341,7 @@ pub(crate) mod test_support {
     pub fn payment_tx(script_hex: &str, satoshis: u64) -> Transaction {
         let mut tx = Transaction::new();
         tx.add_input(TransactionInput {
-            source_txid: Some("11".repeat(32)),
+            source_txid: Some(bsv_sdk::Txid::from_hex(&"11".repeat(32)).unwrap()),
             source_output_index: 0,
             ..Default::default()
         })
@@ -356,7 +362,7 @@ pub(crate) mod test_support {
     pub fn beef_with_unproven_payment(script_hex: &str, satoshis: u64) -> Vec<u8> {
         let mut beef = Beef::new();
         beef.merge_transaction(payment_tx(script_hex, satoshis));
-        beef.to_binary()
+        beef.to_binary().unwrap()
     }
 
     /// A BEEF holding ONE transaction proven by a one-leaf BUMP at
@@ -369,13 +375,16 @@ pub(crate) mod test_support {
         let txid = tx.id();
         let bump = MerklePath::new(
             PROOF_HEIGHT,
-            vec![vec![MerklePathLeaf::new_txid(0, txid.clone())]],
+            vec![vec![MerklePathLeaf::new_txid(
+                0,
+                bsv_sdk::Txid::from_hex(&txid).unwrap(),
+            )]],
         )
         .unwrap();
         let mut beef = Beef::new();
         beef.merge_bump(bump);
         beef.merge_transaction(tx);
-        (beef.to_binary(), txid)
+        (beef.to_binary().unwrap(), txid)
     }
 
     /// A transaction with no input, paying `outputs` (satoshis, script
@@ -396,9 +405,9 @@ pub(crate) mod test_support {
     /// signature): it unlocks `OP_TRUE` and nothing else.
     pub fn spending(parent: &Transaction, outputs: &[(u64, Vec<u8>)]) -> Transaction {
         let mut tx = rootless(outputs);
-        let mut input = TransactionInput::new(parent.id(), 0);
+        let mut input = TransactionInput::new(parent.txid(), 0);
         input.unlocking_script = Some(UnlockingScript::new());
-        tx.inputs.push(input);
+        tx.inputs_mut().push(input);
         tx
     }
 
@@ -412,15 +421,19 @@ pub(crate) mod test_support {
             beef.merge_bump(
                 MerklePath::new(
                     PROOF_HEIGHT,
-                    vec![vec![MerklePathLeaf::new_txid(0, root.clone())]],
+                    vec![vec![MerklePathLeaf::new_txid(
+                        0,
+                        bsv_sdk::Txid::from_hex(&root).unwrap(),
+                    )]],
                 )
                 .unwrap(),
             )
         });
         for (i, tx) in txs.iter().enumerate() {
-            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0));
+            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0))
+                .unwrap();
         }
-        (beef.to_binary(), root)
+        (beef.to_binary().unwrap(), root)
     }
 
     pub fn our_script() -> String {
@@ -672,7 +685,7 @@ mod tests {
         let subject = spending(&parent, &[(1000, our_script_bytes())]);
         let (plain, _) = beef_of(&[&parent, &subject], true);
         let mut beef = bsv_sdk::transaction::Beef::from_binary(&plain).unwrap();
-        let atomic = beef.to_binary_atomic(&subject.id()).unwrap();
+        let atomic = beef.to_binary_atomic(subject.txid()).unwrap();
         for bytes in [plain, atomic] {
             let verdict = verify_payment_output(
                 SERVER_KEY,
@@ -695,7 +708,7 @@ mod tests {
         let (plain, _) = beef_of(&[&first, &last], true);
         assert_eq!(payment_subject_txid(&plain).unwrap(), last.id());
         let mut beef = bsv_sdk::transaction::Beef::from_binary(&plain).unwrap();
-        let atomic = beef.to_binary_atomic(&first.id()).unwrap();
+        let atomic = beef.to_binary_atomic(first.txid()).unwrap();
         assert_eq!(payment_subject_txid(&atomic).unwrap(), first.id());
         for bytes in [&plain, &atomic] {
             let txid = payment_subject_txid(bytes).unwrap();

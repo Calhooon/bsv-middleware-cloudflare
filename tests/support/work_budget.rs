@@ -453,7 +453,7 @@ async fn hostile_body_declines_at_one_million() {
         assert!(!word.is_server_side_unverifiable());
         let reason = word.to_string();
         assert!(
-            reason.contains("work resource bound") && reason.contains("work_spent: Some(4)"),
+            reason.contains("work resource bound") && reason.contains("work_done: 4"),
             "{reason}"
         );
     }
@@ -526,13 +526,9 @@ async fn refusal(
 #[tokio::test]
 async fn mining_refusals_reach_the_correct_class() {
     use bsv_middleware_core::ChainTip;
-    let tip = Some(ChainTip {
-        height: 800_050,
-        median_time_past: 1_700_000_000,
-        genesis_height: 620_538,
-        csv_height: 419_328,
-        next_block_time: None,
-    });
+    let tip = Some(ChainTip::new(800_050, 1_700_000_000)
+        .with_genesis_height(620_538)
+        .with_csv_height(419_328));
     let mut p = honest(1, 1);
     let derived = derivation().4;
     let ordinary = TxInput {

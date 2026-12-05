@@ -1400,7 +1400,7 @@ async fn handle_certificate_response<S: SessionStorage + ?Sized>(
                 wallet,
                 &message,
                 options.certificates_to_request.as_ref(),
-                ORIGINATOR,
+                Some(ORIGINATOR),
             )
             .await
             .map_err(|e| {
@@ -1470,9 +1470,14 @@ async fn handle_certificate_request<S: SessionStorage + ?Sized>(
     // Get requested certificates from our wallet
     let certificates = if let Some(ref requested) = message.requested_certificates {
         let peer_key = bsv_sdk::primitives::PublicKey::from_hex(&peer_identity_key)?;
-        bsv_sdk::auth::utils::get_verifiable_certificates(wallet, requested, &peer_key, ORIGINATOR)
-            .await
-            .unwrap_or_default()
+        bsv_sdk::auth::utils::get_verifiable_certificates(
+            wallet,
+            requested,
+            &peer_key,
+            Some(ORIGINATOR),
+        )
+        .await
+        .unwrap_or_default()
     } else {
         vec![]
     };
