@@ -370,6 +370,12 @@ enum PaymentDecision {
     /// challenge, the prefix not consumed, the wallet not called
     /// ([`PaymentResult::Failed`]).
     SizeNotJudged { size: Option<u64>, budget: u64 },
+    /// A payment BEEF with no Atomic prefix whose transaction written last
+    /// is spent by another entry of the same BEEF → 400
+    /// `ERR_SUBJECT_NOT_LAST`, the door's own answer (`last`, `spentBy`), the
+    /// quote kept: no fresh challenge, the prefix not consumed, the wallet
+    /// not called ([`PaymentResult::Failed`]).
+    SubjectNotLast { last: String, spent_by: String },
     /// Wallet accepted → [`PaymentResult::Verified`]; `satoshis_paid` is
     /// read from the paying output.
     Verified { satoshis_paid: u64, tx: String },
@@ -393,6 +399,9 @@ enum OutputJudgement {
     HeaderServiceUnavailable { description: String },
     /// 413 `ERR_PAYMENT_SIZE`, not judged, the quote kept; the prefix is kept.
     SizeNotJudged { size: Option<u64>, budget: u64 },
+    /// 400 `ERR_SUBJECT_NOT_LAST`, the door's own answer, the quote kept;
+    /// the prefix is kept.
+    SubjectNotLast { last: String, spent_by: String },
 }
 
 /// The wire pair for a root the header service could not check: a 503, the
@@ -410,6 +419,7 @@ const HEADER_SERVICE_UNAVAILABLE: (u16, &str) = (503, "ERR_HEADER_SERVICE_UNAVAI
 /// | `NoHeaderService` | 500: the server's own fault |
 /// | `RootMismatch` | 400: a proof that contradicts a block header is a fraud signal, refused |
 /// | `Unverifiable`, `reason.is_server_side()` | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: refused, fail-closed (0.4.0); the client retries the same payment later |
+/// | `Unverifiable`, `SubjectNotLast` | 400 `ERR_SUBJECT_NOT_LAST`, the door's own answer, the quote kept: with no Atomic prefix the payment is the transaction written last, which no other entry of the BEEF may spend |
 /// | `Unverifiable`, the payer's reason | 400, the quote kept: unreadable bytes, no such output, a sender key that does not derive, invalid BEEF, a refused spend, no proof (0.5.0; the no-root ruling of 2026-10-09) |
 /// | a `PaymentFault` | 500: the server's own key does not derive (0.5.0; a payer's bytes are never a fault) |
 ///
@@ -441,6 +451,10 @@ fn judge_paying_output(
         Ok(PaymentVerdict::Unverifiable {
             reason: bsv_middleware_core::UnverifiableReason::SizeNotJudged { size, budget },
         }) => OutputJudgement::SizeNotJudged { size, budget },
+        // The door's own answer: the payment is the transaction written last.
+        Ok(PaymentVerdict::Unverifiable {
+            reason: bsv_middleware_core::UnverifiableReason::SubjectNotLast { last, spent_by },
+        }) => OutputJudgement::SubjectNotLast { last, spent_by },
         Ok(verdict @ PaymentVerdict::Unverifiable { .. })
             if verdict.is_server_side_unverifiable() =>
         {
@@ -517,7 +531,7 @@ where
     let Some(payment_json) = payment_header else {
         // No payment provided - generate nonce and return 402
         // Matches Express: `const derivationPrefix = await createNonce(wallet)`
-        let derivation_prefix = create_nonce(&wallet, None, ORIGINATOR).await?;
+        let derivation_prefix = create_nonce(&wallet, None, Some(ORIGINATOR)).await?;
         return Ok(PaymentDecision::Challenge {
             price,
             derivation_prefix,
@@ -537,7 +551,7 @@ where
 
     // Step 6: Verify derivation prefix (nonce)
     // Express: `const valid = await verifyNonce(paymentData.derivationPrefix, wallet)`
-    let nonce_valid = verify_nonce(&payment.derivation_prefix, &wallet, None, ORIGINATOR)
+    let nonce_valid = verify_nonce(&payment.derivation_prefix, &wallet, None, Some(ORIGINATOR))
         .await
         .unwrap_or_default();
 
@@ -597,11 +611,17 @@ where
         OutputJudgement::SizeNotJudged { size, budget } => {
             return Ok(size_not_judged(size, budget, &auth_context.identity_key))
         }
+        OutputJudgement::SubjectNotLast { last, spent_by } => {
+            return Ok(PaymentDecision::SubjectNotLast { last, spent_by })
+        }
     };
 
     // M14: bind the subject before any wallet call. No expiry; faults fail closed.
     let txid = match payment_subject_txid(&tx_bytes) {
         Ok(txid) => txid,
+        Err(bsv_middleware_core::UnverifiableReason::SubjectNotLast { last, spent_by }) => {
+            return Ok(PaymentDecision::SubjectNotLast { last, spent_by })
+        }
         Err(reason) => {
             return Ok(PaymentDecision::InvalidPayment {
                 description: reason.to_string(),
@@ -648,7 +668,7 @@ where
             // A missing/non-boolean `accepted` field counts as
             // rejected — never fail open on the money path.
             if !internalize_accepted(&result) {
-                let fresh_prefix = create_nonce(&wallet, None, ORIGINATOR).await?;
+                let fresh_prefix = create_nonce(&wallet, None, Some(ORIGINATOR)).await?;
                 return Ok(PaymentDecision::WalletRejected {
                     price,
                     fresh_prefix,
@@ -712,6 +732,15 @@ fn size_decline_body(size: Option<u64>, budget: u64) -> serde_json::Value {
         &bsv_middleware_core::UnverifiableReason::SizeNotJudged { size, budget },
     )
     .expect("a size decline has its body")
+}
+
+/// The 400 body of the door's own answer at this door: the adapter's one
+/// shape.
+fn subject_not_last_body(last: String, spent_by: String) -> serde_json::Value {
+    crate::payment_verify::subject_not_last_json(
+        &bsv_middleware_core::UnverifiableReason::SubjectNotLast { last, spent_by },
+    )
+    .expect("the door's own answer has its body")
 }
 
 /// Renders a [`PaymentDecision`] into the [`PaymentResult`] (and its HTTP
@@ -813,6 +842,12 @@ fn decision_into_result(decision: PaymentDecision) -> Result<PaymentResult> {
             let response = Response::from_json(&size_decline_body(size, budget))
                 .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
                 .with_status(413);
+            Ok(PaymentResult::Failed(add_cors_headers(response)))
+        }
+        PaymentDecision::SubjectNotLast { last, spent_by } => {
+            let response = Response::from_json(&subject_not_last_body(last, spent_by))
+                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
+                .with_status(400);
             Ok(PaymentResult::Failed(add_cors_headers(response)))
         }
         PaymentDecision::Verified { satoshis_paid, tx } => {
@@ -925,6 +960,9 @@ fn decision_into_result_signed(
         }
         PaymentDecision::SizeNotJudged { size, budget } => Ok(PaymentResult::Failed(
             sign_json_response(&size_decline_body(size, budget), 413, &[], session)?,
+        )),
+        PaymentDecision::SubjectNotLast { last, spent_by } => Ok(PaymentResult::Failed(
+            sign_json_response(&subject_not_last_body(last, spent_by), 400, &[], session)?,
         )),
         PaymentDecision::Verified { satoshis_paid, tx } => {
             Ok(PaymentResult::Verified(PaymentContext {
@@ -1254,11 +1292,11 @@ mod tests {
         let wallet = ProtoWallet::new(Some(pk));
 
         // Create a nonce (derivation prefix)
-        let nonce = create_nonce(&wallet, None, ORIGINATOR).await.unwrap();
+        let nonce = create_nonce(&wallet, None, Some(ORIGINATOR)).await.unwrap();
         assert!(!nonce.is_empty(), "Nonce should not be empty");
 
         // Verify the nonce - should succeed
-        let valid = verify_nonce(&nonce, &wallet, None, ORIGINATOR)
+        let valid = verify_nonce(&nonce, &wallet, None, Some(ORIGINATOR))
             .await
             .unwrap();
         assert!(valid, "Valid nonce should verify");
@@ -1276,10 +1314,12 @@ mod tests {
         let wallet2 = ProtoWallet::new(Some(pk2));
 
         // Create with wallet1
-        let nonce = create_nonce(&wallet1, None, ORIGINATOR).await.unwrap();
+        let nonce = create_nonce(&wallet1, None, Some(ORIGINATOR))
+            .await
+            .unwrap();
 
         // Verify with wallet2 - should fail
-        let valid = verify_nonce(&nonce, &wallet2, None, ORIGINATOR)
+        let valid = verify_nonce(&nonce, &wallet2, None, Some(ORIGINATOR))
             .await
             .unwrap();
         assert!(!valid, "Nonce created with different key should not verify");
@@ -1290,7 +1330,7 @@ mod tests {
         let pk = PrivateKey::from_hex(TEST_KEY_HEX).unwrap();
         let wallet = ProtoWallet::new(Some(pk));
 
-        let nonce = create_nonce(&wallet, None, ORIGINATOR).await.unwrap();
+        let nonce = create_nonce(&wallet, None, Some(ORIGINATOR)).await.unwrap();
 
         // Tamper with the nonce — with a byte that DIFFERS from the original's
         // first (a fixed "x" equalled the original one run in sixty-four: the
@@ -1298,7 +1338,7 @@ mod tests {
         let first = nonce.as_bytes()[0] as char;
         let tampered = format!("{}{}", if first == 'x' { 'y' } else { 'x' }, &nonce[1..]);
 
-        let valid = verify_nonce(&tampered, &wallet, None, ORIGINATOR)
+        let valid = verify_nonce(&tampered, &wallet, None, Some(ORIGINATOR))
             .await
             .unwrap_or(false);
         assert!(!valid, "Tampered nonce should not verify");
@@ -1309,16 +1349,16 @@ mod tests {
         let pk = PrivateKey::from_hex(TEST_KEY_HEX).unwrap();
         let wallet = ProtoWallet::new(Some(pk));
 
-        let nonce1 = create_nonce(&wallet, None, ORIGINATOR).await.unwrap();
-        let nonce2 = create_nonce(&wallet, None, ORIGINATOR).await.unwrap();
+        let nonce1 = create_nonce(&wallet, None, Some(ORIGINATOR)).await.unwrap();
+        let nonce2 = create_nonce(&wallet, None, Some(ORIGINATOR)).await.unwrap();
 
         assert_ne!(nonce1, nonce2, "Each nonce should be unique");
 
         // Both should still verify
-        let valid1 = verify_nonce(&nonce1, &wallet, None, ORIGINATOR)
+        let valid1 = verify_nonce(&nonce1, &wallet, None, Some(ORIGINATOR))
             .await
             .unwrap();
-        let valid2 = verify_nonce(&nonce2, &wallet, None, ORIGINATOR)
+        let valid2 = verify_nonce(&nonce2, &wallet, None, Some(ORIGINATOR))
             .await
             .unwrap();
         assert!(valid1 && valid2, "Both nonces should verify");
@@ -1744,7 +1784,7 @@ mod tests {
         /// A server-issued 402 challenge prefix, exactly as `Challenge`
         /// (and the deployed 402 builders) would hand to a client.
         async fn issued_prefix() -> String {
-            create_nonce(&server_wallet(), None, ORIGINATOR)
+            create_nonce(&server_wallet(), None, Some(ORIGINATOR))
                 .await
                 .unwrap()
         }
@@ -1886,7 +1926,7 @@ mod tests {
                 } => {
                     assert_eq!(price, PRICE);
                     let valid =
-                        verify_nonce(&derivation_prefix, &server_wallet(), None, ORIGINATOR)
+                        verify_nonce(&derivation_prefix, &server_wallet(), None, Some(ORIGINATOR))
                             .await
                             .unwrap();
                     assert!(valid, "issued challenge prefix must verify");
@@ -2187,9 +2227,10 @@ mod tests {
                 } => {
                     assert_eq!(price, PRICE);
                     assert_ne!(fresh_prefix, prefix, "challenge must be fresh");
-                    let valid = verify_nonce(&fresh_prefix, &server_wallet(), None, ORIGINATOR)
-                        .await
-                        .unwrap();
+                    let valid =
+                        verify_nonce(&fresh_prefix, &server_wallet(), None, Some(ORIGINATOR))
+                            .await
+                            .unwrap();
                     assert!(valid, "fresh challenge prefix must verify");
                 }
                 other => panic!("expected WalletRejected, got {other:?}"),
@@ -2426,6 +2467,9 @@ mod tests {
                         PublicKey::from_hex(CLIENT_IDENTITY).unwrap(),
                     )),
                     for_self: Some(true),
+                    privileged: None,
+                    privileged_reason: None,
+                    seek_permission: None,
                 })
                 .unwrap();
             p2pkh(&PublicKey::from_hex(&derived.public_key).unwrap().hash160())
@@ -2487,6 +2531,86 @@ mod tests {
             .await
             .unwrap();
             (decision, calls.load(Ordering::SeqCst))
+        }
+
+        #[tokio::test]
+        async fn with_no_prefix_a_last_transaction_another_entry_spends_is_400_err_subject_not_last(
+        ) {
+            // The parent pays the price to the server's key at 0 and OP_TRUE
+            // at 1, proven; the child, written first, spends output 1. The
+            // door judges the transaction written last, which the child
+            // spends: its own answer before any claim or wallet call.
+            use bsv_sdk::primitives::{sha256d, to_var_int};
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let mut parent = Transaction::new();
+            let mut funding =
+                TransactionInput::new(bsv_sdk::Txid::from_hex(&"11".repeat(32)).unwrap(), 0);
+            funding.unlocking_script = Some(bsv_sdk::script::UnlockingScript::new());
+            parent.inputs_mut().push(funding);
+            for script in [derived_script(&prefix), vec![0x51]] {
+                parent
+                    .add_output(TransactionOutput::new(
+                        PRICE,
+                        LockingScript::from_binary(&script).unwrap(),
+                    ))
+                    .unwrap();
+            }
+            let mut child = Transaction::new();
+            let mut spend = TransactionInput::new(parent.txid(), 1);
+            spend.unlocking_script = Some(bsv_sdk::script::UnlockingScript::new());
+            child.inputs_mut().push(spend);
+            child
+                .add_output(TransactionOutput::new(
+                    PRICE,
+                    LockingScript::from_binary(&[0x52]).unwrap(),
+                ))
+                .unwrap();
+            let mut beef = 0xEFBE_0002u32.to_le_bytes().to_vec();
+            beef.push(1);
+            beef.extend(to_var_int(850_000));
+            beef.extend_from_slice(&[1, 1, 0, 2]);
+            beef.extend_from_slice(&sha256d(&parent.to_binary()));
+            beef.push(2);
+            beef.push(0);
+            beef.extend_from_slice(&child.to_binary());
+            beef.extend_from_slice(&[1, 0]);
+            beef.extend_from_slice(&parent.to_binary());
+            let header = serde_json::json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": SUFFIX,
+                "transaction": to_base64(&beef),
+            })
+            .to_string();
+            let decision = decide_payment(
+                &auth(),
+                || PRICE,
+                Some(header),
+                TEST_KEY_HEX,
+                &store,
+                wallet_unreachable,
+            )
+            .await
+            .unwrap();
+            let (last, spent_by) = (parent.id(), child.id());
+            assert_eq!(
+                decision,
+                PaymentDecision::SubjectNotLast {
+                    last: last.clone(),
+                    spent_by: spent_by.clone()
+                }
+            );
+            assert!(!store.is_consumed(&prefix));
+            assert_eq!(
+                subject_not_last_body(last.clone(), spent_by.clone()),
+                serde_json::json!({
+                    "status": "error",
+                    "code": "ERR_SUBJECT_NOT_LAST",
+                    "description": format!("This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before it, spends it."),
+                    "last": last,
+                    "spentBy": spent_by,
+                })
+            );
         }
 
         fn satoshis_paid(decision: PaymentDecision) -> u64 {

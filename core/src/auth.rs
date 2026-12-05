@@ -113,6 +113,9 @@ pub fn sign_message(
         protocol_id: auth_protocol(),
         key_id,
         counterparty: Some(Counterparty::Other(peer_key)),
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
 
     message.signature = Some(result.signature);
@@ -156,6 +159,9 @@ pub fn verify_message_signature(
         key_id,
         counterparty: Some(Counterparty::Other(session_identity)),
         for_self: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     });
 
     match result {
@@ -191,6 +197,9 @@ pub fn verify_message_digest(
         key_id,
         counterparty: Some(Counterparty::Other(session_identity)),
         for_self: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     });
 
     match result {
@@ -225,6 +234,9 @@ pub fn server_identity_key(wallet: &ProtoWallet) -> Result<PublicKey, AuthError>
         key_id: None,
         counterparty: None,
         for_self: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
     Ok(PublicKey::from_hex(&identity_result.public_key)?)
 }
@@ -236,7 +248,7 @@ pub async fn create_session_nonce(
     wallet: &ProtoWallet,
     originator: &str,
 ) -> Result<String, AuthError> {
-    Ok(create_nonce(wallet, None, originator).await?)
+    Ok(create_nonce(wallet, None, Some(originator)).await?)
 }
 
 /// The signed `InitialResponse` to a peer's `InitialRequest`, for a session
@@ -512,7 +524,7 @@ mod tests {
         let wallet = test_wallet(SERVER_KEY_HEX);
         let nonce = create_session_nonce(&wallet, "core-test").await.unwrap();
         assert!(
-            bsv_sdk::auth::utils::verify_nonce(&nonce, &wallet, None, "core-test")
+            bsv_sdk::auth::utils::verify_nonce(&nonce, &wallet, None, Some("core-test"))
                 .await
                 .unwrap()
         );
@@ -520,7 +532,7 @@ mod tests {
             &nonce,
             &test_wallet(OTHER_KEY_HEX),
             None,
-            "core-test"
+            Some("core-test")
         )
         .await
         .unwrap_or_default());

@@ -233,6 +233,19 @@ pub enum UnverifiableReason {
         /// How many distinct roots went unchecked.
         roots: usize,
     },
+    /// The door's own answer to a BEEF with no Atomic prefix whose
+    /// transaction written last is spent by another entry of the same BEEF
+    /// (an input of that entry names it, whichever output). The door judges
+    /// the transaction written last as the payment, and the payment is one
+    /// no other entry of the BEEF spends; nothing further is read of the
+    /// payment. The payer's side: write the payment last, or name it with an
+    /// Atomic prefix. The adapter answers it 400 `ERR_SUBJECT_NOT_LAST`.
+    SubjectNotLast {
+        /// The transaction written last (display hex).
+        last: String,
+        /// An entry of the BEEF that spends it (display hex).
+        spent_by: String,
+    },
 }
 
 impl UnverifiableReason {
@@ -311,6 +324,10 @@ impl fmt::Display for UnverifiableReason {
                     ": a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
                 )
             }
+            Self::SubjectNotLast { last, spent_by } => write!(
+                f,
+                "This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before it, spends it."
+            ),
             Self::MalformedTransaction(e) => write!(f, "payment transaction unreadable: {e}"),
             Self::NoTransaction => write!(f, "BEEF carries no raw transaction: nothing pays"),
             Self::OutputMissing {
@@ -612,6 +629,10 @@ mod tests {
             UnverifiableReason::RootsUnchecked {
                 satoshis: 1,
                 roots: 1,
+            },
+            UnverifiableReason::SubjectNotLast {
+                last: "ab".into(),
+                spent_by: "cd".into(),
             },
         ];
         for reason in payers {

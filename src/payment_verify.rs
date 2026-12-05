@@ -39,6 +39,7 @@
 //! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
+//! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and another entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
 //! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
 //! | `Underpaid { paid, required }` | `Err(Underpaid { satoshis: paid, required })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
 //! | `WrongScript { expected, actual }` | `Err(WrongScript { expected, actual })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
@@ -242,6 +243,13 @@ pub use bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT;
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::size_decline_body`]).
 pub const ERR_PAYMENT_SIZE: &str = "ERR_PAYMENT_SIZE";
 
+/// The code of the door's own answer to a payment BEEF with no Atomic prefix
+/// whose transaction written last is spent by another entry of the same BEEF
+/// (HTTP 400, [`UnverifiableReason::SubjectNotLast`]): the door judges the
+/// transaction written last, and the payment is one no other entry spends
+/// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::subject_not_last_body`]).
+pub const ERR_SUBJECT_NOT_LAST: &str = "ERR_SUBJECT_NOT_LAST";
+
 /// Placeholder header-service base URL: **never a working default.**
 ///
 /// `.invalid` is a reserved top-level domain (RFC 2606) that never resolves.
@@ -339,6 +347,9 @@ impl PaymentVerifyError {
                 (422, ERR_PAYMENT_MEMORY)
             }
             Self::Unverifiable { reason } if reason.is_size_decline() => (413, ERR_PAYMENT_SIZE),
+            Self::Unverifiable {
+                reason: UnverifiableReason::SubjectNotLast { .. },
+            } => (400, ERR_SUBJECT_NOT_LAST),
             Self::Unverifiable { .. }
             | Self::WrongScript { .. }
             | Self::Underpaid { .. }
@@ -443,6 +454,45 @@ impl PaymentVerifyError {
         };
         size_decline_json(reason)
     }
+
+    /// The JSON body of the 400 [`ERR_SUBJECT_NOT_LAST`] answer, for
+    /// [`UnverifiableReason::SubjectNotLast`] alone (`None` for every other
+    /// error): `status`, `code`, `description`, `last` (the transaction
+    /// written last) and `spentBy` (an entry that spends it), display hex.
+    ///
+    /// The description is the reason's text: "This door judges the
+    /// transaction written last: write the payment last. The transaction
+    /// written last is {last}; {spentBy}, written before it, spends it."
+    ///
+    /// A host that maps [`PaymentVerifyError`] to a response itself answers
+    /// this body once it has an arm for it before its catch-all:
+    ///
+    /// ```rust,ignore
+    /// e if e.subject_not_last_body().is_some() => (400, e.subject_not_last_body().unwrap()),
+    /// ```
+    pub fn subject_not_last_body(&self) -> Option<serde_json::Value> {
+        let PaymentVerifyError::Unverifiable { reason } = self else {
+            return None;
+        };
+        subject_not_last_json(reason)
+    }
+}
+
+/// The 400 body of the door's own answer to a BEEF with no Atomic prefix
+/// whose transaction written last another entry spends (`None` for every
+/// other reason), one shape at every door, the middleware's header door
+/// included.
+pub(crate) fn subject_not_last_json(reason: &UnverifiableReason) -> Option<serde_json::Value> {
+    let UnverifiableReason::SubjectNotLast { last, spent_by } = reason else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "status": "error",
+        "code": ERR_SUBJECT_NOT_LAST,
+        "description": reason.to_string(),
+        "last": last,
+        "spentBy": spent_by,
+    }))
 }
 
 /// The 413 body of a size decline (`None` for every other reason), one
@@ -861,13 +911,11 @@ where
         parent = header.previous_hash;
     }
     times.sort_unstable();
-    Ok(Some(bsv_middleware_core::ChainTip {
-        height: tip.height,
-        median_time_past: times[times.len() / 2],
-        genesis_height,
-        csv_height,
-        next_block_time: None,
-    }))
+    Ok(Some(
+        bsv_middleware_core::ChainTip::new(tip.height, times[times.len() / 2])
+            .with_genesis_height(genesis_height)
+            .with_csv_height(csv_height),
+    ))
 }
 /// The core's [`HeaderService`] over a ChainTracks-compatible base URL,
 /// fetched with Workers `fetch`: `GET {base}/findHeaderHexForHeight?height={h}`.
@@ -1231,8 +1279,8 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
 
 /// [`verify_brc29_payment_budgeted`] with the per-stack memory budget named
 /// by the host, for a host that needs another figure: `Some(n)` holds every script to `n` bytes per stack; `None`
-/// means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's own 32,000,000-byte
-/// default. A spend declined under the budget is
+/// means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's own default (no
+/// budget). A spend declined under the budget is
 /// [`PaymentVerifyError::Unverifiable`] with
 /// [`UnverifiableReason::MemoryNotJudged`]: not judged at this host's bound,
 /// answered 422 [`ERR_PAYMENT_MEMORY`]
@@ -1492,7 +1540,7 @@ mod tests {
     fn payment_tx(script_hex: &str, satoshis: u64) -> Transaction {
         let mut tx = Transaction::new();
         tx.add_input(TransactionInput {
-            source_txid: Some("11".repeat(32)),
+            source_txid: Some(bsv_sdk::Txid::from_hex(&"11".repeat(32)).unwrap()),
             source_output_index: 0,
             ..Default::default()
         })
@@ -1513,7 +1561,7 @@ mod tests {
     fn beef_with_unproven_payment(script_hex: &str, satoshis: u64) -> Vec<u8> {
         let mut beef = Beef::new();
         beef.merge_transaction(payment_tx(script_hex, satoshis));
-        beef.to_binary()
+        beef.to_binary().unwrap()
     }
 
     /// A BEEF holding ONE transaction proven by a one-leaf BUMP at
@@ -1523,16 +1571,13 @@ mod tests {
     /// Returns the bytes and the txid (= the root the lookup must answer).
     fn beef_with_proven_payment(script_hex: &str, satoshis: u64) -> (Vec<u8>, String) {
         let tx = payment_tx(script_hex, satoshis);
-        let txid = tx.id();
-        let bump = MerklePath::new(
-            PROOF_HEIGHT,
-            vec![vec![MerklePathLeaf::new_txid(0, txid.clone())]],
-        )
-        .unwrap();
+        let txid = tx.txid();
+        let bump =
+            MerklePath::new(PROOF_HEIGHT, vec![vec![MerklePathLeaf::new_txid(0, txid)]]).unwrap();
         let mut beef = Beef::new();
         beef.merge_bump(bump);
         beef.merge_transaction(tx);
-        (beef.to_binary(), txid)
+        (beef.to_binary().unwrap(), txid.to_string())
     }
 
     /// A transaction with no input paying `outputs` (satoshis, script bytes).
@@ -1551,9 +1596,9 @@ mod tests {
     /// A transaction spending `parent:0` with an EMPTY unlocking script.
     fn spending(parent: &Transaction, outputs: &[(u64, Vec<u8>)]) -> Transaction {
         let mut tx = rootless(outputs);
-        let mut input = TransactionInput::new(parent.id(), 0);
+        let mut input = TransactionInput::new(parent.txid(), 0);
         input.unlocking_script = Some(UnlockingScript::new());
-        tx.inputs.push(input);
+        tx.inputs_mut().push(input);
         tx
     }
 
@@ -1561,20 +1606,18 @@ mod tests {
     /// `proven`; the bytes and the first txid (the root).
     fn beef_of(txs: &[&Transaction], proven: bool) -> (Vec<u8>, String) {
         let mut beef = Beef::new();
-        let root = txs[0].id();
+        let root = txs[0].txid();
         let bump = proven.then(|| {
             beef.merge_bump(
-                MerklePath::new(
-                    PROOF_HEIGHT,
-                    vec![vec![MerklePathLeaf::new_txid(0, root.clone())]],
-                )
-                .unwrap(),
+                MerklePath::new(PROOF_HEIGHT, vec![vec![MerklePathLeaf::new_txid(0, root)]])
+                    .unwrap(),
             )
         });
         for (i, tx) in txs.iter().enumerate() {
-            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0));
+            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0))
+                .unwrap();
         }
-        (beef.to_binary(), root)
+        (beef.to_binary().unwrap(), root.to_string())
     }
 
     fn p2pkh(hash: &[u8; 20]) -> Vec<u8> {
@@ -1653,6 +1696,9 @@ mod tests {
                     PublicKey::from_hex(&server_identity).unwrap(),
                 )),
                 for_self: Some(false),
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
         let pkh = hash160(&hex::decode(&derived.public_key).unwrap());
@@ -2317,6 +2363,33 @@ mod tests {
             },
         })
         .unwrap_err()
+    }
+
+    /// The door's own answer to a BEEF with no Atomic prefix whose
+    /// transaction written last another entry spends: 400
+    /// `ERR_SUBJECT_NOT_LAST`, its body, payer-side, never served.
+    #[test]
+    fn test_a_last_transaction_another_entry_spends_is_400_err_subject_not_last() {
+        let error = PaymentVerifyError::Unverifiable {
+            reason: UnverifiableReason::SubjectNotLast {
+                last: "ab".into(),
+                spent_by: "cd".into(),
+            },
+        };
+        assert!(!error.is_server_side() && !error.is_size_decline() && !error.is_memory_decline());
+        assert_eq!(error.response_class(), (400, ERR_SUBJECT_NOT_LAST));
+        assert_eq!(error.size_decline_body(), None);
+        assert_eq!(
+            error.subject_not_last_body().unwrap(),
+            serde_json::json!({
+                "status": "error",
+                "code": "ERR_SUBJECT_NOT_LAST",
+                "description": "This door judges the transaction written last: write the payment last. The transaction written last is ab; cd, written before it, spends it.",
+                "last": "ab",
+                "spentBy": "cd",
+            })
+        );
+        assert_eq!(size_decline(Some(614_401)).subject_not_last_body(), None);
     }
 
     /// A payment longer than this host reads: 413 `ERR_PAYMENT_SIZE`, the
