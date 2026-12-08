@@ -274,7 +274,8 @@ or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
 The fleet uses `1000000` units per input; a one-input P2PKH witness needs 490.
-A resource decline is payer-side, 400 `ERR_PAYMENT_INVALID`, with the quote kept.
+A work decline is this host's, not the payer's: not judged, 422 `ERR_PAYMENT_WORK`
+(`WorkNotJudged`), with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
 total request work (Paid defaults to 30 seconds); this release adds no request clock.
 

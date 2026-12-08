@@ -12,8 +12,8 @@ bsv-middleware-core = "0.5.0"
 
 The SDK requirement is bsv-rs 0.9.3 (caret: 0.9.3 or a later 0.9 patch, since core 0.5.0); core 0.4.0 provides a source API and an optional work limit.
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment (below).
-A script declining under a work bound is payer-side `Unverifiable` with
-`SpendRefused`, naming the decline and input (400 `ERR_PAYMENT_INVALID` in the adapter).
+A script declined under a work bound the host names is the host's `Unverifiable` with
+`WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
 The crates set no work bound themselves; every script is held to
 `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000) bytes of stack memory per stack unless the
 host names another figure; bsv-rs advisory GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB

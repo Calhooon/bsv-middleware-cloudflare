@@ -38,6 +38,7 @@
 //! | `NoHeaderService` | `Err(NoHeaderService)` | 500 `ERR_SERVER_MISCONFIGURED`: a misconfiguration, fix the deployment |
 //! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
+//! | `Unverifiable { reason }`, `reason.is_work_decline()` (`WorkNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 [`ERR_PAYMENT_WORK`]: NOT JUDGED at this host's work bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
 //! | `Unverifiable { reason }`, `SubjectNotDetermined` (no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
@@ -105,8 +106,9 @@
 //! decline (`payment.not_judged code=ERR_PAYMENT_MEMORY resource=... txid=...
 //! input=... payer=<the sender's public identity key>`), for a host to count
 //! them. The reference verifier runs under no such ceiling and names no
-//! budget here. A decline under a WORK bound is unchanged:
-//! `SpendRefused`, 400 `ERR_PAYMENT_INVALID`.
+//! budget here. A decline under a WORK bound the host names is not judged
+//! as well: `WorkNotJudged`, 422 [`ERR_PAYMENT_WORK`], one `payment.not_judged`
+//! line (`code=ERR_PAYMENT_WORK resource=Work`).
 //!
 //! ## A payment longer than this host reads: not judged
 //!
@@ -227,6 +229,10 @@ pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
 /// (HTTP 422): not judged, never a verdict on the payment
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::memory_decline_body`]).
 pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
+
+/// The code of a script this host declined work for under its work bound
+/// (`WorkNotJudged`): not judged, 422, the host's own answer.
+pub const ERR_PAYMENT_WORK: &str = "ERR_PAYMENT_WORK";
 
 /// The most every verifying function of this adapter reads of a payment
 /// unless the host names another figure: 614,400 bytes (600 KiB) of the
@@ -355,6 +361,7 @@ impl PaymentVerifyError {
             Self::Unverifiable { reason } if reason.is_memory_decline() => {
                 (422, ERR_PAYMENT_MEMORY)
             }
+            Self::Unverifiable { reason } if reason.is_work_decline() => (422, ERR_PAYMENT_WORK),
             Self::Unverifiable { reason } if reason.is_size_decline() => (413, ERR_PAYMENT_SIZE),
             Self::Unverifiable {
                 reason: UnverifiableReason::SubjectNotLast { .. },
@@ -553,6 +560,12 @@ pub(crate) fn not_judged_line(reason: &UnverifiableReason, payer: &str) -> Optio
         let size = size.map_or_else(|| "none".to_string(), |s| s.to_string());
         return Some(format!(
             "payment.not_judged code={ERR_PAYMENT_SIZE} resource=Size size={size} budget={budget} payer={payer}"
+        ));
+    }
+    if let UnverifiableReason::WorkNotJudged { txid, input, .. } = reason {
+        let input = input.map_or_else(|| "none".to_string(), |i| i.to_string());
+        return Some(format!(
+            "payment.not_judged code={ERR_PAYMENT_WORK} resource=Work txid={txid} input={input} payer={payer}"
         ));
     }
     let UnverifiableReason::MemoryNotJudged {
@@ -2287,6 +2300,34 @@ mod tests {
             );
             assert!(!text.contains("retry the same payment"), "{text}");
         }
+    }
+
+    /// A script this host declines work for under its work bound: the
+    /// host's own "not judged", 422 `ERR_PAYMENT_WORK`, one `not_judged`
+    /// line; never the payer's 400 `ERR_PAYMENT_INVALID`, never 5xx.
+    #[test]
+    fn test_a_work_decline_is_the_hosts_not_judged_never_invalid() {
+        let reason = UnverifiableReason::WorkNotJudged {
+            offset: 42,
+            txid: "ab".repeat(32),
+            input: Some(3),
+            cause: "WorkBudgetExceeded { input: 3, budget: 10, work_done: 4 }".into(),
+        };
+        let error = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: reason.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(error.response_class(), (422, ERR_PAYMENT_WORK));
+        assert_eq!(ERR_PAYMENT_WORK, "ERR_PAYMENT_WORK");
+        assert!(!error.is_server_side() && !error.is_memory_decline());
+        assert_eq!(
+            not_judged_line(&reason, "02abc").unwrap(),
+            format!(
+                "payment.not_judged code=ERR_PAYMENT_WORK resource=Work txid={} input=3 payer=02abc",
+                "ab".repeat(32)
+            )
+        );
+        assert!(!error.to_string().to_lowercase().contains("invalid"));
     }
 
     fn memory_decline(resource: &str, input: Option<u32>) -> PaymentVerifyError {

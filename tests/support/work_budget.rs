@@ -58,7 +58,9 @@ async fn run(
                 error.response_class().0,
                 if word.is_server_side_unverifiable() {
                     503
-                } else if word.is_memory_decline() {
+                } else if word.is_memory_decline()
+                    || matches!(word, PaymentVerdict::Unverifiable { reason } if reason.is_work_decline())
+                {
                     422
                 } else if word.is_size_decline() {
                     413
@@ -401,6 +403,11 @@ async fn honest_p2pkh_verifies_at_490_and_declines_at_489() {
     let refused = run(&p, Some(489)).await.unwrap().unwrap_err();
     assert!(!refused.is_server_side_unverifiable());
     assert!(refused.to_string().contains("work resource bound"));
+    // The work bound is the host's: not judged, never the payer's refusal.
+    assert!(
+        matches!(&refused, PaymentVerdict::Unverifiable { reason } if reason.is_work_decline()),
+        "{refused:?}"
+    );
 }
 
 /// [`run`] at a door that names the most it reads of a payment.

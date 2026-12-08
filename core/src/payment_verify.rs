@@ -943,7 +943,7 @@ impl<'p> Tap<'p> {
 ///
 /// | cause | the door's answer |
 /// |---|---|
-/// | `WorkBudgetExceeded`, `TransactionWorkBudgetExceeded` | the payer's `SpendRefused`, "script declined under a work resource bound: {cause:?}" |
+/// | `WorkBudgetExceeded`, `TransactionWorkBudgetExceeded` (the host's work bound) | the host's `WorkNotJudged`, `cause` naming it: not judged |
 /// | `PreGenesisCoin`, `SourceHeightOverflow` (the payer's coin: its era, its proven height) | the payer's `SpendRefused`, "not judged at this host: {cause}" |
 /// | `PreGenesisSpend`, `TipHeightOverflow`, `ZeroActivationHeight` (the host's tip and chain figures) | the host's `MiningContextUnavailable`, `check` naming the cause: server-side |
 /// | a cause of a later release | the payer's `SpendRefused`, "not judged at this host: {cause}" |
@@ -965,9 +965,14 @@ fn not_judged(
     };
     match cause {
         NotJudgedCause::WorkBudgetExceeded { .. }
-        | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => payers(format!(
-            "script declined under a work resource bound: {cause:?}"
-        )),
+        | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => {
+            UnverifiableReason::WorkNotJudged {
+                offset,
+                txid: display_hex(txid),
+                input: Some(input),
+                cause: format!("{cause:?}"),
+            }
+        }
         NotJudgedCause::PreGenesisCoin { .. } | NotJudgedCause::SourceHeightOverflow { .. } => {
             payers(format!("not judged at this host: {cause}"))
         }
@@ -1373,9 +1378,9 @@ mod tests {
     }
 
     /// Each of bsv-rs's seven causes of an input not judged, read by type:
-    /// a work bound and a coin of the payer's (its era, its height) are the
-    /// payer's 400 naming the cause; a tip or chain figure of the host's is
-    /// the host's mining context, server-side. The same whether the reader
+    /// a work bound is the host's `WorkNotJudged`; a coin of the payer's (its
+    /// era, its height) is the payer's 400 naming the cause; a tip or chain
+    /// figure of the host's is the host's mining context, server-side. The same whether the reader
     /// answers `Verdict::NotJudged` or a `SpendRefusal::NotJudged`.
     #[test]
     fn every_cause_of_an_input_not_judged_names_itself_and_its_side() {
@@ -1394,10 +1399,11 @@ mod tests {
             input: Some(3),
             check: format!("{cause:?}"),
         };
-        let work = |cause: &NotJudgedCause| {
-            payers(&format!(
-                "script declined under a work resource bound: {cause:?}"
-            ))
+        let work = |cause: &NotJudgedCause| UnverifiableReason::WorkNotJudged {
+            offset: 42,
+            txid: txid.clone(),
+            input: Some(3),
+            cause: format!("{cause:?}"),
         };
         let coin = |cause: &NotJudgedCause| payers(&format!("not judged at this host: {cause}"));
         type Expected<'a> = &'a dyn Fn(&NotJudgedCause) -> UnverifiableReason;
@@ -1478,36 +1484,49 @@ mod tests {
     }
 
     #[test]
-    fn a_work_decline_is_spend_refused_on_the_payers_side() {
+    fn a_work_decline_is_the_hosts_not_judged_never_the_payers_refusal() {
         use bsv_sdk::script::NotJudgedCause;
-        let verdict = Tap::new("", 0, 0)
-            .settle(
-                Verdict::NotJudged {
-                    offset: 42,
-                    txid: [7; 32],
-                    input: 3,
-                    cause: NotJudgedCause::WorkBudgetExceeded {
+        for cause in [
+            NotJudgedCause::WorkBudgetExceeded {
+                input: 3,
+                budget: 10,
+                work_done: 4,
+            },
+            NotJudgedCause::TransactionWorkBudgetExceeded {
+                input: 3,
+                limit: 10,
+                total: 11,
+            },
+        ] {
+            let verdict = Tap::new("", 0, 0)
+                .settle(
+                    Verdict::NotJudged {
+                        offset: 42,
+                        txid: [7; 32],
                         input: 3,
-                        budget: 10,
-                        work_done: 4,
+                        cause,
                     },
-                },
-                LastEntrySpend::NoUnprovenSpender,
-            )
-            .err()
-            .unwrap();
-        assert!(!verdict.is_memory_decline());
-        assert!(!verdict.is_server_side_unverifiable());
-        let reason = reason_of(&verdict);
-        assert_eq!(
-            reason,
-            &UnverifiableReason::SpendRefused {
-                offset: 42,
-                txid: "07".repeat(32),
-                input: Some(3),
-                why: "script declined under a work resource bound: WorkBudgetExceeded { input: 3, budget: 10, work_done: 4 }".into(),
-            }
-        );
+                    LastEntrySpend::NoUnprovenSpender,
+                )
+                .err()
+                .unwrap();
+            let reason = reason_of(&verdict);
+            assert_eq!(
+                reason,
+                &UnverifiableReason::WorkNotJudged {
+                    offset: 42,
+                    txid: "07".repeat(32),
+                    input: Some(3),
+                    cause: format!("{cause:?}"),
+                }
+            );
+            assert!(reason.is_work_decline() && !reason.is_server_side());
+            assert!(!reason.is_memory_decline() && !reason.is_size_decline());
+            let text = reason.to_string();
+            assert!(text.starts_with("Not judged: "), "{text}");
+            assert!(text.contains("work resource bound"), "{text}");
+            assert!(!text.to_lowercase().contains("invalid"), "{text}");
+        }
     }
 
     #[test]

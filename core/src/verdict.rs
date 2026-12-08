@@ -143,7 +143,7 @@ pub enum UnverifiableReason {
     /// closed), never served, never server-side;
     /// [`is_memory_decline`](Self::is_memory_decline) names it. Its text is
     /// the description a host gives the payer. A decline under a WORK bound
-    /// stays [`SpendRefused`](Self::SpendRefused).
+    /// is [`WorkNotJudged`](Self::WorkNotJudged).
     MemoryNotJudged {
         /// The offset of the input in the payment's bytes.
         offset: u64,
@@ -161,6 +161,27 @@ pub enum UnverifiableReason {
         budget: u64,
         /// The bytes the refused step would have needed.
         attempted: u64,
+    },
+    /// NOT JUDGED: this host declined work for the script of an input of an
+    /// unproven transaction in the payment's BEEF (the payment itself, or an
+    /// ancestor the BEEF carries without a proof), under the work bound the
+    /// host named (bsv-rs's `NotJudgedCause::WorkBudgetExceeded` or
+    /// `TransactionWorkBudgetExceeded`). The bound is a bound of this host,
+    /// not a rule of the chain, so this is no verdict on the payment: the
+    /// script was not judged. The ways out, the first free: present this
+    /// payment again once `txid` has its proof, or pay with other coins. A
+    /// refusal (fail closed), never served, never server-side;
+    /// [`is_work_decline`](Self::is_work_decline) names it. Its text is the
+    /// description a host gives the payer.
+    WorkNotJudged {
+        /// The offset of the input in the payment's bytes.
+        offset: u64,
+        /// The transaction whose script was running (display hex).
+        txid: String,
+        /// Its input whose script was declined work.
+        input: Option<u32>,
+        /// The reader's cause, with the bound and the work done.
+        cause: String,
     },
     /// NOT JUDGED: the payment is longer than the most this host reads of a
     /// payment, `budget` bytes
@@ -286,6 +307,14 @@ impl UnverifiableReason {
         matches!(self, Self::MemoryNotJudged { .. })
     }
 
+    /// `true` for [`WorkNotJudged`](Self::WorkNotJudged) alone: the host
+    /// declined work for a script under its work bound, which was not
+    /// judged. A host answers it as its own "not judged" (the adapter: 422
+    /// `ERR_PAYMENT_WORK`), never as a payment the payer must discard.
+    pub fn is_work_decline(&self) -> bool {
+        matches!(self, Self::WorkNotJudged { .. })
+    }
+
     /// `true` for [`SizeNotJudged`](Self::SizeNotJudged) alone: the payment
     /// is longer than the most this host reads of a payment, and was not
     /// judged. A host answers it as its own "not judged" (the adapter: 413
@@ -330,6 +359,19 @@ impl fmt::Display for UnverifiableReason {
                 write!(
                     f,
                     ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+                )
+            }
+            Self::WorkNotJudged {
+                txid, input, cause, ..
+            } => {
+                write!(f, "Not judged: this host declined work for ")?;
+                match input {
+                    Some(input) => write!(f, "the script of input {input} of transaction {txid}")?,
+                    None => write!(f, "a script of transaction {txid}")?,
+                }
+                write!(
+                    f,
+                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors), under this host's work resource bound ({cause}): a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
                 )
             }
             Self::SizeNotJudged { size, budget } => {
