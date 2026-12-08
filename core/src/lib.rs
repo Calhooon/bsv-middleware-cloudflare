@@ -98,6 +98,7 @@ pub use body_bound::{
 pub use brc104::{auth_headers, HttpRequestData, HttpResponseData};
 pub use brc29::{
     expected_locking_script, payment_subject_txid, verify_payment_output, BRC29_PROTOCOL_ID,
+    PAYMENT_PARSE_OVERHEAD_MULTIPLE,
 };
 pub use header_service::{ChainTip, HeaderService, LookupFn, MerkleRoot, NoService, ServiceError};
 pub use payment_verify::{

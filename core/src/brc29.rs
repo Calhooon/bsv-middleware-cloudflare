@@ -19,7 +19,7 @@
 use bsv_sdk::auth::utils::{create_nonce, verify_nonce};
 use bsv_sdk::primitives::hash::hash160;
 use bsv_sdk::primitives::{PrivateKey, PublicKey};
-use bsv_sdk::transaction::{Beef, Transaction};
+use bsv_sdk::transaction::{Beef, BeefParseBudget, Transaction};
 use bsv_sdk::wallet::{Counterparty, GetPublicKeyArgs, ProtoWallet, Protocol, SecurityLevel};
 
 use crate::verdict::{PaymentFault, PaymentVerdict, UnverifiableReason};
@@ -195,7 +195,9 @@ pub(crate) fn judge_output(
 /// The payment's subject: the Atomic BEEF's named transaction, otherwise the
 /// last entry, read alone from one parse of the bytes. Its input ancestry is
 /// not linked: the output check and the subject's txid read the subject's
-/// own fields, which linking never changes. With no Atomic prefix the
+/// own fields, which linking never changes. The parse carries the
+/// proportional parse budget at [`PAYMENT_PARSE_OVERHEAD_MULTIPLE`], which no
+/// payment within the door's figure reaches. With no Atomic prefix the
 /// reader's answer on the transaction written last decides
 /// ([`Beef::last_entry_spend`], asked on the BEEF as read): an unproven entry
 /// that spends it is the door's own answer
@@ -211,7 +213,11 @@ pub(crate) fn judge_output(
 fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReason> {
     within_the_figure(tx_bytes)?;
     let malformed = |e: bsv_sdk::Error| UnverifiableReason::MalformedTransaction(e.to_string());
-    let beef = Beef::from_binary(tx_bytes).map_err(malformed)?;
+    let beef = Beef::from_binary_with_parse_budget(
+        tx_bytes,
+        &BeefParseBudget::per_element_overhead_multiple(PAYMENT_PARSE_OVERHEAD_MULTIPLE),
+    )
+    .map_err(malformed)?;
     let target = match beef.atomic_txid {
         Some(atomic) => atomic,
         None => beef.txs().last().map(|entry| entry.txid()).ok_or_else(|| {
@@ -237,6 +243,23 @@ fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReas
     }
     Ok(subject)
 }
+
+/// The multiple of the proportional parse budget (bsv-rs's
+/// `BeefParseBudget::per_element_overhead_multiple`) the output check reads
+/// a payment under: each element of the BEEF (a BUMP, a transaction entry)
+/// may hold at most 68 times its own wire bytes in the reader's structures,
+/// so a parse of a payment within the door's figure holds at most 68 times
+/// that figure. 68 is the highest figure an element can reach: a BUMP leaf
+/// holds 136 bytes at the reader's peak (its streaming leaf, its path leaf
+/// and a hash node, 56 + 48 + 32 on 64-bit and `wasm32` alike, bsv-rs 0.9.3
+/// `src/transaction/parse_budget_sizes.rs`) for at least 2 wire bytes (a
+/// one-byte offset and the duplicate flag), and a transaction entry less (a
+/// transaction with no input and no output, 248 bytes for 11). So the budget
+/// refuses no payment within the figure. The worst element bsv-rs 0.9.3's
+/// reader accepts needs 39 (a BUMP of 63 or 64 levels, its one proven leaf
+/// at offset 0 and every sibling a duplicate); the library's own figure, 19,
+/// covers the shapes it calls valid and refuses that one.
+pub const PAYMENT_PARSE_OVERHEAD_MULTIPLE: u64 = 68;
 
 /// The size decline of a slice longer than the door's figure, with its length.
 fn within_the_figure(tx_bytes: &[u8]) -> Result<(), UnverifiableReason> {
@@ -488,6 +511,20 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    /// The output check's one parse of a payment carries the proportional
+    /// parse budget at the door's multiple.
+    #[test]
+    fn the_output_check_parses_under_the_proportional_budget() {
+        let doors = include_str!("brc29.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let flat: String = doors.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(flat.contains(
+            "Beef::from_binary_with_parse_budget(tx_bytes,&BeefParseBudget::per_element_overhead_multiple(PAYMENT_PARSE_OVERHEAD_MULTIPLE),)"
+        ));
+    }
 
     /// The BRC-29 key id is the payer's prefix and suffix; the wallet refuses
     /// one past its 800-character bound as an invalid parameter, and the
