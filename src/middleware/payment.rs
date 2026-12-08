@@ -371,11 +371,17 @@ enum PaymentDecision {
     /// ([`PaymentResult::Failed`]).
     SizeNotJudged { size: Option<u64>, budget: u64 },
     /// A payment BEEF with no Atomic prefix whose transaction written last
-    /// is spent by another entry of the same BEEF → 400
+    /// is spent by an unproven entry of the same BEEF → 400
     /// `ERR_SUBJECT_NOT_LAST`, the door's own answer (`last`, `spentBy`), the
     /// quote kept: no fresh challenge, the prefix not consumed, the wallet
     /// not called ([`PaymentResult::Failed`]).
     SubjectNotLast { last: String, spent_by: String },
+    /// A payment BEEF with no Atomic prefix for which the reader cannot
+    /// tell whether another entry spends the transaction written last → 400
+    /// `ERR_SUBJECT_NOT_DETERMINED`, the door's own answer (`last`,
+    /// `reason`), the quote kept: no fresh challenge, the prefix not
+    /// consumed, the wallet not called ([`PaymentResult::Failed`]).
+    SubjectNotDetermined { last: String, reason: String },
     /// Wallet accepted → [`PaymentResult::Verified`]; `satoshis_paid` is
     /// read from the paying output.
     Verified { satoshis_paid: u64, tx: String },
@@ -402,6 +408,9 @@ enum OutputJudgement {
     /// 400 `ERR_SUBJECT_NOT_LAST`, the door's own answer, the quote kept;
     /// the prefix is kept.
     SubjectNotLast { last: String, spent_by: String },
+    /// 400 `ERR_SUBJECT_NOT_DETERMINED`, the door's own answer, the quote
+    /// kept; the prefix is kept.
+    SubjectNotDetermined { last: String, reason: String },
 }
 
 /// The wire pair for a root the header service could not check: a 503, the
@@ -419,7 +428,8 @@ const HEADER_SERVICE_UNAVAILABLE: (u16, &str) = (503, "ERR_HEADER_SERVICE_UNAVAI
 /// | `NoHeaderService` | 500: the server's own fault |
 /// | `RootMismatch` | 400: a proof that contradicts a block header is a fraud signal, refused |
 /// | `Unverifiable`, `reason.is_server_side()` | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: refused, fail-closed (0.4.0); the client retries the same payment later |
-/// | `Unverifiable`, `SubjectNotLast` | 400 `ERR_SUBJECT_NOT_LAST`, the door's own answer, the quote kept: with no Atomic prefix the payment is the transaction written last, which no other entry of the BEEF may spend |
+/// | `Unverifiable`, `SubjectNotLast` | 400 `ERR_SUBJECT_NOT_LAST`, the door's own answer, the quote kept: with no Atomic prefix the payment is the transaction written last, which no unproven entry of the BEEF may spend |
+/// | `Unverifiable`, `SubjectNotDetermined` | 400 `ERR_SUBJECT_NOT_DETERMINED`, the door's own answer, the quote kept: with no Atomic prefix the reader cannot tell whether another entry spends the transaction written last |
 /// | `Unverifiable`, the payer's reason | 400, the quote kept: unreadable bytes, no such output, a sender key that does not derive, invalid BEEF, a refused spend, no proof (0.5.0; the no-root ruling of 2026-10-09) |
 /// | a `PaymentFault` | 500: the server's own key does not derive (0.5.0; a payer's bytes are never a fault) |
 ///
@@ -455,6 +465,9 @@ fn judge_paying_output(
         Ok(PaymentVerdict::Unverifiable {
             reason: bsv_middleware_core::UnverifiableReason::SubjectNotLast { last, spent_by },
         }) => OutputJudgement::SubjectNotLast { last, spent_by },
+        Ok(PaymentVerdict::Unverifiable {
+            reason: bsv_middleware_core::UnverifiableReason::SubjectNotDetermined { last, reason },
+        }) => OutputJudgement::SubjectNotDetermined { last, reason },
         Ok(verdict @ PaymentVerdict::Unverifiable { .. })
             if verdict.is_server_side_unverifiable() =>
         {
@@ -614,6 +627,9 @@ where
         OutputJudgement::SubjectNotLast { last, spent_by } => {
             return Ok(PaymentDecision::SubjectNotLast { last, spent_by })
         }
+        OutputJudgement::SubjectNotDetermined { last, reason } => {
+            return Ok(PaymentDecision::SubjectNotDetermined { last, reason })
+        }
     };
 
     // M14: bind the subject before any wallet call. No expiry; faults fail closed.
@@ -621,6 +637,9 @@ where
         Ok(txid) => txid,
         Err(bsv_middleware_core::UnverifiableReason::SubjectNotLast { last, spent_by }) => {
             return Ok(PaymentDecision::SubjectNotLast { last, spent_by })
+        }
+        Err(bsv_middleware_core::UnverifiableReason::SubjectNotDetermined { last, reason }) => {
+            return Ok(PaymentDecision::SubjectNotDetermined { last, reason })
         }
         Err(reason) => {
             return Ok(PaymentDecision::InvalidPayment {
@@ -732,6 +751,15 @@ fn size_decline_body(size: Option<u64>, budget: u64) -> serde_json::Value {
         &bsv_middleware_core::UnverifiableReason::SizeNotJudged { size, budget },
     )
     .expect("a size decline has its body")
+}
+
+/// The 400 body of the door's own answer when the reader cannot tell
+/// whether another entry spends the transaction written last.
+fn subject_not_determined_body(last: String, reason: String) -> serde_json::Value {
+    crate::payment_verify::subject_not_determined_json(
+        &bsv_middleware_core::UnverifiableReason::SubjectNotDetermined { last, reason },
+    )
+    .expect("the body of the reason it is built from")
 }
 
 /// The 400 body of the door's own answer at this door: the adapter's one
@@ -850,6 +878,12 @@ fn decision_into_result(decision: PaymentDecision) -> Result<PaymentResult> {
                 .with_status(400);
             Ok(PaymentResult::Failed(add_cors_headers(response)))
         }
+        PaymentDecision::SubjectNotDetermined { last, reason } => {
+            let response = Response::from_json(&subject_not_determined_body(last, reason))
+                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
+                .with_status(400);
+            Ok(PaymentResult::Failed(add_cors_headers(response)))
+        }
         PaymentDecision::Verified { satoshis_paid, tx } => {
             Ok(PaymentResult::Verified(PaymentContext {
                 satoshis_paid,
@@ -963,6 +997,9 @@ fn decision_into_result_signed(
         )),
         PaymentDecision::SubjectNotLast { last, spent_by } => Ok(PaymentResult::Failed(
             sign_json_response(&subject_not_last_body(last, spent_by), 400, &[], session)?,
+        )),
+        PaymentDecision::SubjectNotDetermined { last, reason } => Ok(PaymentResult::Failed(
+            sign_json_response(&subject_not_determined_body(last, reason), 400, &[], session)?,
         )),
         PaymentDecision::Verified { satoshis_paid, tx } => {
             Ok(PaymentResult::Verified(PaymentContext {
@@ -2609,6 +2646,91 @@ mod tests {
                     "description": format!("This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before it, spends it."),
                     "last": last,
                     "spentBy": spent_by,
+                })
+            );
+        }
+
+        #[tokio::test]
+        async fn with_no_prefix_a_last_transaction_also_written_before_it_is_400_err_subject_not_determined(
+        ) {
+            // P, proven, pays OP_TRUE; T spends it and pays the price to the
+            // server's key at 0 and OP_TRUE at 1; E spends T:1; T is written
+            // again last. The reader cannot tell whether an entry spends the
+            // transaction written last: the door's own answer before any
+            // claim or wallet call.
+            use bsv_sdk::primitives::{sha256d, to_var_int};
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let spend = |parent: &Transaction, vout: u32, outputs: &[Vec<u8>]| {
+                let mut tx = Transaction::new();
+                let mut input = TransactionInput::new(parent.txid(), vout);
+                input.unlocking_script = Some(bsv_sdk::script::UnlockingScript::new());
+                tx.inputs_mut().push(input);
+                for script in outputs {
+                    tx.add_output(TransactionOutput::new(
+                        PRICE,
+                        LockingScript::from_binary(script).unwrap(),
+                    ))
+                    .unwrap();
+                }
+                tx
+            };
+            let mut funding = Transaction::new();
+            funding
+                .add_output(TransactionOutput::new(
+                    PRICE,
+                    LockingScript::from_binary(&[0x52]).unwrap(),
+                ))
+                .unwrap();
+            let mut p = spend(&funding, 0, &[vec![0x51]]);
+            p.outputs_mut()[0].satoshis = Some(3 * PRICE);
+            let t = spend(&p, 0, &[derived_script(&prefix), vec![0x51]]);
+            let e = spend(&t, 1, &[vec![0x52]]);
+            let mut beef = 0xEFBE_0002u32.to_le_bytes().to_vec();
+            beef.push(1);
+            beef.extend(to_var_int(850_000));
+            beef.extend_from_slice(&[1, 1, 0, 2]);
+            beef.extend_from_slice(&sha256d(&p.to_binary()));
+            beef.push(4);
+            beef.extend_from_slice(&[1, 0]);
+            beef.extend_from_slice(&p.to_binary());
+            for tx in [&t, &e, &t] {
+                beef.push(0);
+                beef.extend_from_slice(&tx.to_binary());
+            }
+            let header = serde_json::json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": SUFFIX,
+                "transaction": to_base64(&beef),
+            })
+            .to_string();
+            let decision = decide_payment(
+                &auth(),
+                || PRICE,
+                Some(header),
+                TEST_KEY_HEX,
+                &store,
+                wallet_unreachable,
+            )
+            .await
+            .unwrap();
+            let last = t.id();
+            assert_eq!(
+                decision,
+                PaymentDecision::SubjectNotDetermined {
+                    last: last.clone(),
+                    reason: "RepeatedLastEntry".into()
+                }
+            );
+            assert!(!store.is_consumed(&prefix));
+            assert_eq!(
+                subject_not_determined_body(last.clone(), "RepeatedLastEntry".into()),
+                serde_json::json!({
+                    "status": "error",
+                    "code": "ERR_SUBJECT_NOT_DETERMINED",
+                    "description": format!("This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: {last}, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix."),
+                    "last": last,
+                    "reason": "RepeatedLastEntry",
                 })
             );
         }

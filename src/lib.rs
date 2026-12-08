@@ -203,7 +203,7 @@ pub use payment_verify::{
     verify_brc29_payment_verdict, verify_brc29_payment_verified,
     verify_brc29_payment_with_header_lookup, PaymentVerifyError, UrlHeaderService,
     DEFAULT_CHAINTRACKS_URL, DEFAULT_PAYMENT_BYTES_LIMIT, DEFAULT_STACK_MEMORY_LIMIT,
-    ERR_PAYMENT_MEMORY, ERR_PAYMENT_SIZE, ERR_SUBJECT_NOT_LAST,
+    ERR_PAYMENT_MEMORY, ERR_PAYMENT_SIZE, ERR_SUBJECT_NOT_DETERMINED, ERR_SUBJECT_NOT_LAST,
 };
 pub use storage::do_session::{AuthSessionStore, DoSessionStorage};
 pub use storage::{

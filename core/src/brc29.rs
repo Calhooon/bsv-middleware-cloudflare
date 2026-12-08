@@ -185,54 +185,49 @@ pub(crate) fn judge_output(
 }
 
 /// The payment's subject: the Atomic BEEF's named transaction, otherwise the
-/// last entry, which no other entry of the BEEF may spend (else the door's
-/// own answer, [`SubjectNotLast`](UnverifiableReason::SubjectNotLast)), read
-/// alone. Its input ancestry is not linked: the output check
-/// and the subject's txid read the subject's own fields, which linking never
-/// changes. Bytes that are not a BEEF, or a BEEF that does not carry its
-/// subject as a transaction, are the payer's
+/// last entry, read alone from one parse of the bytes. Its input ancestry is
+/// not linked: the output check and the subject's txid read the subject's
+/// own fields, which linking never changes. With no Atomic prefix the
+/// reader's answer on the transaction written last decides
+/// ([`Beef::last_entry_spend`], asked on the BEEF as read): an unproven entry
+/// that spends it is the door's own answer
+/// [`SubjectNotLast`](UnverifiableReason::SubjectNotLast), and a BEEF for
+/// which the reader cannot tell is
+/// [`SubjectNotDetermined`](UnverifiableReason::SubjectNotDetermined).
+/// Bytes that are not a BEEF, or a BEEF that does not carry its subject as a
+/// transaction, are the payer's
 /// [`MalformedTransaction`](UnverifiableReason::MalformedTransaction).
 /// A payment longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
 /// is [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), before any of it
 /// is parsed.
 fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReason> {
     within_the_figure(tx_bytes)?;
-    let subject = Transaction::from_beef_subject(tx_bytes, None)
-        .map_err(|e| UnverifiableReason::MalformedTransaction(e.to_string()))?;
-    last_unspent(tx_bytes)?;
+    let malformed = |e: bsv_sdk::Error| UnverifiableReason::MalformedTransaction(e.to_string());
+    let beef = Beef::from_binary(tx_bytes).map_err(malformed)?;
+    let target = match beef.atomic_txid {
+        Some(atomic) => atomic,
+        None => beef.txs().last().map(|entry| entry.txid()).ok_or_else(|| {
+            malformed(bsv_sdk::Error::TransactionError(
+                "No transactions in BEEF".to_string(),
+            ))
+        })?,
+    };
+    let subject = beef
+        .find_txid(target)
+        .and_then(|entry| entry.tx().cloned())
+        .ok_or_else(|| {
+            malformed(bsv_sdk::Error::TransactionError(format!(
+                "Transaction {target} not found in BEEF"
+            )))
+        })?;
+    if beef.atomic_txid.is_none() {
+        if let Some(refusal) =
+            crate::payment_verify::last_written_refusal(target.to_string(), beef.last_entry_spend())
+        {
+            return Err(refusal);
+        }
+    }
     Ok(subject)
-}
-
-/// With no Atomic prefix the payment is the transaction written last, and it
-/// must be one no other entry of the BEEF spends (no input of another entry
-/// names it, whichever output): else the door's own answer,
-/// [`SubjectNotLast`](UnverifiableReason::SubjectNotLast). A BEEF with an
-/// Atomic prefix is judged by the transaction the prefix names.
-fn last_unspent(tx_bytes: &[u8]) -> Result<(), UnverifiableReason> {
-    let Ok(beef) = Beef::from_binary(tx_bytes) else {
-        return Ok(());
-    };
-    if beef.atomic_txid.is_some() {
-        return Ok(());
-    }
-    let Some((last, others)) = beef.txs().split_last() else {
-        return Ok(());
-    };
-    let last = last.txid();
-    let spent_by = others.iter().find_map(|entry| {
-        let tx = entry.tx()?;
-        tx.inputs()
-            .iter()
-            .any(|input| input.source_txid == Some(last))
-            .then(|| entry.txid())
-    });
-    match spent_by {
-        Some(spent_by) => Err(UnverifiableReason::SubjectNotLast {
-            last: last.to_string(),
-            spent_by: spent_by.to_string(),
-        }),
-        None => Ok(()),
-    }
 }
 
 /// The size decline of a slice longer than the door's figure, with its length.

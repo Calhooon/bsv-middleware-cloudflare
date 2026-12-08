@@ -47,9 +47,10 @@
 //!    [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged) for a script
 //!    the host declined memory for under its memory bound: not judged);
 //! 2. the subject (the Atomic BEEF's named transaction, else the last raw
-//!    transaction, which no other entry of the BEEF may spend, else
+//!    transaction, which no unproven entry of the BEEF may spend, else
 //!    `Unverifiable` ([`SubjectNotLast`](UnverifiableReason::SubjectNotLast),
-//!    the door's own answer)) has output `output_index`, else `Unverifiable`
+//!    the door's own answer; where the reader cannot tell,
+//!    [`SubjectNotDetermined`](UnverifiableReason::SubjectNotDetermined))) has output `output_index`, else `Unverifiable`
 //!    ([`OutputMissing`](UnverifiableReason::OutputMissing)); the output's
 //!    script equals the expected BRC-29 script, else
 //!    [`WrongScript`](PaymentVerdict::WrongScript); its satoshis are at
@@ -94,7 +95,8 @@ use std::io::Read;
 
 use bsv_sdk::transaction::beef_stream::{display_hex, Hash32, SpendRefusal, Step};
 use bsv_sdk::transaction::{
-    verify_stream_structure, BeefDecoder, Element, Headers, Reason, Refusal, Verdict,
+    BeefDecoder, Element, Headers, LastEntrySpend, Progress, Reason, Refusal, StreamVerifier,
+    Verdict,
 };
 
 use crate::brc29::{derive_expected_script, judge_output};
@@ -520,11 +522,12 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
         )
         .await
         .map_err(|e| PaymentFault::Source(e.to_string()))?;
+    let last_entry = reader.last_entry_spend();
     let Settled {
         satoshis,
         txid,
         roots,
-    } = match tap.settle(verdict) {
+    } = match tap.settle(verdict, last_entry) {
         Ok(settled) => settled,
         Err(word) => return Ok(Err(word)),
     };
@@ -583,16 +586,26 @@ pub fn verify_brc29_payment_structural_only(
         Err(reason) => return Ok(PaymentVerdict::Unverifiable { reason }),
     };
     let mut tap = Tap::new(&expected, output_index, required_satoshis);
-    let verdict = verify_stream_structure(
+    let mut reader = StreamVerifier::structure_only(
         Tee {
             source: tx_bytes,
             tap: &mut tap,
         },
         RootsAskedAfter,
         None,
-    )
-    .map_err(|e| PaymentFault::Source(e.to_string()))?;
-    Ok(match tap.settle(verdict) {
+    );
+    let verdict = loop {
+        match reader
+            .step()
+            .map_err(|e| PaymentFault::Source(e.to_string()))?
+        {
+            Progress::Verdict(verdict) => break verdict,
+            Progress::Stepped => {}
+        }
+    };
+    let last_entry = reader.last_entry_spend();
+    drop(reader);
+    Ok(match tap.settle(verdict, last_entry) {
         Ok(Settled {
             satoshis, roots, ..
         }) => PaymentVerdict::Unverifiable {
@@ -642,11 +655,6 @@ struct Tap<'p> {
     /// The per-stack memory budget in force at this door, in bytes: the
     /// figure a memory decline names as its `budget`.
     memory_budget: u64,
-    /// With no Atomic prefix: the raw transaction written last so far, and
-    /// each transaction an input names, with the first entry whose input
-    /// names it.
-    last: Option<Hash32>,
-    spent: std::collections::HashMap<Hash32, Hash32>,
 }
 
 impl<'p> Tap<'p> {
@@ -664,21 +672,7 @@ impl<'p> Tap<'p> {
             needs_context: false,
             coinbases: std::collections::HashSet::new(),
             memory_budget: DEFAULT_STACK_MEMORY_LIMIT as u64,
-            last: None,
-            spent: std::collections::HashMap::new(),
         }
-    }
-
-    /// With no Atomic prefix the payment is the transaction written last,
-    /// and it must be one no other entry of the BEEF spends: the door's own
-    /// answer when an entry spends it.
-    fn last_spent(&self) -> Option<UnverifiableReason> {
-        let last = self.last?;
-        let spent_by = self.spent.get(&last)?;
-        Some(UnverifiableReason::SubjectNotLast {
-            last: display_hex(&last),
-            spent_by: display_hex(spent_by),
-        })
     }
 
     /// The next bytes of the source.
@@ -733,13 +727,7 @@ impl<'p> Tap<'p> {
                 }
                 let subject = match self.decoder.subject() {
                     Some(named) => named == *txid && self.paid.is_none(),
-                    None => {
-                        for input in &body.inputs {
-                            self.spent.entry(input.prev).or_insert(*txid);
-                        }
-                        self.last = Some(*txid);
-                        true
-                    }
+                    None => true,
                 };
                 if subject {
                     let output = body
@@ -760,10 +748,24 @@ impl<'p> Tap<'p> {
         }
     }
 
-    /// Steps 1 to 3 over the reader's verdict: the words that need no
-    /// header, or what to hold to headers.
-    fn settle(self, verdict: Verdict) -> Result<Settled, PaymentVerdict> {
-        let last_spent = self.last_spent();
+    /// Steps 1 to 3 over the reader's verdict and its answer on the
+    /// transaction written last (`last_entry`, the reader's
+    /// `last_entry_spend`): the words that need no header, or what to hold
+    /// to headers.
+    fn settle(
+        self,
+        verdict: Verdict,
+        last_entry: LastEntrySpend,
+    ) -> Result<Settled, PaymentVerdict> {
+        let last_spent = match self.decoder.subject() {
+            Some(_) => None,
+            None => last_written_refusal(
+                self.subject
+                    .map(|last| display_hex(&last))
+                    .unwrap_or_default(),
+                last_entry,
+            ),
+        };
         let Tap {
             paid,
             subject,
@@ -881,7 +883,8 @@ impl<'p> Tap<'p> {
             }
         };
         // The BEEF was read whole: with no Atomic prefix, the transaction
-        // written last is the payment only when no other entry spends it.
+        // written last is the payment only when the reader finds no entry
+        // that spends it.
         if let Some(reason) = last_spent {
             return Err(unverifiable(reason));
         }
@@ -916,6 +919,38 @@ impl<'p> Tap<'p> {
             txid,
             roots,
         })
+    }
+}
+
+/// With no Atomic prefix the payment is the transaction written last
+/// (`last`), and the reader's answer on it decides (bsv-rs's
+/// `LastEntrySpend`, read after a `Valid` reading): no unproven entry spends
+/// it, or the BEEF carries no transaction, and the door goes on; an unproven
+/// entry spends it, and the door answers
+/// [`SubjectNotLast`](UnverifiableReason::SubjectNotLast); the reader cannot
+/// tell, or answers in a way this version does not read, and the door
+/// answers [`SubjectNotDetermined`](UnverifiableReason::SubjectNotDetermined).
+/// Never an accept but on the first two.
+pub(crate) fn last_written_refusal(
+    last: String,
+    last_entry: LastEntrySpend,
+) -> Option<UnverifiableReason> {
+    match last_entry {
+        LastEntrySpend::NoUnprovenSpender | LastEntrySpend::NoTransaction => None,
+        LastEntrySpend::UnprovenSpender { by } => Some(UnverifiableReason::SubjectNotLast {
+            last,
+            spent_by: by.to_string(),
+        }),
+        LastEntrySpend::NotDetermined { reason } => {
+            Some(UnverifiableReason::SubjectNotDetermined {
+                last,
+                reason: format!("{reason:?}"),
+            })
+        }
+        other => Some(UnverifiableReason::SubjectNotDetermined {
+            last,
+            reason: format!("{other:?}"),
+        }),
     }
 }
 
@@ -1219,12 +1254,15 @@ mod tests {
             let mut tap = Tap::new("", 0, 0);
             tap.memory_budget = 10;
             let verdict = tap
-                .settle(Verdict::SpendRefused {
-                    offset: 42,
-                    txid: [7; 32],
-                    input: Some(3),
-                    why: SpendRefusal::Resource(limit),
-                })
+                .settle(
+                    Verdict::SpendRefused {
+                        offset: 42,
+                        txid: [7; 32],
+                        input: Some(3),
+                        why: SpendRefusal::Resource(limit),
+                    },
+                    LastEntrySpend::NoUnprovenSpender,
+                )
                 .err()
                 .unwrap();
             let reason = reason_of(&verdict);
@@ -1275,16 +1313,19 @@ mod tests {
     fn a_work_decline_is_spend_refused_on_the_payers_side() {
         use bsv_sdk::script::NotJudgedCause;
         let verdict = Tap::new("", 0, 0)
-            .settle(Verdict::NotJudged {
-                offset: 42,
-                txid: [7; 32],
-                input: 3,
-                cause: NotJudgedCause::WorkBudgetExceeded {
+            .settle(
+                Verdict::NotJudged {
+                    offset: 42,
+                    txid: [7; 32],
                     input: 3,
-                    budget: 10,
-                    work_done: 4,
+                    cause: NotJudgedCause::WorkBudgetExceeded {
+                        input: 3,
+                        budget: 10,
+                        work_done: 4,
+                    },
                 },
-            })
+                LastEntrySpend::NoUnprovenSpender,
+            )
             .err()
             .unwrap();
         assert!(!verdict.is_memory_decline());
@@ -1315,16 +1356,19 @@ mod tests {
                     let mut tap = Tap::new("", 0, 0);
                     tap.memory_budget = budget;
                     let verdict = tap
-                        .settle(Verdict::SpendRefused {
-                            offset: 42,
-                            txid: [7; 32],
-                            input: Some(1),
-                            why: SpendRefusal::Resource(ScriptResourceLimit::new(
-                                resource,
-                                reported,
-                                reported + 1,
-                            )),
-                        })
+                        .settle(
+                            Verdict::SpendRefused {
+                                offset: 42,
+                                txid: [7; 32],
+                                input: Some(1),
+                                why: SpendRefusal::Resource(ScriptResourceLimit::new(
+                                    resource,
+                                    reported,
+                                    reported + 1,
+                                )),
+                            },
+                            LastEntrySpend::NoUnprovenSpender,
+                        )
                         .err()
                         .unwrap();
                     let reason = reason_of(&verdict);
@@ -1659,7 +1703,7 @@ mod tests {
         tap.note(&element_of(&parent, OP_TRUE, 7));
         tap.note(&element_of(&subject, &our_script_bytes(), 40));
         assert_eq!(
-            refused(tap.settle(valid_no_root())),
+            refused(tap.settle(valid_no_root(), LastEntrySpend::NoUnprovenSpender)),
             PaymentVerdict::Unverifiable {
                 reason: UnverifiableReason::NoProof { txid: parent.id() }
             }
@@ -1677,7 +1721,7 @@ mod tests {
         };
         std::io::copy(&mut tee, &mut std::io::sink()).unwrap();
         assert_eq!(
-            refused(tap.settle(valid_no_root())),
+            refused(tap.settle(valid_no_root(), LastEntrySpend::NoUnprovenSpender)),
             PaymentVerdict::Unverifiable {
                 reason: UnverifiableReason::NoProof { txid: subject.id() }
             }
@@ -2191,6 +2235,213 @@ mod tests {
             );
             assert_eq!(crate::payment_subject_txid(beef), Ok(child.id()));
         }
+    }
+
+    /// A V2 BEEF of `entries` in the order given (written by hand: the
+    /// writer sorts), each a raw transaction or, for `(tx, false)`, its txid
+    /// alone; the transactions at `proven` are the leaves, in that order, of
+    /// one BUMP of one level at `PROOF_HEIGHT`. Returns the BEEF and the
+    /// root (display hex).
+    fn beef_entries(
+        entries: &[(&Transaction, bool)],
+        proven: &[&Transaction],
+    ) -> (Vec<u8>, String) {
+        use bsv_sdk::primitives::{sha256d, to_var_int};
+        let leaf = |tx: &Transaction| sha256d(&tx.to_binary());
+        let mut v = bsv_sdk::transaction::BEEF_V2.to_le_bytes().to_vec();
+        v.push(1);
+        v.extend(to_var_int(u64::from(PROOF_HEIGHT)));
+        v.push(1);
+        v.extend(to_var_int(proven.len() as u64));
+        for (offset, tx) in proven.iter().enumerate() {
+            v.extend(to_var_int(offset as u64));
+            v.push(2);
+            v.extend_from_slice(&leaf(tx));
+        }
+        let mut root = match proven {
+            [one] => leaf(one).to_vec(),
+            [left, right] => sha256d(&[leaf(left), leaf(right)].concat()).to_vec(),
+            _ => unreachable!("one or two leaves"),
+        };
+        root.reverse();
+        v.extend(to_var_int(entries.len() as u64));
+        for (tx, raw) in entries {
+            if !raw {
+                v.push(2);
+                v.extend_from_slice(&leaf(tx));
+            } else if proven.iter().any(|p| p.id() == tx.id()) {
+                v.extend_from_slice(&[1, 0]);
+                v.extend_from_slice(&tx.to_binary());
+            } else {
+                v.push(0);
+                v.extend_from_slice(&tx.to_binary());
+            }
+        }
+        (v, hex::encode(root))
+    }
+
+    #[tokio::test]
+    async fn with_no_prefix_a_last_transaction_also_written_before_it_is_not_determined() {
+        // P proven pays OP_TRUE; T spends P:0 and pays the price to the
+        // server's key at 0 and OP_TRUE at 1; E spends T:1. T is written
+        // last and also written before E: the reader cannot tell whether an
+        // entry spends the transaction written last, and every door refuses
+        // with its own word, asks no header and judges no output.
+        let p = spending(&rootless(&[(1, vec![0x52])]), &[(5000, OP_TRUE.to_vec())]);
+        let t = spending(&p, &[(1000, our_script_bytes()), (1000, OP_TRUE.to_vec())]);
+        let e = spending_output(&t, 1, &[(1000, vec![0x52])]);
+        let (beef, root) = beef_written(&[&p, &t, &e, &t], 0);
+        let service = Stub::root(&root);
+        let refusal = UnverifiableReason::SubjectNotDetermined {
+            last: t.id(),
+            reason: "RepeatedLastEntry".into(),
+        };
+        for verdict in every_door(&beef, &service).await {
+            assert_eq!(
+                verdict,
+                PaymentVerdict::Unverifiable {
+                    reason: refusal.clone()
+                }
+            );
+        }
+        assert_eq!(crate::payment_subject_txid(&beef), Err(refusal.clone()));
+        assert!(service.asked().is_empty());
+        assert!(!refusal.is_server_side());
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: {}, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix.",
+                t.id()
+            )
+        );
+        // The payment's txid alone written first, a child spending it, then
+        // the payment in full: the full check's reader refuses the child's
+        // spend of a txid-only parent as it reads; every door that reads no
+        // script answers the door's own word.
+        let paying = spending(
+            &rootless(&[(1, vec![0x52])]),
+            &[(1000, our_script_bytes()), (1000, OP_TRUE.to_vec())],
+        );
+        let child = spending_output(&paying, 1, &[(1000, vec![0x52])]);
+        let (beef, root) = beef_entries(
+            &[(&paying, false), (&child, true), (&paying, true)],
+            &[&paying],
+        );
+        let service = Stub::root(&root);
+        assert!(matches!(
+            reason_of(&full(&beef, &service).await),
+            UnverifiableReason::SpendRefused { .. }
+        ));
+        let refusal = UnverifiableReason::SubjectNotDetermined {
+            last: paying.id(),
+            reason: "RepeatedLastEntry".into(),
+        };
+        assert_eq!(reason_of(&structural(&beef)), &refusal);
+        assert_eq!(
+            crate::verify_payment_output(
+                SERVER_KEY,
+                &sender_identity(),
+                "prefix",
+                "suffix",
+                &beef,
+                0,
+                1000
+            )
+            .unwrap(),
+            PaymentVerdict::Unverifiable {
+                reason: refusal.clone()
+            }
+        );
+        assert_eq!(crate::payment_subject_txid(&beef), Err(refusal));
+    }
+
+    #[tokio::test]
+    async fn with_no_prefix_a_proven_entry_that_spends_the_last_transaction_leaves_it_the_payment()
+    {
+        // G proven pays OP_TRUE; L spends G:0 and pays the price to the
+        // server's key at 0 and OP_TRUE at 1; Q, proven by the same BUMP,
+        // spends L:1 and is written before it. The door counts the spenders
+        // the reader judges, the unproven ones: a proven entry is a mined
+        // transaction whose root the door holds to a header, so L, written
+        // last, is the payment and is judged by its output.
+        let g = spending(&rootless(&[(1, vec![0x52])]), &[(5000, OP_TRUE.to_vec())]);
+        let l = spending(&g, &[(1000, our_script_bytes()), (1000, OP_TRUE.to_vec())]);
+        let q = spending_output(&l, 1, &[(1000, vec![0x52])]);
+        let (beef, root) = beef_entries(&[(&g, true), (&q, true), (&l, true)], &[&g, &q]);
+        let service = Stub::root(&root);
+        let mut doors = every_door(&beef, &service).await;
+        let structural_only = doors.remove(doors.len() - 2);
+        for verdict in doors {
+            assert_eq!(verdict, PaymentVerdict::Verified { satoshis: 1000 });
+        }
+        assert_eq!(
+            *reason_of(&structural_only),
+            UnverifiableReason::RootsUnchecked {
+                satoshis: 1000,
+                roots: 1
+            }
+        );
+        assert_eq!(crate::payment_subject_txid(&beef), Ok(l.id()));
+    }
+
+    #[tokio::test]
+    async fn a_beef_with_no_transaction_in_full_pays_nothing_at_every_door() {
+        // No entry at all, and a payment's txid alone: no transaction is
+        // written in full, so nothing pays. The full and structural checks
+        // answer `NoTransaction`; the output check and the subject's txid
+        // answer that the BEEF carries no subject to read.
+        let paying = spending(&rootless(&[(1, vec![0x52])]), &[(1000, our_script_bytes())]);
+        let (stub, root) = beef_entries(&[(&paying, false)], &[&paying]);
+        let empty = Beef::new().to_binary().unwrap();
+        for (beef, unreadable) in [
+            (&empty, "No transactions in BEEF".to_string()),
+            (
+                &stub,
+                format!("Transaction {} not found in BEEF", paying.id()),
+            ),
+        ] {
+            let service = Stub::root(&root);
+            let mut doors = every_door(beef, &service).await;
+            let output_only = doors.pop().unwrap();
+            for verdict in doors {
+                assert_eq!(*reason_of(&verdict), UnverifiableReason::NoTransaction);
+            }
+            assert!(
+                matches!(reason_of(&output_only), UnverifiableReason::MalformedTransaction(text) if text.contains(&unreadable)),
+                "{output_only:?}"
+            );
+            assert!(matches!(
+                crate::payment_subject_txid(beef),
+                Err(UnverifiableReason::MalformedTransaction(text)) if text.contains(&unreadable)
+            ));
+        }
+    }
+
+    /// The door's rule for a BEEF with no Atomic prefix is the reader's own
+    /// answer (`last_entry_spend`): the tap keeps no state that grows with
+    /// the bundle, and the subject reader parses a payment once.
+    #[test]
+    fn the_rule_for_a_beef_with_no_prefix_is_the_readers_answer() {
+        let doors = include_str!("payment_verify.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert_eq!(
+            doors.matches(".last_entry_spend()").count(),
+            2,
+            "both readers ask"
+        );
+        assert!(!doors.contains("HashMap"));
+        let subject = include_str!("brc29.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(subject.contains(".last_entry_spend()"));
+        assert_eq!(
+            subject.matches("from_beef").count() + subject.matches("from_binary").count(),
+            1,
+            "one parse"
+        );
     }
 
     /// The named opt-out keeps every offline check (the structure, the

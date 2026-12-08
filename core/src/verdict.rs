@@ -234,17 +234,35 @@ pub enum UnverifiableReason {
         roots: usize,
     },
     /// The door's own answer to a BEEF with no Atomic prefix whose
-    /// transaction written last is spent by another entry of the same BEEF
-    /// (an input of that entry names it, whichever output). The door judges
-    /// the transaction written last as the payment, and the payment is one
-    /// no other entry of the BEEF spends; nothing further is read of the
-    /// payment. The payer's side: write the payment last, or name it with an
+    /// transaction written last is spent by an unproven entry of the same
+    /// BEEF (an input of that entry names it, whichever output), by the
+    /// reader's own answer (bsv-rs's `LastEntrySpend::UnprovenSpender`). The
+    /// door judges the transaction written last as the payment, and the
+    /// payment is one no unproven entry of the BEEF spends; an entry proven by
+    /// a BUMP is a mined transaction whose root the door holds to a header,
+    /// and is not counted. Nothing further is read of the payment. The payer's side: write the payment last, or name it with an
     /// Atomic prefix. The adapter answers it 400 `ERR_SUBJECT_NOT_LAST`.
     SubjectNotLast {
         /// The transaction written last (display hex).
         last: String,
-        /// An entry of the BEEF that spends it (display hex).
+        /// The earliest unproven entry, in wire order, that spends it
+        /// (display hex).
         spent_by: String,
+    },
+    /// The door's own answer to a BEEF with no Atomic prefix for which the
+    /// reader cannot tell whether another entry spends the transaction
+    /// written last (bsv-rs's `LastEntrySpend::NotDetermined`): at these
+    /// doors, a transaction written last whose txid is also written earlier
+    /// in the BEEF, in full or as a txid alone. Never accepted; nothing
+    /// further is read of the payment. The payer's side: write each
+    /// transaction once with the payment last, or name the payment with an
+    /// Atomic prefix. The adapter answers it 400 `ERR_SUBJECT_NOT_DETERMINED`.
+    SubjectNotDetermined {
+        /// The transaction written last (display hex).
+        last: String,
+        /// Why the reader cannot tell, as bsv-rs names it
+        /// (`LastEntryUndetermined`, e.g. `RepeatedLastEntry`).
+        reason: String,
     },
 }
 
@@ -328,6 +346,21 @@ impl fmt::Display for UnverifiableReason {
                 f,
                 "This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before it, spends it."
             ),
+            Self::SubjectNotDetermined { last, reason } => {
+                write!(
+                    f,
+                    "This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: "
+                )?;
+                if reason == "RepeatedLastEntry" {
+                    write!(f, "{last}, written last, is also written before it.")?;
+                } else {
+                    write!(f, "the transaction written last is {last} ({reason}).")?;
+                }
+                write!(
+                    f,
+                    " Write each transaction once with the payment last, or name the payment with an Atomic prefix."
+                )
+            }
             Self::MalformedTransaction(e) => write!(f, "payment transaction unreadable: {e}"),
             Self::NoTransaction => write!(f, "BEEF carries no raw transaction: nothing pays"),
             Self::OutputMissing {

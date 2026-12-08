@@ -39,7 +39,8 @@
 //! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
-//! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and another entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
+//! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
+//! | `Unverifiable { reason }`, `SubjectNotDetermined` (no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
 //! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
 //! | `Underpaid { paid, required }` | `Err(Underpaid { satoshis: paid, required })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
 //! | `WrongScript { expected, actual }` | `Err(WrongScript { expected, actual })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
@@ -244,11 +245,19 @@ pub use bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT;
 pub const ERR_PAYMENT_SIZE: &str = "ERR_PAYMENT_SIZE";
 
 /// The code of the door's own answer to a payment BEEF with no Atomic prefix
-/// whose transaction written last is spent by another entry of the same BEEF
+/// whose transaction written last is spent by an unproven entry of the same BEEF
 /// (HTTP 400, [`UnverifiableReason::SubjectNotLast`]): the door judges the
-/// transaction written last, and the payment is one no other entry spends
+/// transaction written last, and the payment is one no unproven entry spends
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::subject_not_last_body`]).
 pub const ERR_SUBJECT_NOT_LAST: &str = "ERR_SUBJECT_NOT_LAST";
+
+/// The code of the door's own answer to a payment BEEF with no Atomic prefix
+/// for which the reader cannot tell whether another entry spends the
+/// transaction written last (HTTP 400,
+/// [`UnverifiableReason::SubjectNotDetermined`]): never accepted; the payer
+/// writes each transaction once with the payment last, or names the payment
+/// with an Atomic prefix ([`PaymentVerifyError::response_class`]).
+pub const ERR_SUBJECT_NOT_DETERMINED: &str = "ERR_SUBJECT_NOT_DETERMINED";
 
 /// Placeholder header-service base URL: **never a working default.**
 ///
@@ -350,6 +359,9 @@ impl PaymentVerifyError {
             Self::Unverifiable {
                 reason: UnverifiableReason::SubjectNotLast { .. },
             } => (400, ERR_SUBJECT_NOT_LAST),
+            Self::Unverifiable {
+                reason: UnverifiableReason::SubjectNotDetermined { .. },
+            } => (400, ERR_SUBJECT_NOT_DETERMINED),
             Self::Unverifiable { .. }
             | Self::WrongScript { .. }
             | Self::Underpaid { .. }
@@ -479,7 +491,7 @@ impl PaymentVerifyError {
 }
 
 /// The 400 body of the door's own answer to a BEEF with no Atomic prefix
-/// whose transaction written last another entry spends (`None` for every
+/// whose transaction written last an unproven entry spends (`None` for every
 /// other reason), one shape at every door, the middleware's header door
 /// included.
 pub(crate) fn subject_not_last_json(reason: &UnverifiableReason) -> Option<serde_json::Value> {
@@ -492,6 +504,25 @@ pub(crate) fn subject_not_last_json(reason: &UnverifiableReason) -> Option<serde
         "description": reason.to_string(),
         "last": last,
         "spentBy": spent_by,
+    }))
+}
+
+/// The 400 body of the door's own answer to a BEEF with no Atomic prefix
+/// for which the reader cannot tell whether another entry spends the
+/// transaction written last (`None` for every other reason): `status`,
+/// `code`, `description`, `last` and `reason`.
+pub(crate) fn subject_not_determined_json(
+    reason: &UnverifiableReason,
+) -> Option<serde_json::Value> {
+    let UnverifiableReason::SubjectNotDetermined { last, reason: why } = reason else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "status": "error",
+        "code": ERR_SUBJECT_NOT_DETERMINED,
+        "description": reason.to_string(),
+        "last": last,
+        "reason": why,
     }))
 }
 
@@ -2390,6 +2421,38 @@ mod tests {
             })
         );
         assert_eq!(size_decline(Some(614_401)).subject_not_last_body(), None);
+    }
+
+    /// The door's own answer to a BEEF with no Atomic prefix for which the
+    /// reader cannot tell whether another entry spends the transaction
+    /// written last: 400 `ERR_SUBJECT_NOT_DETERMINED`, its body, payer-side,
+    /// never served.
+    #[test]
+    fn test_a_last_transaction_the_reader_cannot_judge_is_400_err_subject_not_determined() {
+        let reason = UnverifiableReason::SubjectNotDetermined {
+            last: "ab".into(),
+            reason: "RepeatedLastEntry".into(),
+        };
+        let error = PaymentVerifyError::Unverifiable {
+            reason: reason.clone(),
+        };
+        assert!(!error.is_server_side() && !error.is_size_decline() && !error.is_memory_decline());
+        assert_eq!(error.response_class(), (400, ERR_SUBJECT_NOT_DETERMINED));
+        assert_eq!(error.subject_not_last_body(), None);
+        assert_eq!(
+            subject_not_determined_json(&reason).unwrap(),
+            serde_json::json!({
+                "status": "error",
+                "code": "ERR_SUBJECT_NOT_DETERMINED",
+                "description": "This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: ab, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix.",
+                "last": "ab",
+                "reason": "RepeatedLastEntry",
+            })
+        );
+        assert_eq!(
+            subject_not_determined_json(&UnverifiableReason::NoTransaction),
+            None
+        );
     }
 
     /// A payment longer than this host reads: 413 `ERR_PAYMENT_SIZE`, the
