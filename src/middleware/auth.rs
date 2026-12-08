@@ -2707,6 +2707,54 @@ mod tests {
         assert_eq!(clean.consumed_count(), 0);
     }
 
+    /// A client session nonce of 32 bytes (the form clients in use send) and
+    /// of 48 bytes (the canonical form the reference's clients write): the
+    /// door's handshake takes both. Its answer echoes the client's nonce and
+    /// is signed for it, and the door's signed answers to the client's
+    /// requests verify under it.
+    #[tokio::test]
+    async fn a_32_byte_and_a_48_byte_client_session_nonce_are_both_taken() {
+        use bsv_sdk::primitives::to_base64;
+        let server = test_wallet(SERVER_KEY_HEX);
+        let client = test_wallet(CLIENT_KEY_HEX);
+        for len in [32usize, 48] {
+            let client_nonce = to_base64(&vec![7u8; len]);
+            let session_nonce = core_auth::create_session_nonce(&server, ORIGINATOR)
+                .await
+                .unwrap();
+            let at_the_door = SessionBinding::new(
+                session_nonce.clone(),
+                test_key(CLIENT_KEY_HEX).to_hex(),
+                Some(client_nonce.clone()),
+            );
+            let response = core_auth::build_initial_response(&server, &at_the_door, None).unwrap();
+            assert_eq!(response.your_nonce.as_deref(), Some(client_nonce.as_str()));
+            let at_the_client = SessionBinding::new(
+                client_nonce.clone(),
+                test_key(SERVER_KEY_HEX).to_hex(),
+                Some(session_nonce.clone()),
+            );
+            assert!(
+                core_auth::verify_message_signature(&client, &response, &at_the_client).unwrap(),
+                "{len}-byte client nonce: the initial response"
+            );
+            let answer =
+                core_auth::sign_general_message(&server, &at_the_door, b"ok".to_vec()).unwrap();
+            assert!(
+                core_auth::verify_message_signature(&client, &answer, &at_the_client).unwrap(),
+                "{len}-byte client nonce: a signed answer"
+            );
+        }
+        // The door's handshake reads the client's nonce as it came: no
+        // length is asked of it.
+        let src = include_str!("auth.rs");
+        let intake = &src[src.find("async fn handle_initial_request<").unwrap()..];
+        let intake = &intake[..intake.find("\n}\n").unwrap()];
+        assert!(intake
+            .contains("let peer_nonce = message.initial_nonce.clone().or(message.nonce.clone());"));
+        assert!(!intake.contains(".len()"));
+    }
+
     // ===========================================
     // 0.8.0: the content type a client signs: a multipart value whole, or its
     // media type alone

@@ -43,6 +43,7 @@ no Atomic prefix, by bsv-rs's rule for the transaction written last, and answers
 | A payment longer than the door reads | Header: no limit of the middleware's own (`index.ts:78-79`). Multipart part: 413 `ERR_MALFORMED_PAYMENT` past `maxPaymentBytes`, 4 MiB by default (`index.ts:265-274`, `:368`) | 413 `ERR_PAYMENT_SIZE`, "not judged", past `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400 bytes) of transaction, header or part alike; nothing claimed, the quote kept | This door reads at most its figure of a payment and says so in its own code. |
 | A payment sent in a multipart body to a door built for it | Read only when the middleware is built with `enableMultipart` (default `false`, `index.ts:366`) and auth reports that the client supports multipart (`index.ts:408`); the 402 names `header,multipart` only then (`index.ts:202`) | The `_and_body` entry points always read it and always name `header,multipart`; the entry points given the request alone never read it and name `header` | This door names exactly the transports the entry point a host calls reads. |
 | A payment in the `x-bsv-payment` header on a request whose own body is multipart | 400 `ERR_MALFORMED_PAYMENT` at a door that reads multipart ("exactly one payment source", `index.ts:245-253`) | The header's payment is read, the request's multipart handed to the host as it came; a payment both in the header and in a multipart part is 400 `ERR_MALFORMED_PAYMENT` | A client that sends every payment in the header pays a multipart request this way. |
+| A multipart payment part with no `Content-Type`, or with another than `application/json` | 400 `ERR_MALFORMED_PAYMENT` (`multipartPayment.ts:96-101`) | Read as the payment JSON | The part's bytes are the payment; its JSON is read and judged as the header's is. |
 | Output 0 not locked to this server's BRC-29 derived key | Not judged by the middleware: the wallet judges it at `internalizeAction` | 400 `ERR_INVALID_PAYMENT` before the wallet, the quote kept | The storage server this door calls checks neither the amount nor the script. |
 
 ## The verifying doors (`verify_brc29_payment*`)
@@ -56,3 +57,17 @@ no counterpart for.
 | A script the verifier declines memory for under the host's memory bound | None | 422 `ERR_PAYMENT_MEMORY`, "not judged" | The memory bound is this host's, not a rule of the chain. |
 | A script the verifier declines work for under the host's work bound (when the host names one) | None | 422 `ERR_PAYMENT_WORK`, "not judged" | The work bound is this host's, not a rule of the chain. |
 | A proof whose root the header service could not check | None (no proof is checked) | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept | Nothing is served on an unchecked root. |
+
+## Forms this door also reads
+
+Being the reference on the wire means this door reads every form the reference's clients send and answers as the
+reference answers. It does not mean refusing a form that clients in use send today: where such a client sends a looser
+form than the reference's middleware takes, this door keeps reading it. Each row is withdrawn at a date the host's owner
+names. The auth layer's rows are the auth door's (`process_auth` and its twins), cited against the reference's
+`packages/middleware/auth-express-middleware/src/index.ts` and `packages/sdk/src/auth/`.
+
+| form | the reference | this door | why this door reads it |
+|---|---|---|---|
+| A client session nonce (`initialNonce` of the handshake) of 32 bytes | The reference's clients write a 48-byte nonce (`createNonce`; `verifyNonce` takes 48 bytes alone, `packages/sdk/src/auth/utils/verifyNonce.ts:58`), and its middleware takes the canonical 48-byte form | Taken: the handshake reads the client's nonce as it comes, and its answers are signed for it; the 48-byte form is taken as well (`a_32_byte_and_a_48_byte_client_session_nonce_are_both_taken`) | Clients in use send it. |
+| A `multipart/form-data` content type signed by its media type alone | Signed whole, boundary and parameters included (`receiverPaymentPayload.ts:38-41`, `authMiddlewareHelpers.ts:125-131`) | Both forms verify: the whole value, then the media type alone (`a_multipart_request_signed_by_its_media_type_alone_authenticates`, `a_multipart_request_signed_whole_by_bsv_rs_auth_fetch_authenticates`) | Clients in use sign the media type alone. |
+| A payment in the `x-bsv-payment` header on a request whose own body is multipart | 400 `ERR_MALFORMED_PAYMENT` (the row of the stock door above) | Read | Clients in use send every payment in the header below their multipart threshold. |
