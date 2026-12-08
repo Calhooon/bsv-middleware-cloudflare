@@ -217,7 +217,7 @@ impl CloudflareTransport {
     /// alone ([`signable_request_headers`]); the middleware's own door
     /// ([`process_auth`](crate::process_auth) and its twins) also reads a
     /// `multipart/form-data` content type signed whole
-    /// ([`signable_request_header_forms`](bsv_middleware_core::brc104::signable_request_header_forms)).
+    /// ([`signable_request_header_forms`]).
     ///
     /// The body is read as [`Self::extract_auth_message`] reads it.
     pub async fn extract_auth_message_digest(

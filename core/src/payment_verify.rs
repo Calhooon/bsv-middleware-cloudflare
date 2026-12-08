@@ -1398,10 +1398,8 @@ mod tests {
             ))
         };
         let coin = |cause: &NotJudgedCause| payers(&format!("not judged at this host: {cause}"));
-        let cases: [(
-            NotJudgedCause,
-            &dyn Fn(&NotJudgedCause) -> UnverifiableReason,
-        ); 7] = [
+        type Expected<'a> = &'a dyn Fn(&NotJudgedCause) -> UnverifiableReason;
+        let cases: [(NotJudgedCause, Expected); 7] = [
             (
                 NotJudgedCause::WorkBudgetExceeded {
                     input: 3,
