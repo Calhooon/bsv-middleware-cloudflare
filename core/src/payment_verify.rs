@@ -991,7 +991,9 @@ fn not_judged(
 /// [`SubjectNotLast`](UnverifiableReason::SubjectNotLast); the reader cannot
 /// tell, or answers in a way this version does not read, and the door
 /// answers [`SubjectNotDetermined`](UnverifiableReason::SubjectNotDetermined).
-/// Never an accept but on the first two.
+/// On the first two the door goes on (a BEEF with no transaction in full is
+/// then refused as paying nothing); on every other answer it refuses. Never
+/// an accept here.
 pub(crate) fn last_written_refusal(
     last: String,
     last_entry: LastEntrySpend,

@@ -255,10 +255,7 @@ fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReas
 /// `src/transaction/parse_budget_sizes.rs`) for at least 2 wire bytes (a
 /// one-byte offset and the duplicate flag), and a transaction entry less (a
 /// transaction with no input and no output, 248 bytes for 11). So the budget
-/// refuses no payment within the figure. The worst element bsv-rs 0.9.3's
-/// reader accepts needs 39 (a BUMP of 63 or 64 levels, its one proven leaf
-/// at offset 0 and every sibling a duplicate); the library's own figure, 19,
-/// covers the shapes it calls valid and refuses that one.
+/// refuses no payment within the figure.
 pub const PAYMENT_PARSE_OVERHEAD_MULTIPLE: u64 = 68;
 
 /// The size decline of a slice longer than the door's figure, with its length.

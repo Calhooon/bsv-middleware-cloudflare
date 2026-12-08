@@ -135,18 +135,20 @@ pub enum PaymentResult {
 /// Process payment for a request, with single-use derivation prefixes.
 ///
 /// This is a port of payment-express-middleware's `createPaymentMiddleware`
-/// with deliberate hardening divergences from the TS reference
-/// (`@bsv/payment-express-middleware` 1.2.3), per audit finding #44:
+/// (bsv-blockchain/ts-stack at `57c5f130`,
+/// `packages/middleware/payment-express-middleware/src/index.ts`), with the
+/// differences listed in the repository's `docs/REFERENCE-DIFFERENCES.md`:
 ///
-/// 1. **`accepted` gate.** The reference destructures `accepted` from
-///    `wallet.internalizeAction(...)` and calls `next()` regardless of its
-///    value (index.ts:100-124). Here, `accepted != true` returns a **402**
-///    ([`PaymentResult::Failed`]) carrying a fresh payment challenge —
-///    a rejected payment never reaches the handler.
-/// 2. **Single-use derivation prefix.** The reference's `verifyNonce` is a
-///    stateless HMAC check — a captured `X-BSV-Payment` header can be
-///    internalized repeatedly (bounded only by the upstream wallet's
-///    duplicate handling). Here, each verified prefix is consumed through
+/// 1. **`accepted` gate.** The reference answers a wallet result that is not
+///    newly accepted (`accepted` not `true`, or `isMerge` true) with 409
+///    `ERR_PAYMENT_REPLAYED` (`index.ts:306-308`). Here, `accepted != true`
+///    returns a **402** ([`PaymentResult::Failed`]) carrying a fresh payment
+///    challenge, and `isMerge` is not read; a payment the wallet did not
+///    accept never reaches the handler.
+/// 2. **Single-use derivation prefix.** The reference claims each
+///    transaction id in its replay store after the wallet accepts it (409
+///    `ERR_PAYMENT_REPLAYED` on a second claim, `index.ts:333-335`). Here,
+///    each verified prefix is consumed through
 ///    [`PaymentPrefixStore::claim_prefix`] bound to its first subject txid
 ///    with **no expiry** (the HMAC itself never expires); a reused prefix is
 ///    rejected with `400 ERR_INVALID_DERIVATION_PREFIX` before touching the
@@ -918,13 +920,11 @@ where
 
     match internalize_result {
         Ok(result) => {
-            // Gate on the wallet's `accepted` flag (hardening
-            // divergence — audit #44). The TS reference
-            // (payment-express-middleware 1.2.3, index.ts:100-124)
-            // passes `accepted` through to `req.payment` and calls
-            // `next()` even when the wallet rejected the payment.
-            // Here a rejected payment returns 402 with a FRESH
-            // challenge (the old prefix stays consumed).
+            // Gate on the wallet's `accepted` flag. The reference answers
+            // a result that is not newly accepted with 409
+            // `ERR_PAYMENT_REPLAYED` (ts-stack `57c5f130`, `index.ts:306-308`).
+            // Here a payment the wallet did not accept returns 402 with a
+            // FRESH challenge (the old prefix stays consumed).
             // A missing/non-boolean `accepted` field counts as
             // rejected — never fail open on the money path.
             if !internalize_accepted(&result) {
@@ -1056,11 +1056,9 @@ fn decision_into_result(
             "ERR_MALFORMED_PAYMENT",
             MALFORMED_MULTIPART,
         ),
-        PaymentDecision::InvalidPrefix => failed_json_response(
-            400,
-            "ERR_INVALID_DERIVATION_PREFIX",
-            "The X-BSV-Payment-Derivation-Prefix header is not valid.",
-        ),
+        PaymentDecision::InvalidPrefix => {
+            failed_json_response(400, "ERR_INVALID_DERIVATION_PREFIX", INVALID_PREFIX)
+        }
         PaymentDecision::ReplayedPrefix => failed_json_response(
             400,
             "ERR_INVALID_DERIVATION_PREFIX",
@@ -1188,11 +1186,9 @@ fn decision_into_result_signed(
         PaymentDecision::MalformedMultipart => {
             signed_failed(400, "ERR_MALFORMED_PAYMENT", MALFORMED_MULTIPART)
         }
-        PaymentDecision::InvalidPrefix => signed_failed(
-            400,
-            "ERR_INVALID_DERIVATION_PREFIX",
-            "The X-BSV-Payment-Derivation-Prefix header is not valid.",
-        ),
+        PaymentDecision::InvalidPrefix => {
+            signed_failed(400, "ERR_INVALID_DERIVATION_PREFIX", INVALID_PREFIX)
+        }
         PaymentDecision::ReplayedPrefix => signed_failed(
             400,
             "ERR_INVALID_DERIVATION_PREFIX",
@@ -1293,6 +1289,11 @@ fn not_covered_description(detail: &str) -> String {
         "The BSV payment does not pay the required amount to the server ({detail}). The payment challenge is unchanged: correct the payment and retry with the same derivation prefix."
     )
 }
+
+/// The description of a derivation prefix this door does not verify: no
+/// challenge rides with it, so it says how to get one, and whose the payment
+/// already sent is.
+const INVALID_PREFIX: &str = "The X-BSV-Payment-Derivation-Prefix header is not valid: ask for a new challenge by sending the request again without a payment; a payment already sent is the host's to settle or return.";
 
 /// The description of a multipart payment refused as malformed.
 const MALFORMED_MULTIPART: &str = "The multipart payment is malformed: send one payment, either in the X-BSV-Payment header or as the multipart part x-bsv-payment beside the part body.";
@@ -1473,9 +1474,9 @@ fn internalize_args(
 /// Whether an `internalizeAction` response affirmatively accepted the payment.
 ///
 /// Only a literal `"accepted": true` counts; missing or non-boolean values
-/// are treated as rejected (never fail open on the money path). The TS
-/// reference performs no such gate at all — see
-/// [`process_payment_with_storage`] for the divergence note.
+/// are treated as rejected (never fail open on the money path). See
+/// [`process_payment_with_storage`] for the reference's answer to the same
+/// result.
 fn internalize_accepted(result: &serde_json::Value) -> bool {
     result
         .get("accepted")
@@ -3128,6 +3129,22 @@ mod tests {
                     tx: exact_payment_b64(&prefix)
                 }
             );
+        }
+
+        /// A prefix this door does not verify is answered with no challenge,
+        /// so its words say what to do next, at both renderers.
+        #[test]
+        fn a_refused_prefix_says_how_to_get_a_new_challenge() {
+            assert_eq!(
+                INVALID_PREFIX,
+                "The X-BSV-Payment-Derivation-Prefix header is not valid: ask for a new challenge by sending the request again without a payment; a payment already sent is the host's to settle or return."
+            );
+            let src = include_str!("payment.rs");
+            let arms = src.matches("PaymentDecision::InvalidPrefix => {\n").count();
+            let with_words = src
+                .matches("\"ERR_INVALID_DERIVATION_PREFIX\", INVALID_PREFIX)")
+                .count();
+            assert_eq!((arms, with_words), (2, 2));
         }
 
         // ---- The transports a 402 names, and the multipart payment ----

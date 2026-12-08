@@ -2,7 +2,7 @@
 
 The runtime-free rules of BSV BRC-103/104 authentication and BRC-29 payment verification: what a server must
 compute and decide, with no transport, no store, no clock and no network of its own. A host crate adapts these
-rules to its runtime; `bsv-middleware-cloudflare` 0.7.0 is the Cloudflare Workers host.
+rules to its runtime; `bsv-middleware-cloudflare` 0.8.0 is the Cloudflare Workers host.
 
 ## Install
 
@@ -10,7 +10,7 @@ rules to its runtime; `bsv-middleware-cloudflare` 0.7.0 is the Cloudflare Worker
 bsv-middleware-core = "0.5.0"
 ```
 
-The SDK requirement is bsv-rs 0.9 (caret, since core 0.5.0); core 0.4.0 provides a source API and an optional work limit.
+The SDK requirement is bsv-rs 0.9.3 (caret: 0.9.3 or a later 0.9 patch, since core 0.5.0); core 0.4.0 provides a source API and an optional work limit.
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment (below).
 A script declining under a work bound is payer-side `Unverifiable` with
 `SpendRefused`, naming the decline and input (400 `ERR_PAYMENT_INVALID` in the adapter).
