@@ -295,7 +295,10 @@ pub fn sign_http_response(
     sign_general_message(wallet, session, response.to_payload())
 }
 
-/// The signed `CertificateResponse` carrying `certificates` for this session.
+/// The signed `CertificateResponse` carrying `certificates` for this session:
+/// a fresh random `nonce`, `initial_nonce` = the session nonce, `your_nonce`
+/// = the peer's handshake nonce, as the reference `Peer` writes it and as a
+/// bsv-rs peer requires it at intake.
 pub fn build_certificate_response(
     wallet: &ProtoWallet,
     session: &SessionBinding,
@@ -306,6 +309,7 @@ pub fn build_certificate_response(
         server_identity_key(wallet)?,
     );
     response.nonce = Some(generate_random_nonce());
+    response.initial_nonce = Some(session.session_nonce.clone());
     response.your_nonce = session.peer_nonce.clone();
     response.certificates = Some(certificates);
     sign_message(wallet, &mut response, session)?;
