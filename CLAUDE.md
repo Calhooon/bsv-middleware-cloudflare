@@ -190,10 +190,11 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
 |---|---|---|
 | 400 | `ERR_MALFORMED_PAYMENT` / `ERR_INVALID_DERIVATION_PREFIX` / `ERR_PAYMENT_FAILED` / `ERR_INVALID_PAYMENT` (a short or misdirected output, `RootMismatch`, a payer-side `Unverifiable`: invalid BEEF, a refused spend, no proof; the quote kept) / `ERR_SERIALIZATION` | payment / serialization |
 | 401 | `UNAUTHORIZED` / `ERR_INVALID_AUTH` / `ERR_SESSION_NOT_FOUND` / `ERR_REPLAYED_REQUEST`¹ | auth (every one an `AuthResult::Response` since 0.4.1, never an `Err`) |
-| 402 | `ERR_PAYMENT_REQUIRED` / `ERR_PAYMENT_FAILED`¹ (wallet rejected, fresh challenge attached) | payment |
-| 500 | `ERR_SERVER_MISCONFIGURED` (no auth first, `NoHeaderService`, a `PaymentFault`: the server's key) / `ERR_PAYMENT_INTERNAL` / `ERR_STORAGE` / `ERR_SDK` / `ERR_TRANSPORT` / `ERR_CONFIG` | payment / infra |
-| 503 | `ERR_PAYMENT_UNAVAILABLE` | Claim-store fault; retryable, `Retry-After: 5`, quote and prefix kept, no fresh challenge |
-| 503 | `ERR_HEADER_SERVICE_UNAVAILABLE`¹ (a server-side `Unverifiable`: the header service could not answer at `fields.height`; quote kept, retry the same payment) | payment (rendered directly, no `AuthCloudflareError` variant) |
+| 402 | `ERR_PAYMENT_REQUIRED` (no payment presented; the door's only 402) | payment |
+| 409 | `ERR_PAYMENT_REPLAYED` (the same payment again; a wallet result not newly accepted, with `txid` and `derivationPrefix`) | payment |
+| 500 | `ERR_SERVER_MISCONFIGURED` (no auth first) / `ERR_PAYMENT_INTERNAL` (`NoHeaderService`, a `PaymentFault`: the server's key) / `ERR_STORAGE` / `ERR_SDK` / `ERR_TRANSPORT` / `ERR_CONFIG` | payment / infra |
+| 503 | `ERR_PAYMENT_UNAVAILABLE` | Claim-store fault, or a challenge that cannot be made; retryable, `Retry-After: 5`, quote and prefix kept, no fresh challenge |
+| 503 | `ERR_HEADER_SERVICE_UNAVAILABLE`¹ (a server-side `Unverifiable`: the header service could not answer at `fields.height`; quote kept, `retryable: true`, `Retry-After: 5`, retry the same payment) | payment (rendered directly, no `AuthCloudflareError` variant) |
 
 ¹ Not in the Express reference — hardening additions (audit #30/#44; the 503 by the fail-closed ruling of 2026-10-08;
 the payer-side 400 for a missing proof by the no-root ruling of 2026-10-09).

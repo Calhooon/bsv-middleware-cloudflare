@@ -139,20 +139,24 @@ pub enum PaymentResult {
 /// `packages/middleware/payment-express-middleware/src/index.ts`), with the
 /// differences listed in the repository's `docs/REFERENCE-DIFFERENCES.md`:
 ///
-/// 1. **`accepted` gate.** The reference answers a wallet result that is not
-///    newly accepted (`accepted` not `true`, or `isMerge` true) with 409
-///    `ERR_PAYMENT_REPLAYED` (`index.ts:306-308`). Here, `accepted != true`
-///    returns a **402** ([`PaymentResult::Failed`]) carrying a fresh payment
-///    challenge, and `isMerge` is not read; a payment the wallet did not
-///    accept never reaches the handler.
+/// 1. **`accepted` gate.** As the reference (`index.ts:166-175`,
+///    `:306-308`), a wallet result that is not newly accepted (`accepted` not
+///    `true`, or `isMerge` present and not `false`) is 409
+///    `ERR_PAYMENT_REPLAYED` ([`PaymentResult::Failed`]), never a new
+///    challenge; its body names the payment's `txid` and `derivationPrefix`
+///    beside the reference's members, for a payer or a host to settle it by
+///    hand. A payment the wallet did not newly accept never reaches the
+///    handler.
 /// 2. **Single-use derivation prefix.** The reference claims each
 ///    transaction id in its replay store after the wallet accepts it (409
 ///    `ERR_PAYMENT_REPLAYED` on a second claim, `index.ts:333-335`). Here,
 ///    each verified prefix is consumed through
 ///    [`PaymentPrefixStore::claim_prefix`] bound to its first subject txid
-///    with **no expiry** (the HMAC itself never expires); a reused prefix is
-///    rejected with `400 ERR_INVALID_DERIVATION_PREFIX` before touching the
-///    wallet.
+///    with **no expiry** (the HMAC itself never expires), before the
+///    wallet: the same transaction presented again is the reference's 409
+///    `ERR_PAYMENT_REPLAYED` ("This payment was already used."); another
+///    transaction under a used prefix is 400
+///    `ERR_INVALID_DERIVATION_PREFIX`.
 /// 3. **Atomic BEEF only.** As the reference's `parseAtomicPayment`
 ///    (`index.ts:105-126`), the payment is taken only as Atomic BEEF: a
 ///    transaction with no Atomic prefix is refused with 400
@@ -212,8 +216,8 @@ pub enum PaymentResult {
 ///   the KV residual window).
 /// - If `internalizeAction` fails with an **error**, the prefix is released
 ///   (best-effort) only to the same txid, retaining its binding forever.
-/// - If the wallet returns **`accepted: false`** or the call succeeds, the
-///   prefix stays consumed; the client must obtain a fresh 402 challenge.
+/// - If the wallet's result is not newly accepted, or the call succeeds,
+///   the prefix stays consumed.
 ///
 /// **IMPORTANT**: Auth middleware MUST run before this. The `auth_context`
 /// parameter must come from successful authentication. If `auth_context` is
@@ -529,8 +533,12 @@ enum PaymentDecision {
         price: u64,
         derivation_prefix: String,
     },
-    /// Header is not valid JSON → 400 `ERR_MALFORMED_PAYMENT`
+    /// The challenge's derivation prefix could not be made → 503
+    /// `ERR_PAYMENT_UNAVAILABLE`, `retryable: true` and `Retry-After`
     /// ([`PaymentResult::Failed`]).
+    ChallengeUnavailable,
+    /// The payment is not a JSON object of three canonical base64 members →
+    /// 400 `ERR_MALFORMED_PAYMENT` ([`PaymentResult::Failed`]).
     MalformedHeader,
     /// A payment both in the header and in a multipart part, or a multipart
     /// body that is not the two-part form and no header → 400
@@ -540,18 +548,23 @@ enum PaymentDecision {
     /// Derivation prefix failed HMAC verification → 400
     /// `ERR_INVALID_DERIVATION_PREFIX` ([`PaymentResult::Failed`]).
     InvalidPrefix,
-    /// Derivation prefix was already consumed (single-use enforcement,
-    /// audit #44) → 400 `ERR_INVALID_DERIVATION_PREFIX` "(already used)"
-    /// ([`PaymentResult::Failed`]).
+    /// The payment's derivation prefix already holds this transaction (the
+    /// same payment presented again) → 409 `ERR_PAYMENT_REPLAYED`, before
+    /// the wallet ([`PaymentResult::Failed`]).
     ReplayedPrefix,
     /// Another transaction already bound this prefix. 400, no fresh challenge.
     PrefixUsedByAnotherTransaction,
     /// Claim store fault: retryable 503, quote kept, no wallet call.
     PrefixStoreUnavailable { detail: String },
-    /// Wallet did not affirmatively accept (`accepted != true`) → 402
-    /// `ERR_PAYMENT_FAILED` with a fresh challenge; the old prefix stays
-    /// consumed ([`PaymentResult::Failed`]).
-    WalletRejected { price: u64, fresh_prefix: String },
+    /// The wallet did not take the payment as new (`accepted` not `true`, or
+    /// `isMerge` not `false` where it is present) → 409
+    /// `ERR_PAYMENT_REPLAYED`, its body naming the payment's txid and
+    /// derivation prefix; no new challenge, the prefix stays consumed
+    /// ([`PaymentResult::Failed`]).
+    WalletRejected {
+        txid: String,
+        derivation_prefix: String,
+    },
     /// `internalizeAction` errored (payment NOT processed; prefix released
     /// best-effort) → 400 `ERR_PAYMENT_FAILED` ([`PaymentResult::Failed`]).
     InternalizeError { description: String },
@@ -569,13 +582,13 @@ enum PaymentDecision {
     InvalidPayment { description: String },
     /// The server cannot judge the payment (the core answered
     /// `NoHeaderService`, or the server's own key does not derive: a
-    /// `PaymentFault`) → 500 `ERR_SERVER_MISCONFIGURED`: the server's own
+    /// `PaymentFault`) → 500 `ERR_PAYMENT_INTERNAL`: the server's own
     /// fault, never a client error; the prefix is not consumed
     /// ([`PaymentResult::Failed`]).
     ServerFault { description: String },
     /// The header service could not answer for a merkle root (the core
-    /// answered `Unverifiable`) → 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the
-    /// quote kept: a transient server-side condition, nothing served on an
+    /// answered `Unverifiable`) → 503 `ERR_HEADER_SERVICE_UNAVAILABLE`,
+    /// `retryable: true` and `Retry-After`, the quote kept: a transient server-side condition, nothing served on an
     /// unchecked root (fail-closed), no fresh challenge, the prefix not
     /// consumed, the wallet not called; the client retries the same payment
     /// later ([`PaymentResult::Failed`]).
@@ -600,7 +613,7 @@ enum OutputJudgement {
     NotCovered { description: String },
     /// 400 `ERR_INVALID_PAYMENT`, the quote kept; the prefix is kept.
     Invalid { description: String },
-    /// 500 `ERR_SERVER_MISCONFIGURED`: the server's own; the prefix is kept.
+    /// 500 `ERR_PAYMENT_INTERNAL`: the server's own; the prefix is kept.
     ServerFault { description: String },
     /// 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: the root could
     /// not be checked, so nothing is served (fail-closed); the client
@@ -761,7 +774,10 @@ where
         PaymentInput::Absent => {
             // No payment provided - generate nonce and return 402
             // Matches Express: `const derivationPrefix = await createNonce(wallet)`
-            let derivation_prefix = create_nonce(&wallet, None, Some(ORIGINATOR)).await?;
+            // and its 503 when the nonce cannot be made (`index.ts:210-213`).
+            let Ok(derivation_prefix) = create_nonce(&wallet, None, Some(ORIGINATOR)).await else {
+                return Ok(PaymentDecision::ChallengeUnavailable);
+            };
             return Ok(PaymentDecision::Challenge {
                 price,
                 derivation_prefix,
@@ -785,6 +801,13 @@ where
         // Express catches parse error and returns ERR_MALFORMED_PAYMENT
         Err(_) => return Ok(PaymentDecision::MalformedHeader),
     };
+    // The reference's `parsePaymentHeader` (`index.ts:88-96`): each member
+    // in canonical base64; the transaction's is read once its size is known.
+    if !is_canonical_base64(&payment.derivation_prefix)
+        || !is_canonical_base64(&payment.derivation_suffix)
+    {
+        return Ok(PaymentDecision::MalformedHeader);
+    }
     // The header's text is read; the payment holds what is used from it.
     drop(payment_json);
 
@@ -814,9 +837,12 @@ where
 
     // Decode the transaction BEFORE consuming the prefix — a
     // malformed payload must not burn the client's derivation prefix.
-    let tx_bytes = from_base64(&payment.transaction).map_err(|_| {
-        AuthCloudflareError::MalformedPayment("Invalid base64 transaction data".to_string())
-    })?;
+    if !is_canonical_base64(&payment.transaction) {
+        return Ok(PaymentDecision::MalformedHeader);
+    }
+    let Ok(tx_bytes) = from_base64(&payment.transaction) else {
+        return Ok(PaymentDecision::MalformedHeader);
+    };
 
     // The reference's `parseAtomicPayment` (`index.ts:105-126`): the payment
     // is taken only as Atomic BEEF, and what is read and handed to the
@@ -903,18 +929,15 @@ where
 
     match internalize_result {
         Ok(result) => {
-            // Gate on the wallet's `accepted` flag. The reference answers
-            // a result that is not newly accepted with 409
-            // `ERR_PAYMENT_REPLAYED` (ts-stack `57c5f130`, `index.ts:306-308`).
-            // Here a payment the wallet did not accept returns 402 with a
-            // FRESH challenge (the old prefix stays consumed).
-            // A missing/non-boolean `accepted` field counts as
-            // rejected — never fail open on the money path.
+            // As the reference (ts-stack `57c5f130`, `index.ts:306-308`): a
+            // result that is not newly accepted is 409
+            // `ERR_PAYMENT_REPLAYED`, never a new challenge; the prefix
+            // stays consumed. A missing or non-boolean `accepted` counts as
+            // not accepted: never fail open on the money path.
             if !internalize_accepted(&result) {
-                let fresh_prefix = create_nonce(&wallet, None, Some(ORIGINATOR)).await?;
                 return Ok(PaymentDecision::WalletRejected {
-                    price,
-                    fresh_prefix,
+                    txid,
+                    derivation_prefix: payment.derivation_prefix,
                 });
             }
 
@@ -961,6 +984,31 @@ fn atomic_payment(tx_bytes: &[u8]) -> Option<Vec<u8>> {
     beef.to_binary_atomic(subject).ok()
 }
 
+/// The reference's `isCanonicalBase64` (`index.ts:47-60`): the standard
+/// alphabet, a length that is a multiple of four, at most two `=` at the end,
+/// and the bits the padding leaves unused at zero.
+fn is_canonical_base64(value: &str) -> bool {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = value.as_bytes();
+    let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) || padding > 2 {
+        return false;
+    }
+    let data = &bytes[..bytes.len() - padding];
+    if !data.iter().all(|b| ALPHABET.contains(b)) {
+        return false;
+    }
+    let last = ALPHABET
+        .iter()
+        .position(|&b| Some(&b) == data.last())
+        .unwrap_or(0);
+    match padding {
+        0 => true,
+        1 => last & 3 == 0,
+        _ => last & 15 == 0,
+    }
+}
+
 /// The bytes a base64 text decodes to, from its length and padding alone.
 fn base64_decoded_len(encoded: &str) -> usize {
     let len = encoded.len();
@@ -996,6 +1044,134 @@ fn size_decline_body(size: Option<u64>, budget: u64) -> serde_json::Value {
     .expect("a size decline has its body")
 }
 
+/// The status and the code of each answer of this door that carries one:
+/// the reference's (bsv-blockchain/ts-stack `57c5f130`,
+/// `payment-express-middleware/src/index.ts`) where it answers the same
+/// situation, and the door's own where it has none (a row of
+/// `docs/REFERENCE-DIFFERENCES.md`). `None` for a free or a verified
+/// request, which carry no answer of the door's.
+fn wire_class(decision: &PaymentDecision) -> Option<(u16, &'static str)> {
+    Some(match decision {
+        PaymentDecision::Free | PaymentDecision::Verified { .. } => return None,
+        PaymentDecision::Misconfigured => (500, "ERR_SERVER_MISCONFIGURED"),
+        PaymentDecision::Challenge { .. } => (402, "ERR_PAYMENT_REQUIRED"),
+        PaymentDecision::ChallengeUnavailable | PaymentDecision::PrefixStoreUnavailable { .. } => {
+            (503, "ERR_PAYMENT_UNAVAILABLE")
+        }
+        PaymentDecision::MalformedHeader | PaymentDecision::MalformedMultipart => {
+            (400, "ERR_MALFORMED_PAYMENT")
+        }
+        PaymentDecision::InvalidPrefix | PaymentDecision::PrefixUsedByAnotherTransaction => {
+            (400, "ERR_INVALID_DERIVATION_PREFIX")
+        }
+        PaymentDecision::ReplayedPrefix | PaymentDecision::WalletRejected { .. } => {
+            (409, "ERR_PAYMENT_REPLAYED")
+        }
+        PaymentDecision::InternalizeError { .. } => (400, "ERR_PAYMENT_FAILED"),
+        PaymentDecision::NotCovered { .. } | PaymentDecision::InvalidPayment { .. } => {
+            (400, "ERR_INVALID_PAYMENT")
+        }
+        PaymentDecision::ServerFault { .. } => (500, "ERR_PAYMENT_INTERNAL"),
+        PaymentDecision::HeaderServiceUnavailable { .. } => HEADER_SERVICE_UNAVAILABLE,
+        PaymentDecision::SizeNotJudged { .. } => (413, crate::ERR_PAYMENT_SIZE),
+    })
+}
+
+/// What the door answers for a decision: nothing of its own (free, or
+/// verified with the request's payment context), or one reply: its status,
+/// its JSON body and its headers, the 402 challenge marked as such.
+enum DoorReply {
+    Free,
+    Verified(PaymentContext),
+    Reply {
+        status: u16,
+        body: serde_json::Value,
+        headers: Vec<(String, String)>,
+        challenge: bool,
+    },
+}
+
+/// The one place each decision becomes its status, body and headers; both
+/// renderers ([`decision_into_result`], [`decision_into_result_signed`])
+/// write what this answers.
+fn door_reply(decision: PaymentDecision, transports: Transports) -> DoorReply {
+    let Some((status, code)) = wire_class(&decision) else {
+        return match decision {
+            PaymentDecision::Verified { satoshis_paid, tx } => {
+                DoorReply::Verified(PaymentContext {
+                    satoshis_paid,
+                    accepted: true,
+                    tx: Some(tx),
+                })
+            }
+            _ => DoorReply::Free,
+        };
+    };
+    let error = |description: &str| {
+        serde_json::to_value(ErrorResponse::new(code, description))
+            .expect("an error body serializes")
+    };
+    let (body, headers) = match decision {
+        PaymentDecision::Free | PaymentDecision::Verified { .. } => unreachable!("no class"),
+        PaymentDecision::Misconfigured => (
+            error("The payment middleware must be executed after the Auth middleware."),
+            Vec::new(),
+        ),
+        PaymentDecision::Challenge {
+            price,
+            derivation_prefix,
+        } => (
+            serde_json::json!({
+                "status": "error",
+                "code": code,
+                "satoshisRequired": price,
+                "description": "A BSV payment is required to complete this request. Provide the X-BSV-Payment header."
+            }),
+            challenge_header_pairs(price, &derivation_prefix, transports),
+        ),
+        PaymentDecision::ChallengeUnavailable => {
+            let (_, body, headers) = challenge_unavailable_response();
+            (body, headers)
+        }
+        PaymentDecision::MalformedHeader => (error(MALFORMED_HEADER), Vec::new()),
+        PaymentDecision::MalformedMultipart => (error(MALFORMED_MULTIPART), Vec::new()),
+        PaymentDecision::InvalidPrefix => (error(INVALID_PREFIX), Vec::new()),
+        PaymentDecision::ReplayedPrefix => (error(REPLAYED), Vec::new()),
+        PaymentDecision::PrefixUsedByAnotherTransaction => (
+            error("The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; request a fresh challenge."),
+            Vec::new(),
+        ),
+        PaymentDecision::PrefixStoreUnavailable { detail } => {
+            warn_log(&format!("payment prefix store unavailable: {detail}"));
+            let (_, body, headers) = payment_unavailable_response();
+            (body, headers)
+        }
+        PaymentDecision::WalletRejected {
+            txid,
+            derivation_prefix,
+        } => (wallet_rejected_body(&txid, &derivation_prefix), Vec::new()),
+        PaymentDecision::InternalizeError { description }
+        | PaymentDecision::InvalidPayment { description }
+        | PaymentDecision::ServerFault { description } => (error(&description), Vec::new()),
+        PaymentDecision::NotCovered { description } => {
+            (error(&not_covered_description(&description)), Vec::new())
+        }
+        PaymentDecision::HeaderServiceUnavailable { description } => {
+            let (_, body, headers) = header_service_unavailable_response(&description);
+            (body, headers)
+        }
+        PaymentDecision::SizeNotJudged { size, budget } => {
+            (size_decline_body(size, budget), Vec::new())
+        }
+    };
+    DoorReply::Reply {
+        status,
+        body,
+        headers,
+        challenge: status == 402,
+    }
+}
+
 /// Renders a [`PaymentDecision`] into the [`PaymentResult`] (and its HTTP
 /// `Response` bodies/headers); a 402 names `transports`, the ones the entry
 /// point that answers reads.
@@ -1003,111 +1179,27 @@ fn decision_into_result(
     decision: PaymentDecision,
     transports: Transports,
 ) -> Result<PaymentResult> {
-    match decision {
-        PaymentDecision::Misconfigured => failed_json_response(
-            500,
-            "ERR_SERVER_MISCONFIGURED",
-            "The payment middleware must be executed after the Auth middleware.",
-        ),
-        PaymentDecision::Free => Ok(PaymentResult::Free),
-        PaymentDecision::Challenge {
-            price,
-            derivation_prefix,
+    match door_reply(decision, transports) {
+        DoorReply::Free => Ok(PaymentResult::Free),
+        DoorReply::Verified(context) => Ok(PaymentResult::Verified(context)),
+        DoorReply::Reply {
+            status,
+            body,
+            headers,
+            challenge,
         } => {
-            // Build 402 response with payment headers
-            // Matches Express response exactly
-            let body = serde_json::json!({
-                "status": "error",
-                "code": "ERR_PAYMENT_REQUIRED",
-                "satoshisRequired": price,
-                "description": "A BSV payment is required to complete this request. Provide the X-BSV-Payment header."
-            });
-
             let response = Response::from_json(&body)
                 .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-                .with_status(402)
-                .with_headers(challenge_headers(price, &derivation_prefix, transports));
-
-            Ok(PaymentResult::Required(add_cors_headers(response)))
-        }
-        PaymentDecision::MalformedHeader => failed_json_response(
-            400,
-            "ERR_MALFORMED_PAYMENT",
-            "The X-BSV-Payment header is not valid JSON.",
-        ),
-        PaymentDecision::MalformedMultipart => failed_json_response(
-            400,
-            "ERR_MALFORMED_PAYMENT",
-            MALFORMED_MULTIPART,
-        ),
-        PaymentDecision::InvalidPrefix => {
-            failed_json_response(400, "ERR_INVALID_DERIVATION_PREFIX", INVALID_PREFIX)
-        }
-        PaymentDecision::ReplayedPrefix => failed_json_response(
-            400,
-            "ERR_INVALID_DERIVATION_PREFIX",
-            "The X-BSV-Payment-Derivation-Prefix header is not valid (already used).",
-        ),
-        PaymentDecision::PrefixUsedByAnotherTransaction => failed_json_response(
-            400,
-            "ERR_INVALID_DERIVATION_PREFIX",
-            "The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; request a fresh challenge.",
-        ),
-        PaymentDecision::PrefixStoreUnavailable { detail } => {
-            warn_log(&format!("payment prefix store unavailable: {detail}"));
-            let (status, body, headers) = payment_unavailable_response();
-            let response = Response::from_json(&body)?.with_status(status);
+                .with_status(status);
             for (name, value) in headers {
                 response.headers().set(&name, &value)?;
             }
-            Ok(PaymentResult::Failed(add_cors_headers(response)))
-        }
-        PaymentDecision::WalletRejected {
-            price,
-            fresh_prefix,
-        } => {
-            let response = Response::from_json(&ErrorResponse::new(
-                "ERR_PAYMENT_FAILED",
-                "The BSV payment was not accepted by the wallet. A fresh payment challenge is provided in the response headers.",
-            ))
-            .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-            .with_status(402)
-            .with_headers(challenge_headers(price, &fresh_prefix, transports));
-            Ok(PaymentResult::Failed(add_cors_headers(response)))
-        }
-        PaymentDecision::InternalizeError { description } => {
-            failed_json_response(400, "ERR_PAYMENT_FAILED", &description)
-        }
-        PaymentDecision::NotCovered { description } => {
-            let text = not_covered_description(&description);
-            failed_json_response(400, "ERR_INVALID_PAYMENT", &text)
-        }
-        PaymentDecision::InvalidPayment { description } => {
-            failed_json_response(400, "ERR_INVALID_PAYMENT", &description)
-        }
-        PaymentDecision::ServerFault { description } => {
-            failed_json_response(500, "ERR_SERVER_MISCONFIGURED", &description)
-        }
-        PaymentDecision::HeaderServiceUnavailable { description } => {
-            let (status, code) = HEADER_SERVICE_UNAVAILABLE;
-            failed_json_response(
-                status,
-                code,
-                &header_service_unavailable_description(&description),
-            )
-        }
-        PaymentDecision::SizeNotJudged { size, budget } => {
-            let response = Response::from_json(&size_decline_body(size, budget))
-                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-                .with_status(413);
-            Ok(PaymentResult::Failed(add_cors_headers(response)))
-        }
-        PaymentDecision::Verified { satoshis_paid, tx } => {
-            Ok(PaymentResult::Verified(PaymentContext {
-                satoshis_paid,
-                accepted: true,
-                tx: Some(tx),
-            }))
+            let response = add_cors_headers(response);
+            Ok(if challenge {
+                PaymentResult::Required(response)
+            } else {
+                PaymentResult::Failed(response)
+            })
         }
     }
 }
@@ -1120,109 +1212,70 @@ fn decision_into_result_signed(
     session: &AuthSession,
     transports: Transports,
 ) -> Result<PaymentResult> {
-    let signed_failed = |status: u16, code: &str, description: &str| -> Result<PaymentResult> {
-        let response =
-            sign_json_response(&ErrorResponse::new(code, description), status, &[], session)?;
-        Ok(PaymentResult::Failed(response))
-    };
-    match decision {
-        PaymentDecision::Misconfigured => signed_failed(
-            500,
-            "ERR_SERVER_MISCONFIGURED",
-            "The payment middleware must be executed after the Auth middleware.",
-        ),
-        PaymentDecision::Free => Ok(PaymentResult::Free),
-        PaymentDecision::Challenge {
-            price,
-            derivation_prefix,
+    match door_reply(decision, transports) {
+        DoorReply::Free => Ok(PaymentResult::Free),
+        DoorReply::Verified(context) => Ok(PaymentResult::Verified(context)),
+        DoorReply::Reply {
+            status,
+            body,
+            headers,
+            challenge,
         } => {
-            let body = serde_json::json!({
-                "status": "error",
-                "code": "ERR_PAYMENT_REQUIRED",
-                "satoshisRequired": price,
-                "description": "A BSV payment is required to complete this request. Provide the X-BSV-Payment header."
-            });
-            let response = sign_json_response(
-                &body,
-                402,
-                &challenge_header_pairs(price, &derivation_prefix, transports),
-                session,
-            )?;
-            Ok(PaymentResult::Required(response))
-        }
-        PaymentDecision::MalformedHeader => signed_failed(
-            400,
-            "ERR_MALFORMED_PAYMENT",
-            "The X-BSV-Payment header is not valid JSON.",
-        ),
-        PaymentDecision::MalformedMultipart => {
-            signed_failed(400, "ERR_MALFORMED_PAYMENT", MALFORMED_MULTIPART)
-        }
-        PaymentDecision::InvalidPrefix => {
-            signed_failed(400, "ERR_INVALID_DERIVATION_PREFIX", INVALID_PREFIX)
-        }
-        PaymentDecision::ReplayedPrefix => signed_failed(
-            400,
-            "ERR_INVALID_DERIVATION_PREFIX",
-            "The X-BSV-Payment-Derivation-Prefix header is not valid (already used).",
-        ),
-        PaymentDecision::PrefixUsedByAnotherTransaction => signed_failed(
-            400,
-            "ERR_INVALID_DERIVATION_PREFIX",
-            "The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; request a fresh challenge.",
-        ),
-        PaymentDecision::PrefixStoreUnavailable { detail } => {
-            warn_log(&format!("payment prefix store unavailable: {detail}"));
-            let (status, body, headers) = payment_unavailable_response();
-            Ok(PaymentResult::Failed(sign_json_response(&body, status, &headers, session)?))
-        }
-        PaymentDecision::WalletRejected {
-            price,
-            fresh_prefix,
-        } => {
-            let response = sign_json_response(
-                &ErrorResponse::new(
-                    "ERR_PAYMENT_FAILED",
-                    "The BSV payment was not accepted by the wallet. A fresh payment challenge is provided in the response headers.",
-                ),
-                402,
-                &challenge_header_pairs(price, &fresh_prefix, transports),
-                session,
-            )?;
-            Ok(PaymentResult::Failed(response))
-        }
-        PaymentDecision::InternalizeError { description } => {
-            signed_failed(400, "ERR_PAYMENT_FAILED", &description)
-        }
-        PaymentDecision::NotCovered { description } => {
-            let text = not_covered_description(&description);
-            signed_failed(400, "ERR_INVALID_PAYMENT", &text)
-        }
-        PaymentDecision::InvalidPayment { description } => {
-            signed_failed(400, "ERR_INVALID_PAYMENT", &description)
-        }
-        PaymentDecision::ServerFault { description } => {
-            signed_failed(500, "ERR_SERVER_MISCONFIGURED", &description)
-        }
-        PaymentDecision::HeaderServiceUnavailable { description } => {
-            let (status, code) = HEADER_SERVICE_UNAVAILABLE;
-            signed_failed(
-                status,
-                code,
-                &header_service_unavailable_description(&description),
-            )
-        }
-        PaymentDecision::SizeNotJudged { size, budget } => Ok(PaymentResult::Failed(
-            sign_json_response(&size_decline_body(size, budget), 413, &[], session)?,
-        )),
-        PaymentDecision::Verified { satoshis_paid, tx } => {
-            Ok(PaymentResult::Verified(PaymentContext {
-                satoshis_paid,
-                accepted: true,
-                tx: Some(tx),
-            }))
+            let response = sign_json_response(&body, status, &headers, session)?;
+            Ok(if challenge {
+                PaymentResult::Required(response)
+            } else {
+                PaymentResult::Failed(response)
+            })
         }
     }
+}
+
+/// The 409 body of a payment the wallet did not take as new: the
+/// reference's status and code (`index.ts:306-308`), and beside them what a
+/// payer or a host needs to settle the payment by hand: its txid and its
+/// derivation prefix.
+fn wallet_rejected_body(txid: &str, derivation_prefix: &str) -> serde_json::Value {
+    serde_json::json!({
+        "status": "error",
+        "code": "ERR_PAYMENT_REPLAYED",
+        "txid": txid,
+        "derivationPrefix": derivation_prefix,
+        "description": "This payment was not newly accepted. Nothing was served for it and no new payment is asked for: the payment named here is the host's to settle or return by hand.",
+    })
+}
+
+/// The 503 of a challenge that could not be made (the reference's
+/// `index.ts:210-213`), to be retried: `retryable: true` and `Retry-After`.
+fn challenge_unavailable_response() -> (u16, serde_json::Value, Vec<(String, String)>) {
+    (
+        503,
+        serde_json::json!({
+            "status": "error",
+            "code": "ERR_PAYMENT_UNAVAILABLE",
+            "description": "Payment processing is temporarily unavailable. Send the request again.",
+            "retryable": true
+        }),
+        vec![("Retry-After".into(), "5".into())],
+    )
+}
+
+/// The 503 of a root the header service could not check, to be retried with
+/// the same payment: `retryable: true` and `Retry-After`.
+fn header_service_unavailable_response(
+    detail: &str,
+) -> (u16, serde_json::Value, Vec<(String, String)>) {
+    let (status, code) = HEADER_SERVICE_UNAVAILABLE;
+    (
+        status,
+        serde_json::json!({
+            "status": "error",
+            "code": code,
+            "description": header_service_unavailable_description(detail),
+            "retryable": true
+        }),
+        vec![("Retry-After".into(), "5".into())],
+    )
 }
 
 /// Shared wire response for stock and fleet claim-store failures.
@@ -1261,10 +1314,18 @@ fn not_covered_description(detail: &str) -> String {
 /// already sent is.
 const INVALID_PREFIX: &str = "The X-BSV-Payment-Derivation-Prefix header is not valid: ask for a new challenge by sending the request again without a payment; a payment already sent is the host's to settle or return.";
 
-/// The description of a multipart payment refused as malformed.
 /// The description of a payment that is not an Atomic BEEF: what to send.
 const NOT_ATOMIC: &str = "The payment transaction is not an Atomic BEEF: send the payment as Atomic BEEF (BRC-95), the form a BRC-100 wallet's createAction returns.";
 
+/// The description of a payment that is not a JSON object of three
+/// canonical base64 members (the reference's, `index.ts:448`, `:454`).
+const MALFORMED_HEADER: &str = "The X-BSV-Payment header is malformed.";
+
+/// The description of the same payment presented again (the reference's,
+/// `index.ts:334`).
+const REPLAYED: &str = "This payment was already used.";
+
+/// The description of a multipart payment refused as malformed.
 const MALFORMED_MULTIPART: &str = "The multipart payment is malformed: send one payment, either in the X-BSV-Payment header or as the multipart part x-bsv-payment beside the part body.";
 
 /// [`challenge_headers`] as owned pairs — the shape [`sign_json_response`]
@@ -1292,24 +1353,6 @@ fn challenge_header_pairs(
             transports.value().to_string(),
         ),
     ]
-}
-
-/// The BRC-29 payment-challenge header set (402 responses, both the
-/// no-payment challenge and the wallet-rejected fresh challenge).
-fn challenge_headers(price: u64, derivation_prefix: &str, transports: Transports) -> Headers {
-    let h = Headers::new();
-    for (name, value) in challenge_header_pairs(price, derivation_prefix, transports) {
-        let _ = h.set(&name, &value);
-    }
-    h
-}
-
-/// `PaymentResult::Failed` with the standard `ErrorResponse` JSON body.
-fn failed_json_response(status: u16, code: &str, description: &str) -> Result<PaymentResult> {
-    let response = Response::from_json(&ErrorResponse::new(code, description))
-        .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-        .with_status(status);
-    Ok(PaymentResult::Failed(add_cors_headers(response)))
 }
 
 /// Warn on the Workers console; no-op under native `cargo test` (the
@@ -1442,15 +1485,17 @@ fn internalize_args(
 
 /// Whether an `internalizeAction` response affirmatively accepted the payment.
 ///
-/// Only a literal `"accepted": true` counts; missing or non-boolean values
-/// are treated as rejected (never fail open on the money path). See
+/// Only a literal `"accepted": true` counts, with `isMerge` absent or a
+/// literal `false`; missing or non-boolean values are treated as rejected
+/// (never fail open on the money path). See
 /// [`process_payment_with_storage`] for the reference's answer to the same
 /// result.
 fn internalize_accepted(result: &serde_json::Value) -> bool {
-    result
-        .get("accepted")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    // The reference's `isNewlyAcceptedInternalization` (`index.ts:166-175`).
+    result.get("accepted") == Some(&serde_json::Value::Bool(true))
+        && result
+            .get("isMerge")
+            .is_none_or(|merge| merge == &serde_json::Value::Bool(false))
 }
 
 /// Add payment success headers to response.
@@ -2237,7 +2282,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn bad_base64_tx_errs_without_burning_the_prefix() {
+        async fn bad_base64_tx_is_malformed_without_burning_the_prefix() {
             // Decode happens BEFORE consumption: a malformed payload must
             // not burn the client's one-shot derivation prefix.
             let store = TestPrefixes::default();
@@ -2248,7 +2293,7 @@ mod tests {
                 "transaction": "!!!not-base64!!!",
             })
             .to_string();
-            let err = decide_payment(
+            let decision = decide_payment(
                 &auth(),
                 || PRICE,
                 Some(header),
@@ -2257,11 +2302,8 @@ mod tests {
                 wallet_unreachable,
             )
             .await
-            .unwrap_err();
-            assert!(
-                matches!(err, AuthCloudflareError::MalformedPayment(_)),
-                "expected MalformedPayment, got {err:?}"
-            );
+            .unwrap();
+            assert_eq!(decision, PaymentDecision::MalformedHeader);
             assert!(
                 !store.is_consumed(&prefix),
                 "prefix must survive a malformed transaction payload"
@@ -2359,7 +2401,7 @@ mod tests {
                 "transaction": "AA!A",
             })
             .to_string();
-            let err = decide_payment(
+            let decision = decide_payment(
                 &auth(),
                 || PRICE,
                 Some(header),
@@ -2368,9 +2410,9 @@ mod tests {
                 wallet_unreachable,
             )
             .await
-            .expect_err("malformed base64 within the limit");
-            assert_eq!(err.status_code(), 400);
-            assert_eq!(err.error_code(), "ERR_MALFORMED_PAYMENT");
+            .unwrap();
+            assert_eq!(decision, PaymentDecision::MalformedHeader);
+            assert_eq!(wire_class(&decision), Some((400, "ERR_MALFORMED_PAYMENT")));
             assert_eq!(store.consumed_count(), 0);
         }
 
@@ -2472,7 +2514,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn wallet_rejection_keeps_prefix_consumed_and_issues_fresh_challenge() {
+        async fn wallet_rejection_keeps_prefix_consumed_and_asks_no_new_payment() {
             let store = TestPrefixes::default();
             let prefix = issued_prefix().await;
             let decision = decide_payment(
@@ -2487,17 +2529,8 @@ mod tests {
             .unwrap();
             match decision {
                 PaymentDecision::WalletRejected {
-                    price,
-                    fresh_prefix,
-                } => {
-                    assert_eq!(price, PRICE);
-                    assert_ne!(fresh_prefix, prefix, "challenge must be fresh");
-                    let valid =
-                        verify_nonce(&fresh_prefix, &server_wallet(), None, Some(ORIGINATOR))
-                            .await
-                            .unwrap();
-                    assert!(valid, "fresh challenge prefix must verify");
-                }
+                    derivation_prefix, ..
+                } => assert_eq!(derivation_prefix, prefix),
                 other => panic!("expected WalletRejected, got {other:?}"),
             }
             assert!(
@@ -2694,6 +2727,266 @@ mod tests {
             assert!(matches!(retry, PaymentDecision::Verified { .. }));
             assert_eq!(calls.get(), 1);
             assert!(store.is_consumed(&prefix));
+        }
+
+        // ---- The reference's statuses and codes ----
+
+        /// Each answer of this door has the reference's status and code
+        /// (bsv-blockchain/ts-stack `57c5f130`,
+        /// `payment-express-middleware/src/index.ts`) where the reference
+        /// answers the same situation; the door's own classes are the rows of
+        /// `docs/REFERENCE-DIFFERENCES.md`.
+        #[test]
+        fn every_answer_has_the_references_status_and_code() {
+            let d = || "d".to_string();
+            for (decision, class) in [
+                (
+                    PaymentDecision::Misconfigured,
+                    (500, "ERR_SERVER_MISCONFIGURED"),
+                ), // :398-405
+                (
+                    PaymentDecision::Challenge {
+                        price: 1,
+                        derivation_prefix: d(),
+                    },
+                    (402, "ERR_PAYMENT_REQUIRED"), // :196-209
+                ),
+                (
+                    PaymentDecision::ChallengeUnavailable,
+                    (503, "ERR_PAYMENT_UNAVAILABLE"),
+                ), // :210-213
+                (
+                    PaymentDecision::MalformedHeader,
+                    (400, "ERR_MALFORMED_PAYMENT"),
+                ), // :447-456
+                (
+                    PaymentDecision::MalformedMultipart,
+                    (400, "ERR_MALFORMED_PAYMENT"),
+                ), // :245-275
+                (
+                    PaymentDecision::InvalidPrefix,
+                    (400, "ERR_INVALID_DERIVATION_PREFIX"),
+                ), // :469-476
+                (
+                    PaymentDecision::ReplayedPrefix,
+                    (409, "ERR_PAYMENT_REPLAYED"),
+                ), // :333-335
+                (
+                    PaymentDecision::PrefixUsedByAnotherTransaction,
+                    (400, "ERR_INVALID_DERIVATION_PREFIX"), // the door's own row
+                ),
+                (
+                    PaymentDecision::PrefixStoreUnavailable { detail: d() },
+                    (503, "ERR_PAYMENT_UNAVAILABLE"), // :323-331
+                ),
+                (
+                    PaymentDecision::WalletRejected {
+                        txid: d(),
+                        derivation_prefix: d(),
+                    },
+                    (409, "ERR_PAYMENT_REPLAYED"), // :306-308
+                ),
+                (
+                    PaymentDecision::InternalizeError { description: d() },
+                    (400, "ERR_PAYMENT_FAILED"), // :348-350
+                ),
+                (
+                    PaymentDecision::NotCovered { description: d() },
+                    (400, "ERR_INVALID_PAYMENT"), // :479-487
+                ),
+                (
+                    PaymentDecision::InvalidPayment { description: d() },
+                    (400, "ERR_INVALID_PAYMENT"), // :479-487
+                ),
+                (
+                    PaymentDecision::ServerFault { description: d() },
+                    (500, "ERR_PAYMENT_INTERNAL"), // :420-440
+                ),
+                (
+                    PaymentDecision::HeaderServiceUnavailable { description: d() },
+                    (503, "ERR_HEADER_SERVICE_UNAVAILABLE"), // the door's own row
+                ),
+                (
+                    PaymentDecision::SizeNotJudged {
+                        size: None,
+                        budget: 1,
+                    },
+                    (413, "ERR_PAYMENT_SIZE"), // the door's own row
+                ),
+            ] {
+                assert_eq!(wire_class(&decision), Some(class), "{decision:?}");
+            }
+            assert_eq!(wire_class(&PaymentDecision::Free), None);
+            let verified = PaymentDecision::Verified {
+                satoshis_paid: 1,
+                tx: d(),
+            };
+            assert_eq!(wire_class(&verified), None);
+        }
+
+        /// No presented payment is answered with a fresh 402: the one 402 of
+        /// this door is the challenge to a request that carried no payment,
+        /// at both renderers.
+        #[test]
+        fn no_presented_payment_is_answered_a_fresh_402() {
+            let src = include_str!("payment.rs");
+            let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+            assert_eq!(code.matches("challenge_header_pairs(price,").count(), 1);
+            assert_eq!(code.matches("(402, ").count(), 1);
+            assert!(code
+                .contains("PaymentDecision::Challenge { .. } => (402, \"ERR_PAYMENT_REQUIRED\")"));
+            assert!(!code.contains("fresh_prefix"));
+        }
+
+        /// A payment the wallet did not take as new is the reference's 409
+        /// `ERR_PAYMENT_REPLAYED`, never a fresh challenge; its body carries
+        /// what a payer or a host needs to settle it by hand: its txid and
+        /// its derivation prefix.
+        #[tokio::test]
+        async fn a_payment_the_wallet_did_not_accept_is_409_with_its_txid_and_prefix() {
+            for result in [
+                serde_json::json!({ "accepted": false }),
+                serde_json::json!({ "satoshisPaid": PRICE }),
+                serde_json::json!({ "accepted": true, "isMerge": true }),
+                serde_json::json!({ "accepted": "true" }),
+            ] {
+                let store = TestPrefixes::default();
+                let prefix = issued_prefix().await;
+                let header = header_for(&prefix);
+                let payment: BsvPayment = serde_json::from_str(header.as_ref().unwrap()).unwrap();
+                let txid =
+                    payment_subject_txid(&from_base64(&payment.transaction).unwrap()).unwrap();
+                let answer = result.clone();
+                let decision = decide_payment(
+                    &auth(),
+                    || PRICE,
+                    header,
+                    TEST_KEY_HEX,
+                    &store,
+                    |_p: String, _s: String, _t: Vec<u8>| async move { Ok(answer) },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    decision,
+                    PaymentDecision::WalletRejected {
+                        txid: txid.clone(),
+                        derivation_prefix: prefix.clone()
+                    },
+                    "{result}"
+                );
+                assert!(store.is_consumed(&prefix), "{result}");
+                assert_eq!(
+                    wallet_rejected_body(&txid, &prefix),
+                    serde_json::json!({
+                        "status": "error",
+                        "code": "ERR_PAYMENT_REPLAYED",
+                        "txid": txid,
+                        "derivationPrefix": prefix,
+                        "description": "This payment was not newly accepted. Nothing was served for it and no new payment is asked for: the payment named here is the host's to settle or return by hand.",
+                    })
+                );
+            }
+            // `isMerge` false is newly accepted, as the reference reads it.
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let decision = decide_payment(
+                &auth(),
+                || PRICE,
+                header_for(&prefix),
+                TEST_KEY_HEX,
+                &store,
+                |_p: String, _s: String, _t: Vec<u8>| async {
+                    Ok(serde_json::json!({ "accepted": true, "isMerge": false }))
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(decision, PaymentDecision::Verified { .. }),
+                "{decision:?}"
+            );
+        }
+
+        /// The same payment presented again is the reference's 409
+        /// `ERR_PAYMENT_REPLAYED` ("This payment was already used.",
+        /// `index.ts:333-335`), before the wallet.
+        #[test]
+        fn a_payment_presented_again_is_409_already_used() {
+            assert_eq!(REPLAYED, "This payment was already used.");
+            assert_eq!(
+                wire_class(&PaymentDecision::ReplayedPrefix),
+                Some((409, "ERR_PAYMENT_REPLAYED"))
+            );
+        }
+
+        /// Every 503 this door gives is meant to be retried with the same
+        /// payment (or, for a challenge, the same request): its body carries
+        /// `retryable: true` and its headers `Retry-After`.
+        #[test]
+        fn every_503_carries_retryable_and_retry_after() {
+            let retry_after = vec![("Retry-After".to_string(), "5".to_string())];
+            let (status, body, headers) = payment_unavailable_response();
+            assert_eq!(
+                (status, body["retryable"].clone(), headers.clone()),
+                (503, serde_json::json!(true), retry_after.clone())
+            );
+            let (status, body, headers) = challenge_unavailable_response();
+            assert_eq!(status, 503);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "status": "error",
+                    "code": "ERR_PAYMENT_UNAVAILABLE",
+                    "description": "Payment processing is temporarily unavailable. Send the request again.",
+                    "retryable": true
+                })
+            );
+            assert_eq!(headers, retry_after);
+            let (status, body, headers) = header_service_unavailable_response("HTTP 503");
+            assert_eq!(status, 503);
+            assert_eq!(body["code"], "ERR_HEADER_SERVICE_UNAVAILABLE");
+            assert_eq!(body["retryable"], true);
+            assert_eq!(headers, retry_after);
+        }
+
+        /// A transaction or a derivation member that is not canonical base64
+        /// is the reference's 400 `ERR_MALFORMED_PAYMENT`
+        /// (`index.ts:88-96`), answered by the door, before the prefix and
+        /// the wallet.
+        #[tokio::test]
+        async fn a_payment_member_that_is_not_canonical_base64_is_400_malformed() {
+            let prefix = issued_prefix().await;
+            let tx = exact_payment_b64(&prefix);
+            for (p, s, t) in [
+                (
+                    prefix.clone(),
+                    SUFFIX.to_string(),
+                    "!!!not-base64!!!".to_string(),
+                ),
+                (prefix.clone(), SUFFIX.to_string(), "AQI".to_string()),
+                (prefix.clone(), "c3VmZml5".replace('5', "!"), tx.clone()),
+                (format!("{prefix}=="), SUFFIX.to_string(), tx.clone()),
+            ] {
+                let store = TestPrefixes::default();
+                let header = serde_json::json!({
+                    "derivationPrefix": p, "derivationSuffix": s, "transaction": t,
+                })
+                .to_string();
+                let decision = decide_payment(
+                    &auth(),
+                    || PRICE,
+                    Some(header),
+                    TEST_KEY_HEX,
+                    &store,
+                    wallet_unreachable,
+                )
+                .await
+                .unwrap();
+                assert_eq!(decision, PaymentDecision::MalformedHeader, "{p} {s} {t}");
+                assert_eq!(store.consumed_count(), 0);
+            }
+            assert_eq!(MALFORMED_HEADER, "The X-BSV-Payment header is malformed.");
         }
 
         // ---- P0-3b: the paying output is compared with the price ----
@@ -3181,11 +3474,10 @@ mod tests {
                 "The X-BSV-Payment-Derivation-Prefix header is not valid: ask for a new challenge by sending the request again without a payment; a payment already sent is the host's to settle or return."
             );
             let src = include_str!("payment.rs");
-            let arms = src.matches("PaymentDecision::InvalidPrefix => {\n").count();
-            let with_words = src
-                .matches("\"ERR_INVALID_DERIVATION_PREFIX\", INVALID_PREFIX)")
-                .count();
-            assert_eq!((arms, with_words), (2, 2));
+            let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+            assert!(code.contains(
+                "PaymentDecision::InvalidPrefix => (error(INVALID_PREFIX), Vec::new()),"
+            ));
         }
 
         // ---- The transports a 402 names, and the multipart payment ----

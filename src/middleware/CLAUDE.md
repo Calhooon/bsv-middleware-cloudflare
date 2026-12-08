@@ -174,7 +174,7 @@ let signed = sign_json_response(&data, 200, &extra_headers, &session)?;
    - Checks output 0 and reads the subject txid, then claims through `PaymentPrefixStore`
    - M14: another txid gets 400 `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund
    - Held/served prefixes refuse their own txid too; release after an internalize error allows only that txid to retry
-   - `accepted: false` keeps the binding held; all bindings persist without expiry
+   - the same txid again: 409 `ERR_PAYMENT_REPLAYED`; a wallet result not newly accepted: 409 `ERR_PAYMENT_REPLAYED` with `txid` and `derivationPrefix`, the binding held; all bindings persist without expiry
    - Creates a `WorkerStorageClient` (BRC-103/104 client to remote storage server)
    - Initializes connection: `make_available()` → `find_or_insert_user()`
    - Calls `internalize_action()` on the storage client to process payment
