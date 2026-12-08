@@ -5,7 +5,7 @@ patch versions are additive unless a line below says otherwise.
 
 ## 0.5.0 (adapter 0.8.0) - 2026-12-05
 
-- Builds on bsv-rs 0.9: the requirement is `bsv-rs = "0.9"` (caret, any 0.9.x), feature lists and Rust 1.88 unchanged. The public items that carry bsv-rs types (`ChainTip`, the wallet and key types the auth and refund rules take) are bsv-rs 0.9's, so a host moves to bsv-rs 0.9 with this release.
+- Builds on bsv-rs 0.9: the requirement is `bsv-rs = "0.9.3"` (caret, 0.9.3 or a later 0.9 patch), feature lists and Rust 1.88 unchanged. The public items that carry bsv-rs types (`ChainTip`, the wallet and key types the auth and refund rules take) are bsv-rs 0.9's, so a host moves to bsv-rs 0.9 with this release.
 - A host's own `HeaderService::mining_tip` builds its `ChainTip` through bsv-rs 0.9's constructor: `ChainTip::new(height, median_time_past).with_genesis_height(..).with_csv_height(..)`.
 - The full check (`verify_brc29_payment`, `verify_brc29_payment_verified`, the stream doors) runs an unproven spend under bsv-rs 0.9's default evaluation mode: an unlocking script must be push-only at a transaction version of 1 or below alone, and the Chronicle opcodes run at every version.
 - The per-stack memory budget (`DEFAULT_STACK_MEMORY_LIMIT`, 1,000,000 bytes, or the host's figure) bounds a script step's working memory as it bounds an element's storage: a spend whose step needs more is `MemoryNotJudged` naming the budget in force.
