@@ -651,7 +651,10 @@ struct Tap<'p> {
     /// A BUMP claims a height no header service can be asked for.
     beyond_headers: Option<Refusal>,
     needs_context: bool,
-    coinbases: std::collections::HashSet<Hash32>,
+    /// A proven coinbase has been noted, and an unproven transaction: a
+    /// spend of the coinbase may need the tip, whichever is written first.
+    proven_coinbase: bool,
+    unproven: bool,
     /// The per-stack memory budget in force at this door, in bytes: the
     /// figure a memory decline names as its `budget`.
     memory_budget: u64,
@@ -670,7 +673,8 @@ impl<'p> Tap<'p> {
             unanchored: None,
             beyond_headers: None,
             needs_context: false,
-            coinbases: std::collections::HashSet::new(),
+            proven_coinbase: false,
+            unproven: false,
             memory_budget: DEFAULT_STACK_MEMORY_LIMIT as u64,
         }
     }
@@ -716,12 +720,17 @@ impl<'p> Tap<'p> {
                     && body.inputs[0].prev == [0; 32]
                     && body.inputs[0].vout == u32::MAX
                 {
-                    self.coinbases.insert(*txid);
+                    self.proven_coinbase = true;
                 }
-                self.needs_context |= bump_index.is_none()
-                    && ((body.lock_time != 0
-                        && body.inputs.iter().any(|i| i.sequence != u32::MAX))
-                        || body.inputs.iter().any(|i| self.coinbases.contains(&i.prev)));
+                self.unproven |= bump_index.is_none();
+                // The tip is asked once, before the reader takes the chunk
+                // that needs it: for an unproven time lock, and for a proven
+                // coinbase beside an unproven transaction in either order
+                // (a spend of the coinbase is judged for its maturity).
+                self.needs_context |= (bump_index.is_none()
+                    && body.lock_time != 0
+                    && body.inputs.iter().any(|i| i.sequence != u32::MAX))
+                    || (self.proven_coinbase && self.unproven);
                 if bump_index.is_none() && body.inputs.is_empty() && self.unanchored.is_none() {
                     self.unanchored = Some(*txid);
                 }
@@ -2431,7 +2440,7 @@ mod tests {
             2,
             "both readers ask"
         );
-        assert!(!doors.contains("HashMap"));
+        assert!(!doors.contains("HashMap") && !doors.contains("HashSet"));
         let subject = include_str!("brc29.rs")
             .split("#[cfg(test)]")
             .next()
@@ -2442,6 +2451,126 @@ mod tests {
             1,
             "one parse"
         );
+    }
+
+    /// A header service answering `root` at every height and a tip at
+    /// `tip_height`, counting the tips asked.
+    struct TipStub {
+        root: String,
+        tip_height: u32,
+        tips_asked: std::cell::Cell<u32>,
+    }
+    impl HeaderService for TipStub {
+        async fn mining_tip(&self) -> Result<Option<ChainTip>, ServiceError> {
+            self.tips_asked.set(self.tips_asked.get() + 1);
+            Ok(Some(
+                ChainTip::new(self.tip_height, 1_700_000_000)
+                    .with_genesis_height(620_538)
+                    .with_csv_height(419_328),
+            ))
+        }
+        async fn merkle_root(&self, _height: u32) -> Result<Option<MerkleRoot>, ServiceError> {
+            Ok(Some(MerkleRoot::new(&self.root)))
+        }
+    }
+
+    /// The full check over `beef`, whole and in chunks of 1 and 7 bytes,
+    /// each with a header service of its own: each door's verdict and the
+    /// tips it asked.
+    async fn full_doors_with_tip(beef: &[u8], root: &str) -> Vec<(PaymentVerdict, u32)> {
+        let service = || TipStub {
+            root: root.to_string(),
+            tip_height: 900_000,
+            tips_asked: std::cell::Cell::new(0),
+        };
+        let whole = service();
+        let verdict = verify_brc29_payment(
+            SERVER_KEY,
+            &sender_identity(),
+            "prefix",
+            "suffix",
+            beef,
+            0,
+            1000,
+            Some(&whole),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut doors = vec![(verdict, whole.tips_asked.get())];
+        for chunk in [1, 7] {
+            let streamed = service();
+            let verdict = match verify_brc29_payment_stream(
+                SERVER_KEY,
+                &sender_identity(),
+                "prefix",
+                "suffix",
+                &mut Chunked { bytes: beef, chunk },
+                0,
+                1000,
+                Some(&streamed),
+                None,
+            )
+            .await
+            .unwrap()
+            {
+                Ok(paid) => PaymentVerdict::Verified {
+                    satoshis: paid.satoshis,
+                },
+                Err(word) => word,
+            };
+            doors.push((verdict, streamed.tips_asked.get()));
+        }
+        doors
+    }
+
+    #[tokio::test]
+    async fn a_spend_of_a_coinbase_asks_the_tip_whichever_is_written_first() {
+        // A coinbase proven at PROOF_HEIGHT pays OP_TRUE; the child spends it
+        // and pays the price to the server's key. The host's tip is at
+        // 900,000, so the coinbase is mature: the door asks the tip once,
+        // whether the coinbase is written before its spender or after it.
+        let mut coinbase = Transaction::new();
+        let mut input = bsv_sdk::transaction::TransactionInput::new(
+            bsv_sdk::Txid::from_display_bytes([0; 32]),
+            u32::MAX,
+        );
+        input.unlocking_script =
+            Some(bsv_sdk::script::UnlockingScript::from_binary(&[3, 0x50, 0xf8, 0x0c]).unwrap());
+        coinbase.inputs_mut().push(input);
+        coinbase
+            .add_output(bsv_sdk::transaction::TransactionOutput::new(
+                5000,
+                bsv_sdk::script::LockingScript::from_binary(OP_TRUE).unwrap(),
+            ))
+            .unwrap();
+        let child = spending(&coinbase, &[(1000, our_script_bytes())]);
+        let (in_order, root) = beef_written(&[&coinbase, &child], 0);
+        let (child_first, _) = beef_written(&[&child, &coinbase], 1);
+        let named = atomic(&child, &child_first);
+        for (verdict, asked) in full_doors_with_tip(&in_order, &root).await {
+            assert_eq!(verdict, PaymentVerdict::Verified { satoshis: 1000 });
+            assert_eq!(asked, 1);
+        }
+        // Written after its spender with no prefix, the coinbase is the
+        // transaction written last, which the child spends: the door's own
+        // answer, once the reader has judged the spend with the tip.
+        for (verdict, asked) in full_doors_with_tip(&child_first, &root).await {
+            assert_eq!(
+                verdict,
+                PaymentVerdict::Unverifiable {
+                    reason: UnverifiableReason::SubjectNotLast {
+                        last: coinbase.id(),
+                        spent_by: child.id(),
+                    }
+                }
+            );
+            assert_eq!(asked, 1);
+        }
+        for (verdict, asked) in full_doors_with_tip(&named, &root).await {
+            assert_eq!(verdict, PaymentVerdict::Verified { satoshis: 1000 });
+            assert_eq!(asked, 1);
+        }
     }
 
     /// The named opt-out keeps every offline check (the structure, the
