@@ -43,6 +43,9 @@ Workers are request-scoped and have no in-process memory, so a direct port of th
 
 Error codes, HTTP statuses, and all `x-bsv-auth-*` / `x-bsv-payment-*` header names are identical to the Express versions. Clients that talk to Express middleware will talk to this middleware unchanged.
 
+Where the payment door answers a situation otherwise than the reference's payment middleware, each place is a row of
+[`docs/REFERENCE-DIFFERENCES.md`](docs/REFERENCE-DIFFERENCES.md).
+
 ## Install
 
 ```toml
