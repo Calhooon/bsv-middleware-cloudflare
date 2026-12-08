@@ -834,6 +834,21 @@ impl<'p> Tap<'p> {
                     attempted: limit.attempted,
                 }));
             }
+            // An input not judged, carried in a spend refusal: read by its
+            // cause, as `Verdict::NotJudged` below.
+            Verdict::SpendRefused {
+                offset,
+                txid,
+                input,
+                why: SpendRefusal::NotJudged { input: at, cause },
+            } => {
+                return Err(unverifiable(not_judged(
+                    offset,
+                    &txid,
+                    input.unwrap_or(at),
+                    cause,
+                )))
+            }
             Verdict::SpendRefused {
                 offset,
                 txid,
@@ -867,22 +882,13 @@ impl<'p> Tap<'p> {
                     },
                 }))
             }
-            // A local work bound (the only cause this door's settings reach):
-            // the input was not judged. The same word as a decline under a
-            // work resource bound.
+            // An input not judged, read by its cause.
             Verdict::NotJudged {
                 offset,
                 txid,
                 input,
                 cause,
-            } => {
-                return Err(unverifiable(UnverifiableReason::SpendRefused {
-                    offset,
-                    txid: display_hex(&txid),
-                    input: Some(input),
-                    why: format!("script declined under a work resource bound: {cause:?}"),
-                }))
-            }
+            } => return Err(unverifiable(not_judged(offset, &txid, input, cause))),
             // An answer of a later release this version does not read: never
             // accepted.
             other => {
@@ -928,6 +934,52 @@ impl<'p> Tap<'p> {
             txid,
             roots,
         })
+    }
+}
+
+/// An input the reader did not judge, by its cause (bsv-rs's
+/// `NotJudgedCause`, a decline: never an accept), each answered on the side
+/// it belongs to:
+///
+/// | cause | the door's answer |
+/// |---|---|
+/// | `WorkBudgetExceeded`, `TransactionWorkBudgetExceeded` | the payer's `SpendRefused`, "script declined under a work resource bound: {cause:?}" |
+/// | `PreGenesisCoin`, `SourceHeightOverflow` (the payer's coin: its era, its proven height) | the payer's `SpendRefused`, "not judged at this host: {cause}" |
+/// | `PreGenesisSpend`, `TipHeightOverflow`, `ZeroActivationHeight` (the host's tip and chain figures) | the host's `MiningContextUnavailable`, `check` naming the cause: server-side |
+/// | a cause of a later release | the payer's `SpendRefused`, "not judged at this host: {cause}" |
+///
+/// At this door's settings (a per-input work limit, no chain parameters)
+/// the reader reaches `WorkBudgetExceeded` alone.
+fn not_judged(
+    offset: u64,
+    txid: &Hash32,
+    input: u32,
+    cause: bsv_sdk::script::NotJudgedCause,
+) -> UnverifiableReason {
+    use bsv_sdk::script::NotJudgedCause;
+    let payers = |why: String| UnverifiableReason::SpendRefused {
+        offset,
+        txid: display_hex(txid),
+        input: Some(input),
+        why,
+    };
+    match cause {
+        NotJudgedCause::WorkBudgetExceeded { .. }
+        | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => payers(format!(
+            "script declined under a work resource bound: {cause:?}"
+        )),
+        NotJudgedCause::PreGenesisCoin { .. } | NotJudgedCause::SourceHeightOverflow { .. } => {
+            payers(format!("not judged at this host: {cause}"))
+        }
+        NotJudgedCause::PreGenesisSpend { .. }
+        | NotJudgedCause::TipHeightOverflow { .. }
+        | NotJudgedCause::ZeroActivationHeight(_) => UnverifiableReason::MiningContextUnavailable {
+            offset,
+            txid: display_hex(txid),
+            input: Some(input),
+            check: format!("{cause:?}"),
+        },
+        other => payers(format!("not judged at this host: {other}")),
     }
 }
 
@@ -1314,6 +1366,113 @@ mod tests {
             );
             for word in ["invalid", "bad", "malformed", "rejected"] {
                 assert!(!text.to_lowercase().contains(word), "{word}: {text}");
+            }
+        }
+    }
+
+    /// Each of bsv-rs's seven causes of an input not judged, read by type:
+    /// a work bound and a coin of the payer's (its era, its height) are the
+    /// payer's 400 naming the cause; a tip or chain figure of the host's is
+    /// the host's mining context, server-side. The same whether the reader
+    /// answers `Verdict::NotJudged` or a `SpendRefusal::NotJudged`.
+    #[test]
+    fn every_cause_of_an_input_not_judged_names_itself_and_its_side() {
+        use bsv_sdk::block::ActivationHeightsError;
+        use bsv_sdk::script::NotJudgedCause;
+        let txid = "07".repeat(32);
+        let payers = |why: &str| UnverifiableReason::SpendRefused {
+            offset: 42,
+            txid: txid.clone(),
+            input: Some(3),
+            why: why.to_string(),
+        };
+        let hosts = |cause: &NotJudgedCause| UnverifiableReason::MiningContextUnavailable {
+            offset: 42,
+            txid: txid.clone(),
+            input: Some(3),
+            check: format!("{cause:?}"),
+        };
+        let work = |cause: &NotJudgedCause| {
+            payers(&format!(
+                "script declined under a work resource bound: {cause:?}"
+            ))
+        };
+        let coin = |cause: &NotJudgedCause| payers(&format!("not judged at this host: {cause}"));
+        let cases: [(
+            NotJudgedCause,
+            &dyn Fn(&NotJudgedCause) -> UnverifiableReason,
+        ); 7] = [
+            (
+                NotJudgedCause::WorkBudgetExceeded {
+                    input: 3,
+                    budget: 10,
+                    work_done: 4,
+                },
+                &work,
+            ),
+            (
+                NotJudgedCause::TransactionWorkBudgetExceeded {
+                    input: 3,
+                    limit: 10,
+                    total: 11,
+                },
+                &work,
+            ),
+            (
+                NotJudgedCause::PreGenesisCoin {
+                    height: 600_000,
+                    genesis_height: 620_538,
+                },
+                &coin,
+            ),
+            (
+                NotJudgedCause::SourceHeightOverflow {
+                    height: u64::from(u32::MAX) + 1,
+                },
+                &coin,
+            ),
+            (
+                NotJudgedCause::PreGenesisSpend {
+                    height: 600_001,
+                    genesis_height: 620_538,
+                },
+                &hosts,
+            ),
+            (NotJudgedCause::TipHeightOverflow { tip: u32::MAX }, &hosts),
+            (
+                NotJudgedCause::ZeroActivationHeight(ActivationHeightsError::ZeroGenesis),
+                &hosts,
+            ),
+        ];
+        for (cause, expected) in cases {
+            for verdict in [
+                Verdict::NotJudged {
+                    offset: 42,
+                    txid: [7; 32],
+                    input: 3,
+                    cause,
+                },
+                Verdict::SpendRefused {
+                    offset: 42,
+                    txid: [7; 32],
+                    input: Some(3),
+                    why: SpendRefusal::NotJudged { input: 3, cause },
+                },
+            ] {
+                let word = Tap::new("", 0, 0)
+                    .settle(verdict, LastEntrySpend::NoUnprovenSpender)
+                    .err()
+                    .unwrap();
+                let reason = reason_of(&word);
+                assert_eq!(reason, &expected(&cause), "{cause:?}");
+                let hosts_side = matches!(
+                    cause,
+                    NotJudgedCause::PreGenesisSpend { .. }
+                        | NotJudgedCause::TipHeightOverflow { .. }
+                        | NotJudgedCause::ZeroActivationHeight(_)
+                );
+                assert_eq!(reason.is_server_side(), hosts_side, "{cause:?}");
+                assert!(!reason.is_memory_decline());
             }
         }
     }
