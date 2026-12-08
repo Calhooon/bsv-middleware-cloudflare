@@ -99,18 +99,26 @@ pub(crate) fn derive_expected_script(
     // The sender derived OUR child key with themselves as sender
     // (for_self=false from their side); we derive the same key from our
     // side with for_self=true. BRC-42 guarantees both derivations agree.
-    let derived = wallet
-        .get_public_key(GetPublicKeyArgs {
-            identity_key: false,
-            protocol_id: Some(brc29_protocol()),
-            key_id: Some(brc29_key_id(derivation_prefix, derivation_suffix)),
-            counterparty: Some(Counterparty::Other(sender_pubkey)),
-            for_self: Some(true),
-            privileged: None,
-            privileged_reason: None,
-            seek_permission: None,
-        })
-        .map_err(|e| PaymentFault::KeyDerivation(e.to_string()))?;
+    // The server's key and the sender's key are read above: a parameter
+    // the wallet refuses here is the payer's (the key id is the payer's
+    // prefix and suffix), by its class; any other refusal is the host's.
+    let derived = match wallet.get_public_key(GetPublicKeyArgs {
+        identity_key: false,
+        protocol_id: Some(brc29_protocol()),
+        key_id: Some(brc29_key_id(derivation_prefix, derivation_suffix)),
+        counterparty: Some(Counterparty::Other(sender_pubkey)),
+        for_self: Some(true),
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
+    }) {
+        Ok(derived) => derived,
+        Err(bsv_sdk::Error::WalletRefusal {
+            class: bsv_sdk::WalletRefusalClass::InvalidParameter,
+            message,
+        }) => return Ok(Err(UnverifiableReason::KeyDerivation(message))),
+        Err(e) => return Err(PaymentFault::KeyDerivation(e.to_string())),
+    };
 
     let pubkey_bytes = hex::decode(&derived.public_key)
         .map_err(|e| PaymentFault::KeyDerivation(format!("Invalid derived pubkey hex: {}", e)))?;
@@ -480,6 +488,40 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    /// The BRC-29 key id is the payer's prefix and suffix; the wallet refuses
+    /// one past its 800-character bound as an invalid parameter, and the
+    /// door answers that as the payer's, by type: a sender's `KeyDerivation`.
+    #[test]
+    fn a_key_id_past_the_wallets_bound_is_the_payers() {
+        let (beef, _) = beef_with_proven_payment(&our_script(), 1000);
+        let prefix = "p".repeat(64);
+        let verdict = |suffix_len: usize| {
+            verify_payment_output(
+                SERVER_KEY,
+                &sender_identity(),
+                &prefix,
+                &"s".repeat(suffix_len),
+                &beef,
+                0,
+                1000,
+            )
+        };
+        for within in [734, 735] {
+            assert!(matches!(
+                verdict(within),
+                Ok(PaymentVerdict::WrongScript { .. })
+            ));
+        }
+        for past in [736, 800] {
+            match verdict(past) {
+                Ok(PaymentVerdict::Unverifiable {
+                    reason: UnverifiableReason::KeyDerivation(text),
+                }) => assert!(text.contains("800"), "{text}"),
+                other => panic!("{past}: {other:?}"),
+            }
+        }
+    }
 
     /// The script the SENDER computes (their wallet, for_self=false toward the
     /// server) must equal the script the SERVER expects (for_self=true).
