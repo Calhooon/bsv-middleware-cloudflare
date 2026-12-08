@@ -20,7 +20,8 @@ use worker::{Headers, Request};
 
 pub use bsv_middleware_core::brc104::{auth_headers, HttpRequestData, HttpResponseData};
 use bsv_middleware_core::brc104::{
-    build_request_payload, message_to_headers, request_payload_digest, signable_request_headers,
+    build_request_payload, message_to_headers, request_payload_digest,
+    signable_request_header_forms, signable_request_headers,
 };
 
 /// The isolate's count of the request-body bytes the auth layer holds at
@@ -212,17 +213,22 @@ impl CloudflareTransport {
 
     /// Extract a message and one owned body, hashing its signed frame incrementally.
     /// General messages have no payload copy; verify the returned digest.
+    /// The digest is of the frame with the content type by its media type
+    /// alone ([`signable_request_headers`]); the middleware's own door
+    /// ([`process_auth`](crate::process_auth) and its twins) also reads a
+    /// `multipart/form-data` content type signed whole
+    /// ([`signable_request_header_forms`](bsv_middleware_core::brc104::signable_request_header_forms)).
     ///
     /// The body is read as [`Self::extract_auth_message`] reads it.
     pub async fn extract_auth_message_digest(
         req: &mut Request,
     ) -> Result<(AuthMessage, Vec<u8>, Option<[u8; 32]>)> {
         let body = Self::read_body_at_defaults(req).await?;
-        let (message, body, digest) = Self::message_from_body(req, true, body)?;
+        let (message, body, digests) = Self::message_from_body(req, true, body)?;
         Ok((
             message,
             body.map(BoundedBody::into_vec).unwrap_or_default(),
-            digest,
+            digests.last().copied(),
         ))
     }
 
@@ -264,8 +270,8 @@ impl CloudflareTransport {
         req: &Request,
         digest_only: bool,
         body: BoundedBody<'static>,
-    ) -> Result<(AuthMessage, Option<BoundedBody<'static>>, Option<[u8; 32]>)> {
-        let mut digest = None;
+    ) -> Result<(AuthMessage, Option<BoundedBody<'static>>, Vec<[u8; 32]>)> {
+        let mut digests = Vec::new();
         // Extract header values first before consuming the body
         let version = req
             .headers()
@@ -359,14 +365,14 @@ impl CloudflareTransport {
 
             // Build payload with HTTP metadata
             if digest_only {
-                digest = Some(request_payload_digest(
+                digests = Self::request_digests(
                     &request_id,
                     &method,
                     full_url.path(),
                     &search,
-                    &signable_headers,
+                    req.headers(),
                     body.bytes(),
-                ));
+                );
             } else {
                 let payload = build_request_payload(
                     &request_id,
@@ -411,7 +417,31 @@ impl CloudflareTransport {
             }
         }
 
-        Ok((msg, raw_body_bytes, digest))
+        Ok((msg, raw_body_bytes, digests))
+    }
+
+    /// The digests of the signed frame a general request may carry, from
+    /// the request's own method, path, query, headers and body: each a form
+    /// the door verifies the message's signature against, in order.
+    pub(crate) fn request_digests<I, K, V>(
+        request_id: &[u8; 32],
+        method: &str,
+        path: &str,
+        search: &str,
+        headers: I,
+        body: &[u8],
+    ) -> Vec<[u8; 32]>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        signable_request_header_forms(headers)
+            .iter()
+            .map(|signable| {
+                request_payload_digest(request_id, method, path, search, signable, body)
+            })
+            .collect()
     }
 
     /// Builds response headers from an AuthMessage

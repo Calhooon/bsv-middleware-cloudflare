@@ -541,7 +541,7 @@ async fn authenticate<S: SessionStorage + ?Sized>(
 
     // The auth message from the headers and the body (a general message keeps
     // the body, still counted, for the handler)
-    let (auth_message, request_body, digest) =
+    let (auth_message, request_body, digests) =
         CloudflareTransport::message_from_body(&req, true, body)?;
 
     // The door's judgement of the general message (Request/Response-free,
@@ -554,7 +554,7 @@ async fn authenticate<S: SessionStorage + ?Sized>(
         session_storage,
         options,
         now_ms,
-        digest,
+        &digests,
     )
     .await?
     {
@@ -599,7 +599,7 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
     session_storage: &S,
     options: &AuthMiddlewareOptions,
     now_ms: u64,
-    digest: Option<[u8; 32]>,
+    digests: &[[u8; 32]],
 ) -> Result<GeneralJudgement> {
     use GeneralJudgement::Refused;
 
@@ -653,15 +653,25 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
 
     // Verify signature: `false` and the core's "not a message for this
     // session" (unsigned) are refusals; a fault below stays an `Err`.
-    let signature_valid = match digest {
-        Some(digest) => core_auth::verify_message_digest(
-            wallet,
-            message,
-            &SessionBinding::from(&session),
-            digest,
-        )
-        .map_err(AuthCloudflareError::from),
-        None => verify_message_signature(wallet, message, &session),
+    // With digests, each form the request's own headers give is tried in
+    // turn: the first that verifies is the request's; none, a refusal.
+    let signature_valid = if digests.is_empty() {
+        verify_message_signature(wallet, message, &session)
+    } else {
+        let mut valid = Ok(false);
+        for digest in digests {
+            valid = core_auth::verify_message_digest(
+                wallet,
+                message,
+                &SessionBinding::from(&session),
+                *digest,
+            )
+            .map_err(AuthCloudflareError::from);
+            if !matches!(valid, Ok(false)) {
+                break;
+            }
+        }
+        valid
     };
     match signature_valid {
         Ok(true) => {}
@@ -1582,7 +1592,7 @@ mod tests {
         options: &AuthMiddlewareOptions,
         now_ms: u64,
     ) -> Result<GeneralJudgement> {
-        judge_general_message_digest(wallet, message, session_storage, options, now_ms, None).await
+        judge_general_message_digest(wallet, message, session_storage, options, now_ms, &[]).await
     }
 
     use super::*;
@@ -2642,22 +2652,219 @@ mod tests {
         message.payload = None;
         let wallet = test_wallet(SERVER_KEY_HEX);
         let answer =
-            judge_general_message_digest(&wallet, &message, &store, &door(), NOW_MS, Some(digest))
+            judge_general_message_digest(&wallet, &message, &store, &door(), NOW_MS, &[digest])
                 .await
                 .unwrap();
         assert!(matches!(answer, GeneralJudgement::Accepted(_)));
         let replay =
-            judge_general_message_digest(&wallet, &message, &store, &door(), NOW_MS, Some(digest))
+            judge_general_message_digest(&wallet, &message, &store, &door(), NOW_MS, &[digest])
                 .await;
         assert!(matches!(refused(replay), AuthRefusal::Replayed));
         let clean = store_with(session_for(CLIENT_KEY_HEX, true)).await;
         let mut bad = digest;
         bad[0] ^= 1;
         let answer =
-            judge_general_message_digest(&wallet, &message, &clean, &door(), NOW_MS, Some(bad))
-                .await;
+            judge_general_message_digest(&wallet, &message, &clean, &door(), NOW_MS, &[bad]).await;
         assert!(matches!(refused(answer), AuthRefusal::InvalidSignature(_)));
         assert_eq!(clean.consumed_count(), 0);
+    }
+
+    // ===========================================
+    // 0.8.0: the content type a client signs: a multipart value whole, or its
+    // media type alone
+    // ===========================================
+
+    /// This door's side of bsv-rs's `AuthFetch`: the handshake answered by
+    /// the core (the server's session kept as the door stores it), and each
+    /// general message kept as the client signed it, unanswered.
+    #[derive(Clone, Default)]
+    struct DoorTransport(std::sync::Arc<std::sync::Mutex<DoorState>>);
+
+    #[derive(Default)]
+    struct DoorState {
+        callback: Option<std::sync::Arc<Box<bsv_sdk::auth::transports::TransportCallback>>>,
+        session: Option<StoredSession>,
+        general: Option<AuthMessage>,
+    }
+
+    #[async_trait::async_trait]
+    impl bsv_sdk::auth::transports::Transport for DoorTransport {
+        async fn send(&self, message: &AuthMessage) -> bsv_sdk::Result<()> {
+            if message.message_type != MessageType::InitialRequest {
+                self.0.lock().unwrap().general = Some(message.clone());
+                return Ok(());
+            }
+            let wallet = test_wallet(SERVER_KEY_HEX);
+            let session_nonce = core_auth::create_session_nonce(&wallet, ORIGINATOR)
+                .await
+                .unwrap();
+            let binding = SessionBinding {
+                session_nonce: session_nonce.clone(),
+                peer_identity_key: message.identity_key.to_hex(),
+                peer_nonce: message.initial_nonce.clone(),
+            };
+            let response = core_auth::build_initial_response(&wallet, &binding, None).unwrap();
+            let callback = {
+                let mut state = self.0.lock().unwrap();
+                state.session = Some(StoredSession {
+                    session_nonce,
+                    peer_identity_key: binding.peer_identity_key.clone(),
+                    peer_nonce: binding.peer_nonce.clone(),
+                    is_authenticated: true,
+                    certificates_required: false,
+                    certificates_validated: false,
+                    created_at: 0,
+                    last_update: 0,
+                });
+                state.callback.clone().expect("the peer listens")
+            };
+            callback(response).await
+        }
+        fn set_callback(&self, callback: Box<bsv_sdk::auth::transports::TransportCallback>) {
+            self.0.lock().unwrap().callback = Some(std::sync::Arc::new(callback));
+        }
+        fn clear_callback(&self) {}
+    }
+
+    /// A `POST /protected` with `content_type` and `body`, signed by bsv-rs's
+    /// own `AuthFetch` over the door's handshake: the general message as it
+    /// left the client (its payload set aside) and the server's session.
+    async fn signed_by_auth_fetch(
+        content_type: &str,
+        body: &[u8],
+    ) -> (AuthMessage, [u8; 32], StoredSession) {
+        let door = DoorTransport::default();
+        let factory = door.clone();
+        let client = bsv_sdk::auth::AuthFetch::with_transport_factory(
+            test_wallet(CLIENT_KEY_HEX),
+            None,
+            None,
+            move |_origin: &str| factory.clone(),
+        )
+        .with_response_timeout_ms(300);
+        let options = bsv_sdk::auth::AuthFetchOptions::default()
+            .with_method(Some("POST".into()))
+            .with_headers([("Content-Type".to_string(), content_type.to_string())])
+            .with_body(Some(body.to_vec()));
+        // No general answer is sent: the client gives up after its timeout.
+        let _ = client.fetch("https://door.test/protected", options).await;
+        let state = door.0.lock().unwrap();
+        let mut message = state.general.clone().expect("the general message");
+        let payload = message.payload.take().expect("the signed frame");
+        let request_id: [u8; 32] = payload[..32].try_into().unwrap();
+        (
+            message,
+            request_id,
+            state.session.clone().expect("the session"),
+        )
+    }
+
+    /// The door's judgement of `message` against the request the door
+    /// receives: `POST /protected` with the content type `content_type`.
+    async fn judged_at_the_door(
+        message: &AuthMessage,
+        request_id: &[u8; 32],
+        session: StoredSession,
+        content_type: &str,
+        body: &[u8],
+    ) -> GeneralJudgement {
+        let digests = CloudflareTransport::request_digests(
+            request_id,
+            "POST",
+            "/protected",
+            "",
+            [("Content-Type", content_type)],
+            body,
+        );
+        let store = store_with(session).await;
+        judge_general_message_digest(
+            &test_wallet(SERVER_KEY_HEX),
+            message,
+            &store,
+            &door(),
+            NOW_MS,
+            &digests,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_multipart_request_signed_whole_by_bsv_rs_auth_fetch_authenticates() {
+        let body = b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n";
+        for content_type in [
+            "multipart/form-data; boundary=XyZb0undary",
+            "application/json",
+            "application/json; charset=utf-8",
+        ] {
+            let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+            let judged =
+                judged_at_the_door(&message, &request_id, session, content_type, body).await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{content_type}: {judged:?}"
+            );
+        }
+        // The boundary is signed: the same message with another boundary on
+        // the request is refused.
+        let content_type = "multipart/form-data; boundary=XyZb0undary";
+        let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+        let judged = judged_at_the_door(
+            &message,
+            &request_id,
+            session,
+            "multipart/form-data; boundary=OtherB0undary",
+            body,
+        )
+        .await;
+        assert!(
+            matches!(
+                judged,
+                GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
+            ),
+            "{judged:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multipart_request_signed_by_its_media_type_alone_authenticates() {
+        // A client that signs a multipart content type by its media type
+        // alone (the form every content type was signed in before the
+        // reference bound the boundary): the door reads it too.
+        let body = b"--b\r\n\r\n1\r\n--b--\r\n";
+        let request_id = [9u8; 32];
+        let mut message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "media-type-nonce");
+        message.payload = Some(bsv_middleware_core::brc104::build_request_payload(
+            &request_id,
+            "POST",
+            "/protected",
+            "",
+            &[(
+                "content-type".to_string(),
+                "multipart/form-data".to_string(),
+            )],
+            body,
+        ));
+        let signer_view = StoredSession {
+            session_nonce: CLIENT_HANDSHAKE_NONCE.to_string(),
+            peer_identity_key: test_key(SERVER_KEY_HEX).to_hex(),
+            peer_nonce: Some(SERVER_SESSION_NONCE.to_string()),
+            ..session_for(CLIENT_KEY_HEX, true)
+        };
+        sign_message(&test_wallet(CLIENT_KEY_HEX), &mut message, &signer_view).unwrap();
+        message.payload = None;
+        let judged = judged_at_the_door(
+            &message,
+            &request_id,
+            session_for(CLIENT_KEY_HEX, true),
+            "multipart/form-data; boundary=b",
+            body,
+        )
+        .await;
+        assert!(
+            matches!(judged, GeneralJudgement::Accepted(_)),
+            "{judged:?}"
+        );
     }
 
     // ===========================================
@@ -2763,7 +2970,7 @@ mod tests {
                 &store,
                 &door(),
                 NOW_MS,
-                Some([0u8; 32]),
+                &[[0u8; 32]],
             )
             .await;
             drop(body);

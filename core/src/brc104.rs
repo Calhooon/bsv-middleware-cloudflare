@@ -146,6 +146,53 @@ where
     signable
 }
 
+/// The forms in which a client may have signed this request's headers, each
+/// keyed, filtered and sorted as [`signable_request_headers`]: first the
+/// reference's (bsv-blockchain/ts-stack `authenticatedContentType`,
+/// `packages/sdk/src/auth/utils/paymentTransport.ts:84-90`, which bsv-rs 0.9's
+/// `AuthFetch` and the reference's express middleware also sign and read): a
+/// `multipart/form-data` content type whole, its boundary and parameters
+/// included, any other content type by its media type alone; then, only for a
+/// multipart content type with parameters, the same headers with its media
+/// type alone, as a client that signs every content type by its media type
+/// writes them. A door verifies the message's signature against each form in
+/// turn. Reading both opens nothing: each form is a function of this
+/// request's own header, and only the holder of the signing key makes a
+/// signature that verifies against either.
+pub fn signable_request_header_forms<I, K, V>(headers: I) -> Vec<Vec<(String, String)>>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let headers: Vec<(String, String)> = headers
+        .into_iter()
+        .map(|(key, value)| (key.as_ref().to_string(), value.as_ref().to_string()))
+        .collect();
+    let media_type_alone =
+        signable_request_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let multipart_whole = headers.iter().find_map(|(key, value)| {
+        let media_type = value.split(';').next().unwrap_or(value).trim();
+        (key.eq_ignore_ascii_case("content-type")
+            && media_type.eq_ignore_ascii_case("multipart/form-data")
+            && media_type != value)
+            .then(|| value.clone())
+    });
+    match multipart_whole {
+        None => vec![media_type_alone],
+        Some(whole) => {
+            let reference = media_type_alone
+                .iter()
+                .map(|(key, value)| match key.as_str() {
+                    "content-type" => (key.clone(), whole.clone()),
+                    _ => (key.clone(), value.clone()),
+                })
+                .collect();
+            vec![reference, media_type_alone]
+        }
+    }
+}
+
 /// The response headers a BRC-104 general message signs, from the headers a
 /// host means to send, matching the reference `SimplifiedFetchTransport`:
 ///
@@ -537,6 +584,47 @@ mod tests {
     // ===========================================
     // Signable header filters
     // ===========================================
+
+    #[test]
+    fn a_multipart_content_type_is_read_whole_and_by_its_media_type() {
+        let headers =
+            |content_type: &'static str| [("Content-Type", content_type), ("x-bsv-a", "1")];
+        let form = |content_type: &str| {
+            vec![
+                ("content-type".to_string(), content_type.to_string()),
+                ("x-bsv-a".to_string(), "1".to_string()),
+            ]
+        };
+        assert_eq!(
+            signable_request_header_forms(headers("multipart/form-data; boundary=XyZ")),
+            vec![
+                form("multipart/form-data; boundary=XyZ"),
+                form("multipart/form-data")
+            ]
+        );
+        assert_eq!(
+            signable_request_header_forms(headers("Multipart/Form-Data ;boundary=\"q\"")),
+            vec![
+                form("Multipart/Form-Data ;boundary=\"q\""),
+                form("Multipart/Form-Data")
+            ]
+        );
+        for one in [
+            "multipart/form-data",
+            "application/json; charset=utf-8",
+            "text/plain",
+        ] {
+            assert_eq!(
+                signable_request_header_forms(headers(one)),
+                vec![signable_request_headers(headers(one))],
+                "{one}"
+            );
+        }
+        assert_eq!(
+            signable_request_header_forms([("x-bsv-a", "1")]),
+            vec![vec![("x-bsv-a".to_string(), "1".to_string())]]
+        );
+    }
 
     #[test]
     fn test_signable_request_headers_filter_sort_and_strip_content_type() {
