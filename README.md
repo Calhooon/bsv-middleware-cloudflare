@@ -46,7 +46,7 @@ Error codes, HTTP statuses, and all `x-bsv-auth-*` / `x-bsv-payment-*` header na
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.7.9"
+bsv-middleware-cloudflare = "0.7.10"
 # Runtime-free hosts:
 bsv-middleware-core = "0.4.8"
 ```
@@ -516,7 +516,7 @@ and a write at one edge reaches the others after about 60 seconds.
 A DO auth backend does not change the payment backend; select D1 separately.
 
 ```toml
-bsv-middleware-cloudflare = { version = "0.7.9", features = ["d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.7.10", features = ["d1-claims"] }
 ```
 
 ## Session storage backends
