@@ -233,3 +233,18 @@ fn the_session_binding_carries_the_three_fields() {
     assert_eq!(SessionBinding::from(&stored), expected);
     assert_eq!(SessionBinding::from(&session), expected);
 }
+
+/// An adapter release names its core exactly: a caret requirement lets a
+/// fresh resolution take a later core, on another line of bsv-rs.
+#[test]
+fn the_adapter_names_its_core_exactly() {
+    let manifest = include_str!("../Cargo.toml");
+    let core_lines: Vec<&str> = manifest
+        .lines()
+        .filter(|line| line.starts_with("bsv-middleware-core = "))
+        .collect();
+    assert_eq!(core_lines.len(), 2, "{core_lines:?}");
+    for line in core_lines {
+        assert!(line.contains("version = \"=0.5.0\""), "{line}");
+    }
+}

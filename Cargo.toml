@@ -18,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # The runtime-free rules this crate adapts to Workers (same repository, `core/`).
-bsv-middleware-core = { version = "0.5.0", path = "core" }
+bsv-middleware-core = { version = "=0.5.0", path = "core" }
 
 # Cloudflare Workers
 worker = "0.8"
@@ -62,7 +62,7 @@ all-features = true
 
 [dev-dependencies]
 # The single-use stores' conformance kit, for this crate's own stores.
-bsv-middleware-core = { version = "0.5.0", path = "core", features = ["conformance"] }
+bsv-middleware-core = { version = "=0.5.0", path = "core", features = ["conformance"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 
