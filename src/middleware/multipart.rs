@@ -205,7 +205,8 @@ fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPay
 /// What a paid request's multipart body holds for the payment door.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MultipartRead {
-    /// No part is named `x-bsv-payment`: the multipart is the request's own.
+    /// No part is named `x-bsv-payment` (or the form has no part): the
+    /// multipart is the request's own.
     NoPayment,
     /// The payment part's JSON, and the request's own payload: the part
     /// `body` and its content type (empty and none when there is no such
@@ -234,6 +235,11 @@ pub(crate) fn read_multipart_payment(
     let Some(boundary) = extract_boundary(content_type).filter(|b| !b.is_empty()) else {
         return MultipartRead::Malformed;
     };
+    // A form with no part at all carries no payment, as the reference's
+    // door reads it (`multipartPayment.ts:130`).
+    if body == format!("--{boundary}--\r\n").as_bytes() {
+        return MultipartRead::NoPayment;
+    }
     let Ok(parts) = multipart_parts(body, &boundary) else {
         return MultipartRead::Malformed;
     };

@@ -295,7 +295,24 @@ returned, and hand the handler the returned `PaymentRequestBody` (the part `body
 content type for a payment sent in a multipart body, the request's body as it came
 otherwise). Its 402 names `header,multipart`. The entry points given the request alone
 read the `x-bsv-payment` header and name `header`: each 402 names only the transports its
-door reads.
+door reads. The payment part is the one named `x-bsv-payment` (the reference's
+`multipartPayment.ts`), read under the door's figure; the part `body` is handed on intact;
+the whole content type as the reference's client signs it and the media type alone are both
+verified. A multipart request with no part named `x-bsv-payment` (a form with no part at all
+included) is no payment, as the reference's door reads it: the 402 challenge.
+
+The largest payment a payer can make through this door, by transport:
+- In a multipart body: `DEFAULT_PAYMENT_BYTES_LIMIT`, 614,400 bytes of transaction (its
+  base64 and 4,096 bytes for the JSON's other members in the part): the door's figure. The
+  request's body as a whole is bound by the auth layer (`BodyBounds`, 8 MiB by default) and by
+  the zone's Cloudflare plan (100 MB on Free and Pro).
+- In the `x-bsv-payment` header: under 96,000 bytes of transaction. Cloudflare takes at most
+  128 KB of request headers in total ("Request header size | 128 KB (total)",
+  https://developers.cloudflare.com/workers/platform/limits/), the payment travels as base64
+  (4 characters for 3 bytes: 128,000 × 3 / 4 = 96,000) inside JSON, and the request's other
+  headers (the BRC-104 auth headers among them) share the same 128 KB.
+
+So a payment larger than about 90 KB goes by multipart, which is why the door reads it.
 
 After authentication, use `split_multipart_payment(&req, body)` and feed
 `payment.transaction()` to the source verifier with `payment.prefix()` and

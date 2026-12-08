@@ -259,7 +259,8 @@ pub struct PaymentRequestBody {
 /// refused with 400 `ERR_MALFORMED_PAYMENT` before anything is claimed; a
 /// payment part longer than the door reads is not judged (413
 /// `ERR_PAYMENT_SIZE`). A multipart body with no part named `x-bsv-payment`
-/// is the request's own. The [`PaymentRequestBody`] returned beside the
+/// (a form with no part at all included) is the request's own, and no
+/// payment: the 402 challenge, as the reference's door reads it. The [`PaymentRequestBody`] returned beside the
 /// result is what the host's handler reads in place of the request's body.
 pub async fn process_payment_with_storage_and_body<F, S>(
     req: &Request,
@@ -3685,6 +3686,31 @@ mod tests {
                 matches!(decision, PaymentDecision::Challenge { .. }),
                 "{decision:?}"
             );
+        }
+
+        /// A multipart request with no payment part is no payment, as the
+        /// reference's door reads it (`multipartPayment.ts:117-147`,
+        /// `MissingMultipartPayment`; `index.ts:266`): the 402 challenge,
+        /// the body as it came, also for a form with no part at all.
+        #[tokio::test]
+        async fn a_multipart_request_with_no_payment_part_gets_the_402() {
+            let boundary = "----BsvPayment00112233445566778899aabbccddeeff";
+            let content_type = format!("multipart/form-data; boundary={boundary}");
+            for body in [
+                format!("--{boundary}--\r\n").into_bytes(),
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n--{boundary}--\r\n").into_bytes(),
+            ] {
+                let (input, request) =
+                    read_payment_input(Some(content_type.clone()), None, body.clone());
+                assert_eq!(request.body, body);
+                let calls = AtomicUsize::new(0);
+                let decision = decide_input(input, &TestPrefixes::default(), &calls).await;
+                assert!(
+                    matches!(decision, PaymentDecision::Challenge { .. }),
+                    "{decision:?}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
         }
 
         /// One payment source: a payment both in the header and in a part is
