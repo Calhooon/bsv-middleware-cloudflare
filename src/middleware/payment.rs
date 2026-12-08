@@ -153,7 +153,17 @@ pub enum PaymentResult {
 ///    with **no expiry** (the HMAC itself never expires); a reused prefix is
 ///    rejected with `400 ERR_INVALID_DERIVATION_PREFIX` before touching the
 ///    wallet.
-/// 3. **The paying output is read.** Like the reference (2.1.9's
+/// 3. **Atomic BEEF only.** As the reference's `parseAtomicPayment`
+///    (`index.ts:105-126`), the payment is taken only as Atomic BEEF: a
+///    transaction with no Atomic prefix is refused with 400
+///    `ERR_INVALID_PAYMENT`, its description saying what to send, before
+///    the prefix is claimed or the wallet called. The wallet is handed the
+///    transaction the prefix names and its own dependency closure alone,
+///    written by bsv-rs's `Beef::to_binary_atomic`, and
+///    [`PaymentContext::tx`] is that Atomic BEEF in base64. The verifier a
+///    host calls itself ([`verify_brc29_payment`](crate::payment_verify::verify_brc29_payment),
+///    [`verify_payment_output`]) also reads a BEEF with no prefix.
+/// 4. **The paying output is read.** Like the reference (2.1.9's
 ///    `parseAtomicPayment` reads output 0's satoshis and refuses below the
 ///    price), output 0 is read and compared with the price before
 ///    internalizing; unlike it, the output must also be locked to the
@@ -551,7 +561,7 @@ enum PaymentDecision {
     /// called ([`PaymentResult::Failed`]). The client corrects the payment
     /// and retries under the same prefix.
     NotCovered { description: String },
-    /// The payment transaction cannot be read, has no output 0, carries a
+    /// The payment is not an Atomic BEEF, or its transaction cannot be read, has no output 0, carries a
     /// proof that contradicts a block header, or cannot be verified for a
     /// reason that is the payer's (invalid BEEF bytes, a refused spend, no
     /// proof) → 400 `ERR_INVALID_PAYMENT`, the quote kept; the prefix is not
@@ -575,18 +585,6 @@ enum PaymentDecision {
     /// challenge, the prefix not consumed, the wallet not called
     /// ([`PaymentResult::Failed`]).
     SizeNotJudged { size: Option<u64>, budget: u64 },
-    /// A payment BEEF with no Atomic prefix whose transaction written last
-    /// is spent by an unproven entry of the same BEEF → 400
-    /// `ERR_SUBJECT_NOT_LAST`, the door's own answer (`last`, `spentBy`), the
-    /// quote kept: no fresh challenge, the prefix not consumed, the wallet
-    /// not called ([`PaymentResult::Failed`]).
-    SubjectNotLast { last: String, spent_by: String },
-    /// A payment BEEF with no Atomic prefix for which the reader cannot
-    /// tell whether another entry spends the transaction written last → 400
-    /// `ERR_SUBJECT_NOT_DETERMINED`, the door's own answer (`last`,
-    /// `reason`), the quote kept: no fresh challenge, the prefix not
-    /// consumed, the wallet not called ([`PaymentResult::Failed`]).
-    SubjectNotDetermined { last: String, reason: String },
     /// Wallet accepted → [`PaymentResult::Verified`]; `satoshis_paid` is
     /// read from the paying output.
     Verified { satoshis_paid: u64, tx: String },
@@ -610,12 +608,6 @@ enum OutputJudgement {
     HeaderServiceUnavailable { description: String },
     /// 413 `ERR_PAYMENT_SIZE`, not judged, the quote kept; the prefix is kept.
     SizeNotJudged { size: Option<u64>, budget: u64 },
-    /// 400 `ERR_SUBJECT_NOT_LAST`, the door's own answer, the quote kept;
-    /// the prefix is kept.
-    SubjectNotLast { last: String, spent_by: String },
-    /// 400 `ERR_SUBJECT_NOT_DETERMINED`, the door's own answer, the quote
-    /// kept; the prefix is kept.
-    SubjectNotDetermined { last: String, reason: String },
 }
 
 /// The wire pair for a root the header service could not check: a 503, the
@@ -633,8 +625,6 @@ const HEADER_SERVICE_UNAVAILABLE: (u16, &str) = (503, "ERR_HEADER_SERVICE_UNAVAI
 /// | `NoHeaderService` | 500: the server's own fault |
 /// | `RootMismatch` | 400: a proof that contradicts a block header is a fraud signal, refused |
 /// | `Unverifiable`, `reason.is_server_side()` | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: refused, fail-closed (0.4.0); the client retries the same payment later |
-/// | `Unverifiable`, `SubjectNotLast` | 400 `ERR_SUBJECT_NOT_LAST`, the door's own answer, the quote kept: with no Atomic prefix the payment is the transaction written last, which no unproven entry of the BEEF may spend |
-/// | `Unverifiable`, `SubjectNotDetermined` | 400 `ERR_SUBJECT_NOT_DETERMINED`, the door's own answer, the quote kept: with no Atomic prefix the reader cannot tell whether another entry spends the transaction written last |
 /// | `Unverifiable`, the payer's reason | 400, the quote kept: unreadable bytes, no such output, a sender key that does not derive, invalid BEEF, a refused spend, no proof (0.5.0; the no-root ruling of 2026-10-09) |
 /// | a `PaymentFault` | 500: the server's own key does not derive (0.5.0; a payer's bytes are never a fault) |
 ///
@@ -666,13 +656,6 @@ fn judge_paying_output(
         Ok(PaymentVerdict::Unverifiable {
             reason: bsv_middleware_core::UnverifiableReason::SizeNotJudged { size, budget },
         }) => OutputJudgement::SizeNotJudged { size, budget },
-        // The door's own answer: the payment is the transaction written last.
-        Ok(PaymentVerdict::Unverifiable {
-            reason: bsv_middleware_core::UnverifiableReason::SubjectNotLast { last, spent_by },
-        }) => OutputJudgement::SubjectNotLast { last, spent_by },
-        Ok(PaymentVerdict::Unverifiable {
-            reason: bsv_middleware_core::UnverifiableReason::SubjectNotDetermined { last, reason },
-        }) => OutputJudgement::SubjectNotDetermined { last, reason },
         Ok(verdict @ PaymentVerdict::Unverifiable { .. })
             if verdict.is_server_side_unverifiable() =>
         {
@@ -797,7 +780,7 @@ where
     // Payment provided - parse and verify
     // Step 5: Parse payment JSON
     // Express: `paymentData = JSON.parse(String(bsvPaymentHeader))`
-    let payment: BsvPayment = match serde_json::from_str(&payment_json) {
+    let mut payment: BsvPayment = match serde_json::from_str(&payment_json) {
         Ok(p) => p,
         // Express catches parse error and returns ERR_MALFORMED_PAYMENT
         Err(_) => return Ok(PaymentDecision::MalformedHeader),
@@ -835,6 +818,18 @@ where
         AuthCloudflareError::MalformedPayment("Invalid base64 transaction data".to_string())
     })?;
 
+    // The reference's `parseAtomicPayment` (`index.ts:105-126`): the payment
+    // is taken only as Atomic BEEF, and what is read and handed to the
+    // wallet from here on is its declared transaction and that
+    // transaction's own dependency closure, as the key library writes it.
+    let Some(tx_bytes) = atomic_payment(&tx_bytes) else {
+        return Ok(PaymentDecision::InvalidPayment {
+            description: NOT_ATOMIC.to_string(),
+        });
+    };
+    // The paid request's record names the transaction as handed on.
+    payment.transaction = bsv_sdk::primitives::to_base64(&tx_bytes);
+
     // Step 6a: read the output that will be internalized and compare it
     // with the price before anyone is asked to record it. The storage
     // server checks neither the amount nor the script, so this is the only
@@ -867,23 +862,11 @@ where
         OutputJudgement::SizeNotJudged { size, budget } => {
             return Ok(size_not_judged(size, budget, &auth_context.identity_key))
         }
-        OutputJudgement::SubjectNotLast { last, spent_by } => {
-            return Ok(PaymentDecision::SubjectNotLast { last, spent_by })
-        }
-        OutputJudgement::SubjectNotDetermined { last, reason } => {
-            return Ok(PaymentDecision::SubjectNotDetermined { last, reason })
-        }
     };
 
     // M14: bind the subject before any wallet call. No expiry; faults fail closed.
     let txid = match payment_subject_txid(&tx_bytes) {
         Ok(txid) => txid,
-        Err(bsv_middleware_core::UnverifiableReason::SubjectNotLast { last, spent_by }) => {
-            return Ok(PaymentDecision::SubjectNotLast { last, spent_by })
-        }
-        Err(bsv_middleware_core::UnverifiableReason::SubjectNotDetermined { last, reason }) => {
-            return Ok(PaymentDecision::SubjectNotDetermined { last, reason })
-        }
         Err(reason) => {
             return Ok(PaymentDecision::InvalidPayment {
                 description: reason.to_string(),
@@ -959,6 +942,25 @@ where
     }
 }
 
+/// The payment as this door reads it and hands it to the wallet: the
+/// transaction an Atomic BEEF declares and its own dependency closure alone,
+/// written by the key library (`Beef::to_binary_atomic`), as the reference's
+/// `parseAtomicPayment` writes it (`toBinaryAtomic`). `None` for bytes with no
+/// Atomic prefix, and for bytes the library does not read or write as one;
+/// the read carries the output check's parse budget.
+fn atomic_payment(tx_bytes: &[u8]) -> Option<Vec<u8>> {
+    use bsv_sdk::transaction::{Beef, BeefParseBudget};
+    let mut beef = Beef::from_binary_with_parse_budget(
+        tx_bytes,
+        &BeefParseBudget::per_element_overhead_multiple(
+            bsv_middleware_core::PAYMENT_PARSE_OVERHEAD_MULTIPLE,
+        ),
+    )
+    .ok()?;
+    let subject = beef.atomic_txid?;
+    beef.to_binary_atomic(subject).ok()
+}
+
 /// The bytes a base64 text decodes to, from its length and padding alone.
 fn base64_decoded_len(encoded: &str) -> usize {
     let len = encoded.len();
@@ -992,24 +994,6 @@ fn size_decline_body(size: Option<u64>, budget: u64) -> serde_json::Value {
         &bsv_middleware_core::UnverifiableReason::SizeNotJudged { size, budget },
     )
     .expect("a size decline has its body")
-}
-
-/// The 400 body of the door's own answer when the reader cannot tell
-/// whether another entry spends the transaction written last.
-fn subject_not_determined_body(last: String, reason: String) -> serde_json::Value {
-    crate::payment_verify::subject_not_determined_json(
-        &bsv_middleware_core::UnverifiableReason::SubjectNotDetermined { last, reason },
-    )
-    .expect("the body of the reason it is built from")
-}
-
-/// The 400 body of the door's own answer at this door: the adapter's one
-/// shape.
-fn subject_not_last_body(last: String, spent_by: String) -> serde_json::Value {
-    crate::payment_verify::subject_not_last_json(
-        &bsv_middleware_core::UnverifiableReason::SubjectNotLast { last, spent_by },
-    )
-    .expect("the door's own answer has its body")
 }
 
 /// Renders a [`PaymentDecision`] into the [`PaymentResult`] (and its HTTP
@@ -1116,18 +1100,6 @@ fn decision_into_result(
             let response = Response::from_json(&size_decline_body(size, budget))
                 .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
                 .with_status(413);
-            Ok(PaymentResult::Failed(add_cors_headers(response)))
-        }
-        PaymentDecision::SubjectNotLast { last, spent_by } => {
-            let response = Response::from_json(&subject_not_last_body(last, spent_by))
-                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-                .with_status(400);
-            Ok(PaymentResult::Failed(add_cors_headers(response)))
-        }
-        PaymentDecision::SubjectNotDetermined { last, reason } => {
-            let response = Response::from_json(&subject_not_determined_body(last, reason))
-                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-                .with_status(400);
             Ok(PaymentResult::Failed(add_cors_headers(response)))
         }
         PaymentDecision::Verified { satoshis_paid, tx } => {
@@ -1243,12 +1215,6 @@ fn decision_into_result_signed(
         PaymentDecision::SizeNotJudged { size, budget } => Ok(PaymentResult::Failed(
             sign_json_response(&size_decline_body(size, budget), 413, &[], session)?,
         )),
-        PaymentDecision::SubjectNotLast { last, spent_by } => Ok(PaymentResult::Failed(
-            sign_json_response(&subject_not_last_body(last, spent_by), 400, &[], session)?,
-        )),
-        PaymentDecision::SubjectNotDetermined { last, reason } => Ok(PaymentResult::Failed(
-            sign_json_response(&subject_not_determined_body(last, reason), 400, &[], session)?,
-        )),
         PaymentDecision::Verified { satoshis_paid, tx } => {
             Ok(PaymentResult::Verified(PaymentContext {
                 satoshis_paid,
@@ -1296,6 +1262,9 @@ fn not_covered_description(detail: &str) -> String {
 const INVALID_PREFIX: &str = "The X-BSV-Payment-Derivation-Prefix header is not valid: ask for a new challenge by sending the request again without a payment; a payment already sent is the host's to settle or return.";
 
 /// The description of a multipart payment refused as malformed.
+/// The description of a payment that is not an Atomic BEEF: what to send.
+const NOT_ATOMIC: &str = "The payment transaction is not an Atomic BEEF: send the payment as Atomic BEEF (BRC-95), the form a BRC-100 wallet's createAction returns.";
+
 const MALFORMED_MULTIPART: &str = "The multipart payment is malformed: send one payment, either in the X-BSV-Payment header or as the multipart part x-bsv-payment beside the part body.";
 
 /// [`challenge_headers`] as owned pairs — the shape [`sign_json_response`]
@@ -2830,12 +2799,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn with_no_prefix_a_last_transaction_another_entry_spends_is_400_err_subject_not_last(
-        ) {
+        async fn with_no_prefix_a_last_transaction_another_entry_spends_is_not_atomic_400() {
             // The parent pays the price to the server's key at 0 and OP_TRUE
-            // at 1, proven; the child, written first, spends output 1. The
-            // door judges the transaction written last, which the child
-            // spends: its own answer before any claim or wallet call.
+            // at 1, proven; the child, written first, spends output 1. With
+            // no Atomic prefix the door refuses it before any claim or
+            // wallet call, whatever the transaction written last answers.
             use bsv_sdk::primitives::{sha256d, to_var_int};
             let store = TestPrefixes::default();
             let prefix = issued_prefix().await;
@@ -2888,35 +2856,21 @@ mod tests {
             )
             .await
             .unwrap();
-            let (last, spent_by) = (parent.id(), child.id());
             assert_eq!(
                 decision,
-                PaymentDecision::SubjectNotLast {
-                    last: last.clone(),
-                    spent_by: spent_by.clone()
+                PaymentDecision::InvalidPayment {
+                    description: NOT_ATOMIC.to_string()
                 }
             );
             assert!(!store.is_consumed(&prefix));
-            assert_eq!(
-                subject_not_last_body(last.clone(), spent_by.clone()),
-                serde_json::json!({
-                    "status": "error",
-                    "code": "ERR_SUBJECT_NOT_LAST",
-                    "description": format!("This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before it, spends it."),
-                    "last": last,
-                    "spentBy": spent_by,
-                })
-            );
         }
 
         #[tokio::test]
-        async fn with_no_prefix_a_last_transaction_also_written_before_it_is_400_err_subject_not_determined(
-        ) {
+        async fn with_no_prefix_a_last_transaction_also_written_before_it_is_not_atomic_400() {
             // P, proven, pays OP_TRUE; T spends it and pays the price to the
             // server's key at 0 and OP_TRUE at 1; E spends T:1; T is written
-            // again last. The reader cannot tell whether an entry spends the
-            // transaction written last: the door's own answer before any
-            // claim or wallet call.
+            // again last. With no Atomic prefix the door refuses it before
+            // any claim or wallet call.
             use bsv_sdk::primitives::{sha256d, to_var_int};
             let store = TestPrefixes::default();
             let prefix = issued_prefix().await;
@@ -2973,25 +2927,112 @@ mod tests {
             )
             .await
             .unwrap();
-            let last = t.id();
             assert_eq!(
                 decision,
-                PaymentDecision::SubjectNotDetermined {
-                    last: last.clone(),
-                    reason: "RepeatedLastEntry".into()
+                PaymentDecision::InvalidPayment {
+                    description: NOT_ATOMIC.to_string()
+                }
+            );
+            assert!(!store.is_consumed(&prefix));
+        }
+
+        /// The paying transaction of [`crafted_payment_b64`] and its parent,
+        /// as a plain BEEF (no Atomic prefix).
+        fn plain_paying_beef(prefix: &str) -> Vec<u8> {
+            let atomic = from_base64(&exact_payment_b64(prefix)).unwrap();
+            let mut beef = bsv_sdk::transaction::Beef::from_binary(&atomic).unwrap();
+            beef.atomic_txid = None;
+            beef.to_binary().unwrap()
+        }
+
+        fn header_with_transaction(prefix: &str, transaction: &[u8]) -> Option<String> {
+            Some(
+                serde_json::json!({
+                    "derivationPrefix": prefix,
+                    "derivationSuffix": SUFFIX,
+                    "transaction": to_base64(transaction),
+                })
+                .to_string(),
+            )
+        }
+
+        /// The door takes a payment only as Atomic BEEF: a BEEF with no
+        /// Atomic prefix is 400 `ERR_INVALID_PAYMENT`, its words saying what
+        /// to send, before the prefix is claimed or the wallet called;
+        /// whatever the transaction written last would answer.
+        #[tokio::test]
+        async fn a_payment_with_no_atomic_prefix_is_400_err_invalid_payment_before_the_prefix_and_the_wallet(
+        ) {
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let decision = decide_payment(
+                &auth(),
+                || PRICE,
+                header_with_transaction(&prefix, &plain_paying_beef(&prefix)),
+                TEST_KEY_HEX,
+                &store,
+                wallet_unreachable,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                decision,
+                PaymentDecision::InvalidPayment {
+                    description: NOT_ATOMIC.to_string()
                 }
             );
             assert!(!store.is_consumed(&prefix));
             assert_eq!(
-                subject_not_determined_body(last.clone(), "RepeatedLastEntry".into()),
-                serde_json::json!({
-                    "status": "error",
-                    "code": "ERR_SUBJECT_NOT_DETERMINED",
-                    "description": format!("This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: {last}, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix."),
-                    "last": last,
-                    "reason": "RepeatedLastEntry",
-                })
+                NOT_ATOMIC,
+                "The payment transaction is not an Atomic BEEF: send the payment as Atomic BEEF (BRC-95), the form a BRC-100 wallet's createAction returns."
             );
+        }
+
+        /// As the reference does, the wallet is handed the declared payment
+        /// and its own dependency closure alone, written by the key library
+        /// (`Beef::to_binary_atomic`), not what else the bundle carried.
+        #[tokio::test]
+        async fn the_wallet_is_handed_the_declared_payment_and_its_closure_alone() {
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let atomic = from_base64(&exact_payment_b64(&prefix)).unwrap();
+            let mut beef = bsv_sdk::transaction::Beef::from_binary(&atomic).unwrap();
+            let subject = beef.atomic_txid.expect("an Atomic BEEF");
+            let mut unrelated = Transaction::new();
+            unrelated
+                .add_output(TransactionOutput::new(
+                    1,
+                    LockingScript::from_binary(&[0x51]).unwrap(),
+                ))
+                .unwrap();
+            beef.merge_transaction(unrelated);
+            beef.atomic_txid = None;
+            let mut sent = atomic[..36].to_vec();
+            sent.extend(beef.to_binary().unwrap());
+            let mut read = bsv_sdk::transaction::Beef::from_binary(&sent).unwrap();
+            assert_eq!(read.atomic_txid, Some(subject));
+            assert_eq!(read.txs().len(), 3, "the bundle carries an unrelated entry");
+            let closure = read.to_binary_atomic(subject).unwrap();
+            assert_ne!(closure, sent);
+            let handed = std::cell::RefCell::new(Vec::new());
+            let decision = decide_payment(
+                &auth(),
+                || PRICE,
+                header_with_transaction(&prefix, &sent),
+                TEST_KEY_HEX,
+                &store,
+                |_p: String, _s: String, tx: Vec<u8>| {
+                    *handed.borrow_mut() = tx;
+                    async { Ok(serde_json::json!({ "accepted": true })) }
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(decision, PaymentDecision::Verified { .. }),
+                "{decision:?}"
+            );
+            assert_eq!(*handed.borrow(), closure);
         }
 
         fn satoshis_paid(decision: PaymentDecision) -> u64 {

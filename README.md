@@ -111,13 +111,22 @@ payment's part only.
 
 The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's. An ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
 
-A payment BEEF with no Atomic prefix is judged by the transaction written last, which no unproven entry of the BEEF
+The stock payment door (`process_payment_with_storage` and its twins) takes a payment only as Atomic BEEF (BRC-95), as
+the reference's door does (`parseAtomicPayment`, bsv-blockchain/ts-stack 57c5f13,
+`packages/middleware/payment-express-middleware/src/index.ts:105-126`): a payment with no Atomic prefix is 400
+`ERR_INVALID_PAYMENT` ("The payment transaction is not an Atomic BEEF: send the payment as Atomic BEEF (BRC-95), the
+form a BRC-100 wallet's createAction returns."), before the prefix is claimed or the wallet called. The door hands the
+wallet the transaction the prefix names and its own dependency closure alone, as bsv-rs's `Beef::to_binary_atomic`
+writes it, not what else the bundle carried.
+
+The verifier a host calls itself (`verify_brc29_payment` and its stream and source forms, `verify_brc29_payment_output`,
+the core's `verify_payment_output` and `payment_subject_txid`) also reads a BEEF with no Atomic prefix. There a payment
+BEEF with no Atomic prefix is judged by the transaction written last, which no unproven entry of the BEEF
 may spend (no input of such an entry names it). The door reads bsv-rs's own answer on it (`last_entry_spend`, one
 answer at the end of the stream with no state that grows with the BEEF, and the same question of the one parse at the
 output check); an entry proven by a BUMP is a mined transaction whose root the door holds to a header and is not
 counted. When an unproven entry spends it, the door's own answer is the core's
-`UnverifiableReason::SubjectNotLast { last, spent_by }`: the stock payment door answers 400 `ERR_SUBJECT_NOT_LAST`
-before the prefix is claimed or the wallet called, the quote kept, and `response_class()` answers it
+`UnverifiableReason::SubjectNotLast { last, spent_by }`: `response_class()` answers it
 (400, `ERR_SUBJECT_NOT_LAST`) with the body of `PaymentVerifyError::subject_not_last_body()`:
 
 ```json
@@ -126,12 +135,10 @@ before the prefix is claimed or the wallet called, the quote kept, and `response
 
 Where the reader cannot tell whether an entry spends the transaction written last (at these doors, a transaction
 written last whose txid is also written earlier in the BEEF), the door never accepts: its answer is the core's
-`UnverifiableReason::SubjectNotDetermined { last, reason }`, 400 `ERR_SUBJECT_NOT_DETERMINED` at the stock door and in
-`response_class()`, the quote kept:
-
-```json
-{"status":"error","code":"ERR_SUBJECT_NOT_DETERMINED","description":"This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: {last}, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix.","last":"{last}","reason":"RepeatedLastEntry"}
-```
+`UnverifiableReason::SubjectNotDetermined { last, reason }`, 400 `ERR_SUBJECT_NOT_DETERMINED` in
+`response_class()`, the quote kept; its description is the reason's text: "This door judges the transaction written last
+and cannot tell whether another entry of this BEEF spends it: {last}, written last, is also written before it. Write
+each transaction once with the payment last, or name the payment with an Atomic prefix."
 
 A BEEF with an Atomic prefix is judged by the transaction the prefix names.
 

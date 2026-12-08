@@ -499,8 +499,7 @@ impl PaymentVerifyError {
 
 /// The 400 body of the door's own answer to a BEEF with no Atomic prefix
 /// whose transaction written last an unproven entry spends (`None` for every
-/// other reason), one shape at every door, the middleware's header door
-/// included.
+/// other reason), the verifier's one shape.
 pub(crate) fn subject_not_last_json(reason: &UnverifiableReason) -> Option<serde_json::Value> {
     let UnverifiableReason::SubjectNotLast { last, spent_by } = reason else {
         return None;
@@ -511,25 +510,6 @@ pub(crate) fn subject_not_last_json(reason: &UnverifiableReason) -> Option<serde
         "description": reason.to_string(),
         "last": last,
         "spentBy": spent_by,
-    }))
-}
-
-/// The 400 body of the door's own answer to a BEEF with no Atomic prefix
-/// for which the reader cannot tell whether another entry spends the
-/// transaction written last (`None` for every other reason): `status`,
-/// `code`, `description`, `last` and `reason`.
-pub(crate) fn subject_not_determined_json(
-    reason: &UnverifiableReason,
-) -> Option<serde_json::Value> {
-    let UnverifiableReason::SubjectNotDetermined { last, reason: why } = reason else {
-        return None;
-    };
-    Some(serde_json::json!({
-        "status": "error",
-        "code": ERR_SUBJECT_NOT_DETERMINED,
-        "description": reason.to_string(),
-        "last": last,
-        "reason": why,
     }))
 }
 
@@ -2481,18 +2461,8 @@ mod tests {
         assert_eq!(error.response_class(), (400, ERR_SUBJECT_NOT_DETERMINED));
         assert_eq!(error.subject_not_last_body(), None);
         assert_eq!(
-            subject_not_determined_json(&reason).unwrap(),
-            serde_json::json!({
-                "status": "error",
-                "code": "ERR_SUBJECT_NOT_DETERMINED",
-                "description": "This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: ab, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix.",
-                "last": "ab",
-                "reason": "RepeatedLastEntry",
-            })
-        );
-        assert_eq!(
-            subject_not_determined_json(&UnverifiableReason::NoTransaction),
-            None
+            reason.to_string(),
+            "This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: ab, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix."
         );
     }
 
