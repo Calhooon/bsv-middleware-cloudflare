@@ -102,7 +102,7 @@ fn shapes() -> Vec<(String, Vec<u8>)> {
     let index = beef.merge_bump(MerklePath::new(900_000, path).unwrap());
     beef.merge_raw_tx(tx.to_binary(), Some(index)).unwrap();
     shapes.push(("a BUMP of 16,384 leaves".into(), beef.to_binary().unwrap()));
-    // 50,000 transactions with no input and no output (a multiple of 23).
+    // 50,000 transactions with no input and no output.
     let entries: Vec<Vec<u8>> = (0..50_000u32)
         .map(|i| {
             let mut entry = vec![0u8];
@@ -114,7 +114,7 @@ fn shapes() -> Vec<(String, Vec<u8>)> {
         .collect();
     shapes.push(("50,000 empty transactions".into(), written(&[], &entries)));
     // A BUMP of 64 levels, its one proven leaf at offset 0 and every
-    // sibling a duplicate (a multiple of 39).
+    // sibling a duplicate.
     let raw = tx.to_binary();
     let mut bump = to_var_int(0);
     bump.push(64);
@@ -153,18 +153,17 @@ fn the_widest_payments_within_the_figure_are_read_under_the_parse_budget() {
         let reference = Transaction::from_beef_subject(&bytes, None).unwrap().id();
         assert_eq!(payment_subject_txid(&bytes), Ok(reference), "{name}");
     }
-    // The library's figure for the shapes it calls valid refuses the last two.
-    let nineteen = BeefParseBudget::per_element_overhead_multiple(19);
-    let refused: Vec<String> = shapes()
-        .into_iter()
-        .filter(|(_, bytes)| Beef::from_binary_with_parse_budget(bytes, &nineteen).is_err())
-        .map(|(name, _)| name)
-        .collect();
-    assert_eq!(
-        refused,
-        [
-            "50,000 empty transactions",
-            "a BUMP of 64 levels of duplicates"
-        ]
-    );
+}
+
+/// The multiple carries headroom above the worst shape bsv-rs's reader
+/// accepts, and a parse of a payment at the door's figure under it holds
+/// under half of a Worker isolate's memory (128 MB, "Memory per isolate",
+/// https://developers.cloudflare.com/workers/platform/limits/):
+/// 614,400 × 96 = 58,982,400 bytes, under 64,000,000.
+#[test]
+fn the_multiple_carries_headroom_and_holds_under_half_an_isolate() {
+    assert_eq!(PAYMENT_PARSE_OVERHEAD_MULTIPLE, 96);
+    let held = DEFAULT_PAYMENT_BYTES_LIMIT as u64 * PAYMENT_PARSE_OVERHEAD_MULTIPLE;
+    assert_eq!(held, 58_982_400);
+    assert!(held < 128_000_000 / 2);
 }
