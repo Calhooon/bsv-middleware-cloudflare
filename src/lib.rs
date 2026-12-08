@@ -184,8 +184,9 @@ pub use middleware::multipart::{
 #[allow(deprecated)]
 pub use middleware::payment::{
     add_payment_headers, payment_headers, process_payment_with_storage,
-    process_payment_with_storage_signed, PaymentMiddlewareOptions, PaymentResult,
-    PAYMENT_NONCE_SCOPE,
+    process_payment_with_storage_and_body, process_payment_with_storage_signed,
+    process_payment_with_storage_signed_and_body, PaymentMiddlewareOptions, PaymentRequestBody,
+    PaymentResult, PAYMENT_NONCE_SCOPE,
 };
 pub use middleware::session_lane;
 #[cfg(feature = "d1-claims")]

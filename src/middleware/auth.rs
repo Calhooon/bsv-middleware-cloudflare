@@ -2826,6 +2826,63 @@ mod tests {
         );
     }
 
+    /// A paid `POST` of a multipart body sent by bsv-rs's own `AuthFetch`,
+    /// as its paid retry sends it (the payment in the `x-bsv-payment`
+    /// header, the request's body unchanged): the request as it left the
+    /// client, read back from its signed frame, and read by the payment
+    /// door. The door takes the header's payment and hands the request's
+    /// multipart on byte for byte, its content type whole.
+    #[tokio::test]
+    async fn a_paid_multipart_request_from_bsv_rs_auth_fetch_reaches_the_host_intact() {
+        let content_type = "multipart/form-data; boundary=XyZb0undary";
+        let body = b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n";
+        let payment =
+            r#"{"derivationPrefix":"cA==","derivationSuffix":"cw==","transaction":"AQID"}"#;
+        let door = DoorTransport::default();
+        let factory = door.clone();
+        let client = bsv_sdk::auth::AuthFetch::with_transport_factory(
+            test_wallet(CLIENT_KEY_HEX),
+            None,
+            None,
+            move |_origin: &str| factory.clone(),
+        )
+        .with_response_timeout_ms(300);
+        let options = bsv_sdk::auth::AuthFetchOptions::default()
+            .with_method(Some("POST".into()))
+            .with_headers([
+                ("Content-Type".to_string(), content_type.to_string()),
+                ("x-bsv-payment".to_string(), payment.to_string()),
+            ])
+            .with_body(Some(body.to_vec()));
+        let _ = client.fetch("https://door.test/protected", options).await;
+        let sent = {
+            let state = door.0.lock().unwrap();
+            let message = state.general.clone().expect("the general message");
+            bsv_sdk::auth::transports::HttpRequest::from_payload(
+                message.payload.as_deref().expect("the signed frame"),
+            )
+            .unwrap()
+        };
+        let header = |name: &str| {
+            sent.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(header("x-bsv-payment").as_deref(), Some(payment));
+        let (input, request) = crate::middleware::payment::read_payment_input(
+            header("content-type"),
+            header("x-bsv-payment"),
+            sent.body.clone(),
+        );
+        assert!(
+            matches!(&input, crate::middleware::payment::PaymentInput::Json(json) if json == payment),
+            "{input:?}"
+        );
+        assert_eq!(request.body, body);
+        assert_eq!(request.content_type.as_deref(), Some(content_type));
+    }
+
     #[tokio::test]
     async fn a_multipart_request_signed_by_its_media_type_alone_authenticates() {
         // A client that signs a multipart content type by its media type

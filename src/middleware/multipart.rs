@@ -202,7 +202,87 @@ fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPay
     })
 }
 
+/// What a paid request's multipart body holds for the payment door.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MultipartRead {
+    /// No part is named `x-bsv-payment`: the multipart is the request's own.
+    NoPayment,
+    /// The payment part's JSON, and the request's own payload: the part
+    /// `body` and its content type (empty and none when there is no such
+    /// part).
+    Payment {
+        json: String,
+        body: Vec<u8>,
+        content_type: Option<String>,
+    },
+    /// The payment part is longer than the door reads.
+    TooLong,
+    /// The body is not the two-part form: a part named other than
+    /// `x-bsv-payment` or `body`, a part named twice, or broken framing.
+    Malformed,
+}
+
+/// Reads the two-part form (`x-bsv-payment`, then `body` when the request
+/// has one) of a `multipart/form-data` body whose content type is
+/// `content_type`. The payment part is read only when it is at most `limit`
+/// bytes.
+pub(crate) fn read_multipart_payment(
+    content_type: &str,
+    body: &[u8],
+    limit: usize,
+) -> MultipartRead {
+    let Some(boundary) = extract_boundary(content_type).filter(|b| !b.is_empty()) else {
+        return MultipartRead::Malformed;
+    };
+    let Ok(parts) = multipart_parts(body, &boundary) else {
+        return MultipartRead::Malformed;
+    };
+    if !parts.iter().any(|(name, _, _)| name == "x-bsv-payment") {
+        return MultipartRead::NoPayment;
+    }
+    let mut payment = None;
+    let mut payload = None;
+    for (name, content_type, span) in parts {
+        let target = match name.as_str() {
+            "x-bsv-payment" => &mut payment,
+            "body" => &mut payload,
+            _ => return MultipartRead::Malformed,
+        };
+        if target.replace((content_type, span)).is_some() {
+            return MultipartRead::Malformed;
+        }
+    }
+    let Some((_, span)) = payment else {
+        return MultipartRead::Malformed;
+    };
+    if span.len() > limit {
+        return MultipartRead::TooLong;
+    }
+    let Ok(json) = String::from_utf8(body[span].to_vec()) else {
+        return MultipartRead::Malformed;
+    };
+    let (body, content_type) = match payload {
+        Some((content_type, span)) => (body[span].to_vec(), content_type),
+        None => (Vec::new(), None),
+    };
+    MultipartRead::Payment {
+        json,
+        body,
+        content_type,
+    }
+}
+
 fn multipart_spans(body: &[u8], boundary: &str) -> Result<Vec<(String, std::ops::Range<usize>)>> {
+    Ok(multipart_parts(body, boundary)?
+        .into_iter()
+        .map(|(name, _, span)| (name, span))
+        .collect())
+}
+
+/// Each part's name, content type and span.
+type Parts = Vec<(String, Option<String>, std::ops::Range<usize>)>;
+
+fn multipart_parts(body: &[u8], boundary: &str) -> Result<Parts> {
     let first = format!("--{boundary}\r\n");
     if !body.starts_with(first.as_bytes()) {
         return Err(malformed("initial multipart boundary missing"));
@@ -217,6 +297,7 @@ fn multipart_spans(body: &[u8], boundary: &str) -> Result<Vec<(String, std::ops:
             .map_err(|_| malformed("invalid multipart headers"))?;
         let name =
             extract_part_name(headers).ok_or_else(|| malformed("multipart part name missing"))?;
+        let content_type = extract_part_content_type(headers);
         let start = header_end + 4;
         let mut search = start;
         let next = loop {
@@ -229,7 +310,7 @@ fn multipart_spans(body: &[u8], boundary: &str) -> Result<Vec<(String, std::ops:
             }
             search = next + 1;
         };
-        parts.push((name, start..next));
+        parts.push((name, content_type, start..next));
         let tail = next + marker.len();
         if body.get(tail..tail + 2) == Some(b"--") {
             if !matches!(&body[tail + 2..], b"" | b"\r\n") {

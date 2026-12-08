@@ -217,7 +217,204 @@ where
     F: Fn(&Request) -> u64,
     S: PaymentPrefixStore + ?Sized,
 {
-    process_payment_inner(req, auth_context, options, prefixes).await
+    process_payment_inner(req, auth_context, options, prefixes, Transports::Header).await
+}
+
+/// The request's own payload, as the host's handler is to read it after the
+/// payment door: the request's body and content type as they came, or, for
+/// a payment sent in a multipart body, the part `body` and its content type
+/// (an empty body and none when the request had no body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentRequestBody {
+    /// The payload's bytes.
+    pub body: Vec<u8>,
+    /// The payload's content type, whole.
+    pub content_type: Option<String>,
+}
+
+/// [`process_payment_with_storage`] given the request's body as well (the
+/// bytes the auth entry points hand back), which also reads a payment sent
+/// in a `multipart/form-data` body: the part `x-bsv-payment` carries the
+/// payment JSON and the part `body` the request's own payload with its
+/// content type. Its 402 names the transports `header,multipart`.
+///
+/// One payment source: a payment both in the header and in a part, or a
+/// multipart body that is not that form and carries no payment header, is
+/// refused with 400 `ERR_MALFORMED_PAYMENT` before anything is claimed; a
+/// payment part longer than the door reads is not judged (413
+/// `ERR_PAYMENT_SIZE`). A multipart body with no part named `x-bsv-payment`
+/// is the request's own. The [`PaymentRequestBody`] returned beside the
+/// result is what the host's handler reads in place of the request's body.
+pub async fn process_payment_with_storage_and_body<F, S>(
+    req: &Request,
+    body: Vec<u8>,
+    auth_context: &AuthContext,
+    options: &PaymentMiddlewareOptions<F>,
+    prefixes: &S,
+) -> Result<(PaymentResult, PaymentRequestBody)>
+where
+    F: Fn(&Request) -> u64,
+    S: PaymentPrefixStore + ?Sized,
+{
+    let headers = req.headers();
+    let (input, request) = read_payment_input(
+        headers.get("content-type").ok().flatten(),
+        headers.get(payment_headers::PAYMENT).ok().flatten(),
+        body,
+    );
+    let decision = decide_payment_input(
+        auth_context,
+        || (options.calculate_price)(req),
+        input,
+        &options.server_private_key,
+        prefixes,
+        |derivation_prefix, derivation_suffix, tx_bytes| async move {
+            internalize_payment(
+                options,
+                auth_context,
+                &derivation_prefix,
+                &derivation_suffix,
+                tx_bytes,
+            )
+            .await
+        },
+    )
+    .await?;
+    Ok((
+        decision_into_result(decision, Transports::HeaderAndMultipart)?,
+        request,
+    ))
+}
+
+/// [`process_payment_with_storage_and_body`] with BRC-104-signed responses,
+/// as [`process_payment_with_storage_signed`] signs them.
+pub async fn process_payment_with_storage_signed_and_body<F, S>(
+    req: &Request,
+    body: Vec<u8>,
+    auth_context: &AuthContext,
+    options: &PaymentMiddlewareOptions<F>,
+    prefixes: &S,
+    session: &AuthSession,
+) -> Result<(PaymentResult, PaymentRequestBody)>
+where
+    F: Fn(&Request) -> u64,
+    S: PaymentPrefixStore + ?Sized,
+{
+    let headers = req.headers();
+    let (input, request) = read_payment_input(
+        headers.get("content-type").ok().flatten(),
+        headers.get(payment_headers::PAYMENT).ok().flatten(),
+        body,
+    );
+    let decision = decide_payment_input(
+        auth_context,
+        || (options.calculate_price)(req),
+        input,
+        &options.server_private_key,
+        prefixes,
+        |derivation_prefix, derivation_suffix, tx_bytes| async move {
+            internalize_payment(
+                options,
+                auth_context,
+                &derivation_prefix,
+                &derivation_suffix,
+                tx_bytes,
+            )
+            .await
+        },
+    )
+    .await?;
+    Ok((
+        decision_into_result_signed(decision, session, Transports::HeaderAndMultipart)?,
+        request,
+    ))
+}
+
+/// The transports a 402 names: the ones the entry point that answers it
+/// reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transports {
+    /// The `x-bsv-payment` header alone.
+    Header,
+    /// The header, and a payment part of a `multipart/form-data` body.
+    HeaderAndMultipart,
+}
+
+impl Transports {
+    fn value(self) -> &'static str {
+        match self {
+            Transports::Header => "header",
+            Transports::HeaderAndMultipart => "header,multipart",
+        }
+    }
+}
+
+/// The most of a multipart payment part the door reads: the base64 of
+/// [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT) bytes
+/// and 4,096 bytes for the JSON's other members.
+const PAYMENT_PART_LIMIT: usize = crate::DEFAULT_PAYMENT_BYTES_LIMIT.div_ceil(3) * 4 + 4096;
+
+/// Where the payment door found a request's payment.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PaymentInput {
+    /// No payment: the 402 challenge.
+    Absent,
+    /// The payment JSON, from the header or a multipart part.
+    Json(String),
+    /// A second payment source, or a multipart body that is not the form.
+    Malformed,
+    /// A payment part longer than [`PAYMENT_PART_LIMIT`].
+    TooLong,
+}
+
+impl From<Option<String>> for PaymentInput {
+    fn from(header: Option<String>) -> Self {
+        header.map_or(PaymentInput::Absent, PaymentInput::Json)
+    }
+}
+
+/// Reads a request's payment from its content type, its `x-bsv-payment`
+/// header and its body, and the payload the host's handler reads.
+pub(crate) fn read_payment_input(
+    content_type: Option<String>,
+    header: Option<String>,
+    body: Vec<u8>,
+) -> (PaymentInput, PaymentRequestBody) {
+    use crate::middleware::multipart::{read_multipart_payment, MultipartRead};
+    let multipart = content_type.as_deref().is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("multipart/form-data")
+    });
+    let read = match &content_type {
+        Some(value) if multipart => read_multipart_payment(value, &body, PAYMENT_PART_LIMIT),
+        _ => MultipartRead::NoPayment,
+    };
+    let input = match (read, header) {
+        (
+            MultipartRead::Payment {
+                json,
+                body,
+                content_type,
+            },
+            None,
+        ) => {
+            return (
+                PaymentInput::Json(json),
+                PaymentRequestBody { body, content_type },
+            )
+        }
+        (MultipartRead::Payment { .. } | MultipartRead::TooLong, Some(_)) => {
+            PaymentInput::Malformed
+        }
+        (MultipartRead::TooLong, None) => PaymentInput::TooLong,
+        (MultipartRead::Malformed, None) => PaymentInput::Malformed,
+        (MultipartRead::NoPayment | MultipartRead::Malformed, header) => header.into(),
+    };
+    (input, PaymentRequestBody { body, content_type })
 }
 
 /// [`process_payment_with_storage`] with BRC-104-signed responses.
@@ -258,7 +455,7 @@ where
         },
     )
     .await?;
-    decision_into_result_signed(decision, session)
+    decision_into_result_signed(decision, session, Transports::Header)
 }
 
 /// Shared implementation with mandatory transaction-bound prefix protection.
@@ -273,6 +470,7 @@ async fn process_payment_inner<F, S>(
     auth_context: &AuthContext,
     options: &PaymentMiddlewareOptions<F>,
     prefixes: &S,
+    transports: Transports,
 ) -> Result<PaymentResult>
 where
     F: Fn(&Request) -> u64,
@@ -297,7 +495,7 @@ where
         },
     )
     .await?;
-    decision_into_result(decision)
+    decision_into_result(decision, transports)
 }
 
 /// Pure-data outcome of the payment decision core ([`decide_payment`]).
@@ -322,6 +520,11 @@ enum PaymentDecision {
     /// Header is not valid JSON → 400 `ERR_MALFORMED_PAYMENT`
     /// ([`PaymentResult::Failed`]).
     MalformedHeader,
+    /// A payment both in the header and in a multipart part, or a multipart
+    /// body that is not the two-part form and no header → 400
+    /// `ERR_MALFORMED_PAYMENT`, before anything is claimed
+    /// ([`PaymentResult::Failed`]).
+    MalformedMultipart,
     /// Derivation prefix failed HMAC verification → 400
     /// `ERR_INVALID_DERIVATION_PREFIX` ([`PaymentResult::Failed`]).
     InvalidPrefix,
@@ -521,6 +724,33 @@ where
     I: FnOnce(String, String, Vec<u8>) -> Fut,
     Fut: core::future::Future<Output = Result<serde_json::Value>>,
 {
+    decide_payment_input(
+        auth_context,
+        calculate_price,
+        payment_header.into(),
+        server_private_key,
+        prefixes,
+        internalize,
+    )
+    .await
+}
+
+/// [`decide_payment`] over the payment wherever the request carried it
+/// ([`read_payment_input`]).
+async fn decide_payment_input<P, S, I, Fut>(
+    auth_context: &AuthContext,
+    calculate_price: P,
+    payment_input: PaymentInput,
+    server_private_key: &str,
+    prefixes: &S,
+    internalize: I,
+) -> Result<PaymentDecision>
+where
+    P: FnOnce() -> u64,
+    S: PaymentPrefixStore + ?Sized,
+    I: FnOnce(String, String, Vec<u8>) -> Fut,
+    Fut: core::future::Future<Output = Result<serde_json::Value>>,
+{
     // Step 1: Verify auth middleware ran first (matches Express check for req.auth.identityKey)
     if !auth_context.is_authenticated || auth_context.identity_key == "unknown" {
         return Ok(PaymentDecision::Misconfigured);
@@ -540,15 +770,26 @@ where
     })?;
     let wallet = ProtoWallet::new(Some(private_key));
 
-    // Step 4: Check for payment header
-    let Some(payment_json) = payment_header else {
-        // No payment provided - generate nonce and return 402
-        // Matches Express: `const derivationPrefix = await createNonce(wallet)`
-        let derivation_prefix = create_nonce(&wallet, None, Some(ORIGINATOR)).await?;
-        return Ok(PaymentDecision::Challenge {
-            price,
-            derivation_prefix,
-        });
+    // Step 4: Check for a payment (the header, or a multipart part)
+    let payment_json = match payment_input {
+        PaymentInput::Json(json) => json,
+        PaymentInput::Absent => {
+            // No payment provided - generate nonce and return 402
+            // Matches Express: `const derivationPrefix = await createNonce(wallet)`
+            let derivation_prefix = create_nonce(&wallet, None, Some(ORIGINATOR)).await?;
+            return Ok(PaymentDecision::Challenge {
+                price,
+                derivation_prefix,
+            });
+        }
+        PaymentInput::Malformed => return Ok(PaymentDecision::MalformedMultipart),
+        PaymentInput::TooLong => {
+            return Ok(size_not_judged(
+                None,
+                crate::DEFAULT_PAYMENT_BYTES_LIMIT as u64,
+                &auth_context.identity_key,
+            ))
+        }
     };
 
     // Payment provided - parse and verify
@@ -772,10 +1013,12 @@ fn subject_not_last_body(last: String, spent_by: String) -> serde_json::Value {
 }
 
 /// Renders a [`PaymentDecision`] into the [`PaymentResult`] (and its HTTP
-/// `Response` bodies/headers) that `process_payment_inner` historically
-/// built inline. Wire bytes are unchanged: identical JSON constructors,
-/// identical header sets, identical statuses, identical CORS wrapping.
-fn decision_into_result(decision: PaymentDecision) -> Result<PaymentResult> {
+/// `Response` bodies/headers); a 402 names `transports`, the ones the entry
+/// point that answers reads.
+fn decision_into_result(
+    decision: PaymentDecision,
+    transports: Transports,
+) -> Result<PaymentResult> {
     match decision {
         PaymentDecision::Misconfigured => failed_json_response(
             500,
@@ -799,7 +1042,7 @@ fn decision_into_result(decision: PaymentDecision) -> Result<PaymentResult> {
             let response = Response::from_json(&body)
                 .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
                 .with_status(402)
-                .with_headers(challenge_headers(price, &derivation_prefix));
+                .with_headers(challenge_headers(price, &derivation_prefix, transports));
 
             Ok(PaymentResult::Required(add_cors_headers(response)))
         }
@@ -807,6 +1050,11 @@ fn decision_into_result(decision: PaymentDecision) -> Result<PaymentResult> {
             400,
             "ERR_MALFORMED_PAYMENT",
             "The X-BSV-Payment header is not valid JSON.",
+        ),
+        PaymentDecision::MalformedMultipart => failed_json_response(
+            400,
+            "ERR_MALFORMED_PAYMENT",
+            MALFORMED_MULTIPART,
         ),
         PaymentDecision::InvalidPrefix => failed_json_response(
             400,
@@ -842,7 +1090,7 @@ fn decision_into_result(decision: PaymentDecision) -> Result<PaymentResult> {
             ))
             .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
             .with_status(402)
-            .with_headers(challenge_headers(price, &fresh_prefix));
+            .with_headers(challenge_headers(price, &fresh_prefix, transports));
             Ok(PaymentResult::Failed(add_cors_headers(response)))
         }
         PaymentDecision::InternalizeError { description } => {
@@ -900,6 +1148,7 @@ fn decision_into_result(decision: PaymentDecision) -> Result<PaymentResult> {
 fn decision_into_result_signed(
     decision: PaymentDecision,
     session: &AuthSession,
+    transports: Transports,
 ) -> Result<PaymentResult> {
     let signed_failed = |status: u16, code: &str, description: &str| -> Result<PaymentResult> {
         let response =
@@ -926,7 +1175,7 @@ fn decision_into_result_signed(
             let response = sign_json_response(
                 &body,
                 402,
-                &challenge_header_pairs(price, &derivation_prefix),
+                &challenge_header_pairs(price, &derivation_prefix, transports),
                 session,
             )?;
             Ok(PaymentResult::Required(response))
@@ -936,6 +1185,9 @@ fn decision_into_result_signed(
             "ERR_MALFORMED_PAYMENT",
             "The X-BSV-Payment header is not valid JSON.",
         ),
+        PaymentDecision::MalformedMultipart => {
+            signed_failed(400, "ERR_MALFORMED_PAYMENT", MALFORMED_MULTIPART)
+        }
         PaymentDecision::InvalidPrefix => signed_failed(
             400,
             "ERR_INVALID_DERIVATION_PREFIX",
@@ -966,7 +1218,7 @@ fn decision_into_result_signed(
                     "The BSV payment was not accepted by the wallet. A fresh payment challenge is provided in the response headers.",
                 ),
                 402,
-                &challenge_header_pairs(price, &fresh_prefix),
+                &challenge_header_pairs(price, &fresh_prefix, transports),
                 session,
             )?;
             Ok(PaymentResult::Failed(response))
@@ -1042,9 +1294,16 @@ fn not_covered_description(detail: &str) -> String {
     )
 }
 
+/// The description of a multipart payment refused as malformed.
+const MALFORMED_MULTIPART: &str = "The multipart payment is malformed: send one payment, either in the X-BSV-Payment header or as the multipart part x-bsv-payment beside the part body.";
+
 /// [`challenge_headers`] as owned pairs — the shape [`sign_json_response`]
 /// takes (and signs: `x-bsv-payment-*` headers are in the signable set).
-fn challenge_header_pairs(price: u64, derivation_prefix: &str) -> Vec<(String, String)> {
+fn challenge_header_pairs(
+    price: u64,
+    derivation_prefix: &str,
+    transports: Transports,
+) -> Vec<(String, String)> {
     vec![
         (
             payment_headers::VERSION.to_string(),
@@ -1060,19 +1319,18 @@ fn challenge_header_pairs(price: u64, derivation_prefix: &str) -> Vec<(String, S
         ),
         (
             payment_headers::TRANSPORTS.to_string(),
-            "header,multipart".to_string(),
+            transports.value().to_string(),
         ),
     ]
 }
 
 /// The BRC-29 payment-challenge header set (402 responses, both the
 /// no-payment challenge and the wallet-rejected fresh challenge).
-fn challenge_headers(price: u64, derivation_prefix: &str) -> Headers {
+fn challenge_headers(price: u64, derivation_prefix: &str, transports: Transports) -> Headers {
     let h = Headers::new();
-    let _ = h.set(payment_headers::VERSION, PAYMENT_VERSION);
-    let _ = h.set(payment_headers::SATOSHIS_REQUIRED, &price.to_string());
-    let _ = h.set(payment_headers::DERIVATION_PREFIX, derivation_prefix);
-    let _ = h.set(payment_headers::TRANSPORTS, "header,multipart");
+    for (name, value) in challenge_header_pairs(price, derivation_prefix, transports) {
+        let _ = h.set(&name, &value);
+    }
     h
 }
 
@@ -2736,7 +2994,7 @@ mod tests {
         }
 
         fn satoshis_paid(decision: PaymentDecision) -> u64 {
-            match decision_into_result(decision) {
+            match decision_into_result(decision, Transports::Header) {
                 Ok(PaymentResult::Verified(ctx)) => ctx.satoshis_paid,
                 _ => panic!("expected a verified payment"),
             }
@@ -2870,6 +3128,255 @@ mod tests {
                     tx: exact_payment_b64(&prefix)
                 }
             );
+        }
+
+        // ---- The transports a 402 names, and the multipart payment ----
+
+        /// The value of `x-bsv-payment-transports` among a 402's headers.
+        fn transports_named(pairs: &[(String, String)]) -> &str {
+            pairs
+                .iter()
+                .find(|(name, _)| name == payment_headers::TRANSPORTS)
+                .map(|(_, value)| value.as_str())
+                .expect("a 402 names its transports")
+        }
+
+        /// The source text of the function `name` in this file, to its end.
+        fn function_text(name: &str) -> &'static str {
+            let src = include_str!("payment.rs");
+            let start = src
+                .find(&format!("pub async fn {name}<"))
+                .unwrap_or_else(|| panic!("{name} is in this file"));
+            let rest = &src[start..];
+            &rest[..rest.find("\n}\n").expect("the function ends")]
+        }
+
+        /// Every transport the 402 names is one the door reads: an entry
+        /// point given only the request reads the `x-bsv-payment` header and
+        /// names `header`; an entry point given the request's body also
+        /// reads a multipart payment and names `header,multipart`. The fresh
+        /// challenge of a payment the wallet did not accept names the same.
+        #[test]
+        fn every_transport_the_402_names_is_one_the_door_reads() {
+            assert_eq!(
+                transports_named(&challenge_header_pairs(PRICE, "p", Transports::Header)),
+                "header"
+            );
+            assert_eq!(
+                transports_named(&challenge_header_pairs(
+                    PRICE,
+                    "p",
+                    Transports::HeaderAndMultipart
+                )),
+                "header,multipart"
+            );
+            for name in [
+                "process_payment_with_storage",
+                "process_payment_with_storage_signed",
+            ] {
+                let text = function_text(name);
+                assert!(text.contains("Transports::Header)"), "{name}");
+                assert!(!text.contains("HeaderAndMultipart"), "{name}");
+                assert!(!text.contains("body"), "{name} is given no body");
+            }
+            for name in [
+                "process_payment_with_storage_and_body",
+                "process_payment_with_storage_signed_and_body",
+            ] {
+                let text = function_text(name);
+                assert!(text.contains("read_payment_input("), "{name}");
+                assert!(text.contains("Transports::HeaderAndMultipart"), "{name}");
+            }
+        }
+
+        /// A paid request in the multipart form the reference's client writes
+        /// (`ts-stack@57c5f130` `packages/sdk/src/auth/utils/paymentTransport.ts`,
+        /// `buildMultipartPayment`): the payment part first, then the
+        /// request's own payload as the part `body` with its content type,
+        /// none when the request has no body.
+        fn reference_multipart(
+            payment_json: &str,
+            payload: Option<(&[u8], &str)>,
+        ) -> (String, Vec<u8>) {
+            let boundary = "----BsvPayment00112233445566778899aabbccddeeff";
+            let mut body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"x-bsv-payment\"\r\nContent-Type: application/json\r\n\r\n{payment_json}"
+            )
+            .into_bytes();
+            if let Some((bytes, content_type)) = payload {
+                body.extend_from_slice(
+                    format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: {content_type}\r\n\r\n")
+                        .as_bytes(),
+                );
+                body.extend_from_slice(bytes);
+            }
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            (format!("multipart/form-data; boundary={boundary}"), body)
+        }
+
+        /// The payment the multipart part carries and the door reads.
+        async fn paid_multipart(
+            payload: Option<(&[u8], &str)>,
+        ) -> (String, String, Vec<u8>, TestPrefixes) {
+            let prefix = issued_prefix().await;
+            let json = header_for(&prefix).unwrap();
+            let (content_type, body) = reference_multipart(&json, payload);
+            (prefix, content_type, body, TestPrefixes::default())
+        }
+
+        async fn decide_input(
+            input: PaymentInput,
+            store: &TestPrefixes,
+            calls: &AtomicUsize,
+        ) -> PaymentDecision {
+            decide_payment_input(
+                &auth(),
+                || PRICE,
+                input,
+                TEST_KEY_HEX,
+                store,
+                |_prefix: String, _suffix: String, _tx: Vec<u8>| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(serde_json::json!({ "accepted": true })) }
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_multipart_payment_in_the_references_form_is_read_and_its_body_part_handed_on() {
+            let payload: &[u8] = br#"{"prompt":"a lighthouse"}"#;
+            let (prefix, content_type, body, store) =
+                paid_multipart(Some((payload, "application/json"))).await;
+            let (input, request) = read_payment_input(Some(content_type), None, body);
+            assert_eq!(request.body, payload);
+            assert_eq!(request.content_type.as_deref(), Some("application/json"));
+            let calls = AtomicUsize::new(0);
+            let decision = decide_input(input, &store, &calls).await;
+            assert_eq!(satoshis_paid(decision), PRICE);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(store.is_consumed(&prefix));
+        }
+
+        #[tokio::test]
+        async fn a_multipart_payment_with_no_body_part_hands_on_an_empty_body() {
+            let (_, content_type, body, store) = paid_multipart(None).await;
+            let (input, request) = read_payment_input(Some(content_type), None, body);
+            assert!(request.body.is_empty());
+            assert_eq!(request.content_type, None);
+            let calls = AtomicUsize::new(0);
+            assert_eq!(
+                satoshis_paid(decide_input(input, &store, &calls).await),
+                PRICE
+            );
+        }
+
+        /// A request whose own body is multipart, paid in a multipart body
+        /// (the part `body` carries the request's multipart with its own
+        /// boundary, as a payer that goes multipart for a large payment
+        /// writes it): the request's multipart reaches the host byte for
+        /// byte, its content type whole.
+        #[tokio::test]
+        async fn a_multipart_payment_wrapping_a_multipart_request_hands_the_request_on_intact() {
+            let inner_type = "multipart/form-data; boundary=InnerB0undary";
+            let inner: &[u8] = b"--InnerB0undary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\x01\r\n\x02--\r\n--InnerB0undary--\r\n";
+            let (_, content_type, body, store) = paid_multipart(Some((inner, inner_type))).await;
+            let (input, request) = read_payment_input(Some(content_type), None, body);
+            assert_eq!(request.body, inner);
+            assert_eq!(request.content_type.as_deref(), Some(inner_type));
+            let calls = AtomicUsize::new(0);
+            assert_eq!(
+                satoshis_paid(decide_input(input, &store, &calls).await),
+                PRICE
+            );
+        }
+
+        /// A request whose own body is multipart and whose payment rides in
+        /// the header (the form a client that sends every payment in the
+        /// header writes): the header is read, the body handed on as it came.
+        #[tokio::test]
+        async fn a_header_payment_on_a_multipart_request_hands_the_request_on_intact() {
+            let prefix = issued_prefix().await;
+            let content_type = "multipart/form-data; boundary=XyZb0undary";
+            let body =
+                b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n"
+                    .to_vec();
+            let (input, request) = read_payment_input(
+                Some(content_type.to_string()),
+                header_for(&prefix),
+                body.clone(),
+            );
+            assert_eq!(request.body, body);
+            assert_eq!(request.content_type.as_deref(), Some(content_type));
+            let calls = AtomicUsize::new(0);
+            let store = TestPrefixes::default();
+            assert_eq!(
+                satoshis_paid(decide_input(input, &store, &calls).await),
+                PRICE
+            );
+        }
+
+        /// A multipart request with no payment part and no header is the
+        /// request's own multipart: the 402 challenge, the body as it came.
+        #[tokio::test]
+        async fn a_multipart_request_with_no_payment_is_challenged_and_kept_whole() {
+            let content_type = "multipart/form-data; boundary=XyZb0undary";
+            let body =
+                b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n"
+                    .to_vec();
+            let (input, request) =
+                read_payment_input(Some(content_type.to_string()), None, body.clone());
+            assert_eq!(request.body, body);
+            assert_eq!(request.content_type.as_deref(), Some(content_type));
+            let calls = AtomicUsize::new(0);
+            let decision = decide_input(input, &TestPrefixes::default(), &calls).await;
+            assert!(
+                matches!(decision, PaymentDecision::Challenge { .. }),
+                "{decision:?}"
+            );
+        }
+
+        /// One payment source: a payment both in the header and in a part is
+        /// refused, as is a multipart body that is not the form, before the
+        /// prefix and the wallet.
+        #[tokio::test]
+        async fn a_second_payment_source_or_a_malformed_multipart_is_400_before_the_wallet() {
+            let (prefix, content_type, body, store) = paid_multipart(None).await;
+            let (input, _) =
+                read_payment_input(Some(content_type.clone()), header_for(&prefix), body);
+            let calls = AtomicUsize::new(0);
+            assert_eq!(
+                decide_input(input, &store, &calls).await,
+                PaymentDecision::MalformedMultipart
+            );
+            let (input, _) =
+                read_payment_input(Some(content_type), None, b"--elsewhere\r\n\r\n".to_vec());
+            assert_eq!(
+                decide_input(input, &store, &calls).await,
+                PaymentDecision::MalformedMultipart
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!store.is_consumed(&prefix));
+        }
+
+        /// The payment part is read under the door's figure: a part longer
+        /// than the figure's base64 and the room for its other members is
+        /// not judged (413), before it is parsed, the prefix and the wallet.
+        #[tokio::test]
+        async fn a_payment_part_past_the_figure_is_413_before_it_is_parsed() {
+            let long = "A".repeat(PAYMENT_PART_LIMIT + 1);
+            let (content_type, body) = reference_multipart(&long, None);
+            let (input, _) = read_payment_input(Some(content_type), None, body);
+            let calls = AtomicUsize::new(0);
+            assert_eq!(
+                decide_input(input, &TestPrefixes::default(), &calls).await,
+                PaymentDecision::SizeNotJudged {
+                    size: None,
+                    budget: crate::DEFAULT_PAYMENT_BYTES_LIMIT as u64
+                }
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
     }
 }

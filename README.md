@@ -278,6 +278,14 @@ A resource decline is payer-side, 400 `ERR_PAYMENT_INVALID`, with the quote kept
 The bound is per input, not per request. The Worker's configured CPU cap bounds
 total request work (Paid defaults to 30 seconds); this release adds no request clock.
 
+The stock door reads a multipart payment through `process_payment_with_storage_and_body`
+(or `process_payment_with_storage_signed_and_body`): pass the body the auth entry point
+returned, and hand the handler the returned `PaymentRequestBody` (the part `body` and its
+content type for a payment sent in a multipart body, the request's body as it came
+otherwise). Its 402 names `header,multipart`. The entry points given the request alone
+read the `x-bsv-payment` header and name `header`: each 402 names only the transports its
+door reads.
+
 After authentication, use `split_multipart_payment(&req, body)` and feed
 `payment.transaction()` to the source verifier with `payment.prefix()` and
 `payment.suffix()`. The original multipart body moves into `PaymentPart`;
