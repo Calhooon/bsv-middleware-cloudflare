@@ -1372,6 +1372,71 @@ pub fn add_lane_cors_headers(response: Response) -> Response {
     response
 }
 
+/// What the door makes of a certificate response before it answers.
+#[derive(Debug)]
+enum CertificateJudgement {
+    /// The message carries no certificates: 400.
+    NoCertificates,
+    /// The signature over the session verifies and, where the door requests
+    /// certificates, they are valid against the requested set.
+    Received {
+        peer: String,
+        certificates: Vec<bsv_sdk::auth::certificates::VerifiableCertificate>,
+        session: StoredSession,
+    },
+}
+
+/// The session, the message's signature over it and, where the door
+/// requests certificates, their validity: an `Err` the door answers 401.
+async fn judge_certificate_response<S: SessionStorage + ?Sized>(
+    message: &AuthMessage,
+    wallet: &ProtoWallet,
+    session_storage: &S,
+    options: &AuthMiddlewareOptions,
+) -> Result<CertificateJudgement> {
+    let peer_identity_key = message.identity_key.to_hex();
+
+    // Find existing session
+    let session = session_storage
+        .get_session_by_identity(&peer_identity_key)
+        .await?
+        .ok_or_else(|| AuthCloudflareError::SessionNotFound(peer_identity_key.clone()))?;
+
+    // Verify signature
+    let is_valid = verify_message_signature(wallet, message, &session)?;
+    if !is_valid {
+        return Err(AuthCloudflareError::InvalidAuthentication(
+            "Invalid certificate response signature".into(),
+        ));
+    }
+
+    let Some(ref certs) = message.certificates else {
+        return Ok(CertificateJudgement::NoCertificates);
+    };
+    // Validate certificates if we have requirements
+    if options.certificates_to_request.is_some() {
+        // Use SDK's certificate validation
+        bsv_sdk::auth::utils::validate_certificates(
+            wallet,
+            message,
+            options.certificates_to_request.as_ref(),
+            Some(ORIGINATOR),
+        )
+        .await
+        .map_err(|e| {
+            AuthCloudflareError::InvalidAuthentication(format!(
+                "Certificate validation failed: {}",
+                e
+            ))
+        })?;
+    }
+    Ok(CertificateJudgement::Received {
+        peer: peer_identity_key,
+        certificates: certs.clone(),
+        session,
+    })
+}
+
 /// Handle a CertificateResponse message.
 ///
 /// Matches Peer's `process_certificate_response`:
@@ -1385,54 +1450,27 @@ async fn handle_certificate_response<S: SessionStorage + ?Sized>(
     session_storage: &S,
     options: &AuthMiddlewareOptions,
 ) -> Result<AuthResult> {
-    let peer_identity_key = message.identity_key.to_hex();
+    let (peer_identity_key, certs, session) =
+        match judge_certificate_response(&message, wallet, session_storage, options).await? {
+            CertificateJudgement::Received {
+                peer,
+                certificates,
+                session,
+            } => (peer, certificates, session),
+            CertificateJudgement::NoCertificates => {
+                // Express: responds with 400 { status: 'No certificates provided' }
+                let response = Response::from_json(&serde_json::json!({
+                    "status": "No certificates provided"
+                }))
+                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
+                .with_status(400);
+                return Ok(AuthResult::Response(add_cors_headers(response)));
+            }
+        };
 
-    // Find existing session
-    let session = session_storage
-        .get_session_by_identity(&peer_identity_key)
-        .await?
-        .ok_or_else(|| AuthCloudflareError::SessionNotFound(peer_identity_key.clone()))?;
-
-    // Verify signature
-    let is_valid = verify_message_signature(wallet, &message, &session)?;
-    if !is_valid {
-        return Err(AuthCloudflareError::InvalidAuthentication(
-            "Invalid certificate response signature".into(),
-        ));
-    }
-
-    // Validate certificates if we have requirements
-    if let Some(ref certs) = message.certificates {
-        // Verify certificates match our requirements
-        if let Some(ref _requested) = options.certificates_to_request {
-            // Use SDK's certificate validation
-            bsv_sdk::auth::utils::validate_certificates(
-                wallet,
-                &message,
-                options.certificates_to_request.as_ref(),
-                Some(ORIGINATOR),
-            )
-            .await
-            .map_err(|e| {
-                AuthCloudflareError::InvalidAuthentication(format!(
-                    "Certificate validation failed: {}",
-                    e
-                ))
-            })?;
-        }
-
-        // Call callback if provided
-        if let Some(ref callback) = options.on_certificates_received {
-            callback(peer_identity_key.clone(), certs.clone());
-        }
-    } else {
-        // Express: responds with 400 { status: 'No certificates provided' }
-        let response = Response::from_json(&serde_json::json!({
-            "status": "No certificates provided"
-        }))
-        .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-        .with_status(400);
-        return Ok(AuthResult::Response(add_cors_headers(response)));
+    // Call callback if provided
+    if let Some(ref callback) = options.on_certificates_received {
+        callback(peer_identity_key.clone(), certs);
     }
 
     // Update session
@@ -2881,6 +2919,202 @@ mod tests {
         );
         assert_eq!(request.body, body);
         assert_eq!(request.content_type.as_deref(), Some(content_type));
+    }
+
+    /// A certificate of the client's identity revealing one field to the
+    /// server, its keyring entry `keyring` (the field key wrapped to the
+    /// server when `None`), signed by the certifier.
+    fn client_certificate(
+        keyring: Option<String>,
+    ) -> bsv_sdk::auth::certificates::VerifiableCertificate {
+        use bsv_sdk::auth::certificates::{
+            Certificate, VerifiableCertificate, CERTIFICATE_FIELD_ENCRYPTION_PROTOCOL,
+        };
+        use bsv_sdk::primitives::{to_base64, SymmetricKey};
+        use bsv_sdk::wallet::{Counterparty, KeyDeriver, Protocol, SecurityLevel};
+        let (subject, verifier, certifier) = (
+            PrivateKey::from_hex(CLIENT_KEY_HEX).unwrap(),
+            PrivateKey::from_hex(SERVER_KEY_HEX).unwrap(),
+            PrivateKey::from_hex(OTHER_KEY_HEX).unwrap(),
+        );
+        let mut cert = Certificate::new(
+            [1; 32],
+            [2; 32],
+            subject.public_key(),
+            certifier.public_key(),
+        );
+        cert.set_revocation_outpoint(Some(bsv_sdk::wallet::types::Outpoint::new(
+            bsv_sdk::Txid::from_display_bytes([0; 32]),
+            0,
+        )));
+        let field_key = SymmetricKey::from_bytes(&[7; 32]).unwrap();
+        let ciphertext = field_key.encrypt_with_iv(&[17; 32], b"alice").unwrap();
+        cert.set_field("name", to_base64(&ciphertext));
+        cert.set_field("email", to_base64(&[5; 48]));
+        let key_id =
+            Certificate::get_field_encryption_key_id_verifiable("name", &cert.serial_number);
+        let wrapping_key = KeyDeriver::new(Some(subject))
+            .derive_symmetric_key(
+                &Protocol::new(
+                    SecurityLevel::Counterparty,
+                    CERTIFICATE_FIELD_ENCRYPTION_PROTOCOL,
+                ),
+                &key_id,
+                &Counterparty::Other(verifier.public_key()),
+            )
+            .unwrap();
+        let wrapped = wrapping_key
+            .encrypt_with_iv(&[27; 32], field_key.as_bytes())
+            .unwrap();
+        cert.sign(&certifier).unwrap();
+        VerifiableCertificate::new(
+            cert,
+            [(
+                "name".to_string(),
+                keyring.unwrap_or_else(|| to_base64(&wrapped)),
+            )],
+        )
+    }
+
+    /// The certificate response a bsv-rs 0.9.3 `Peer` sends this door over
+    /// its session, as the JSON text that reaches the door.
+    async fn certificate_response_from_a_peer(
+        cert: bsv_sdk::auth::certificates::VerifiableCertificate,
+    ) -> String {
+        use bsv_sdk::auth::{Peer, PeerOptions, PeerSession, SessionManager};
+        let door_transport = DoorTransport::default();
+        let mut sessions = SessionManager::new();
+        let mut session = PeerSession::with_nonce(CLIENT_HANDSHAKE_NONCE.to_string());
+        session.is_authenticated = true;
+        session.peer_nonce = Some(SERVER_SESSION_NONCE.to_string());
+        session.peer_identity_key = Some(test_key(SERVER_KEY_HEX));
+        sessions.add_session(session).unwrap();
+        let peer = Peer::new(
+            PeerOptions::new(test_wallet(CLIENT_KEY_HEX), door_transport.clone())
+                .with_session_manager(Some(sessions))
+                .with_auto_persist_last_session(false),
+        );
+        peer.send_certificate_response(&test_key(SERVER_KEY_HEX).to_hex(), vec![cert])
+            .await
+            .unwrap();
+        let sent = door_transport.0.lock().unwrap().general.clone();
+        serde_json::to_string(&sent.expect("the certificate response")).unwrap()
+    }
+
+    /// The door's reading of a certificate response's text, as the
+    /// handshake route reads it, for a door that requests the certifier's
+    /// certificate type with its field `name`.
+    async fn door_reads_certificate_response(text: &str) -> Result<CertificateJudgement> {
+        let message: AuthMessage = serde_json::from_str(text).map_err(|e| {
+            AuthCloudflareError::InvalidAuthentication(format!("Invalid auth message: {e}"))
+        })?;
+        let mut requested = RequestedCertificateSet::new();
+        requested.add_certifier(test_key(OTHER_KEY_HEX).to_hex());
+        requested.add_type(
+            client_certificate(None).certificate.type_base64(),
+            vec!["name".to_string()],
+        );
+        let options = AuthMiddlewareOptions {
+            certificates_to_request: Some(requested),
+            ..door()
+        };
+        let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
+        judge_certificate_response(&message, &test_wallet(SERVER_KEY_HEX), &store, &options).await
+    }
+
+    /// A certificate response a bsv-rs 0.9.3 `Peer` sends (the reference's
+    /// JSON form, the certificate signed under the certifier's BRC-52 key,
+    /// the keyring in canonical base64, the message signed over the
+    /// certificates' JSON text) is taken, and so is the same with the
+    /// certificate's own members in another order (the signed text restores
+    /// the certificate's layout, as the reference's `Peer` does); the same
+    /// with its fields in another order, in the 0.8 line's form, or with a
+    /// keyring entry in non-canonical base64, is refused as the door's 401.
+    #[tokio::test]
+    async fn a_certificate_response_from_a_bsv_rs_peer_is_taken_and_its_other_forms_refused() {
+        let text = certificate_response_from_a_peer(client_certificate(None)).await;
+        match door_reads_certificate_response(&text).await.unwrap() {
+            CertificateJudgement::Received { certificates, .. } => {
+                assert_eq!(certificates.len(), 1)
+            }
+            other => panic!("{other:?}"),
+        }
+        let refused = |case: &str, answer: Result<CertificateJudgement>| {
+            assert!(
+                matches!(answer, Err(AuthCloudflareError::InvalidAuthentication(_))),
+                "{case}: {answer:?}"
+            )
+        };
+        // The certificate's own members in another order are the same
+        // certificate: the signed text restores its class layout, as the
+        // reference's `Peer` signs it.
+        let (a, b) = ("\"serialNumber\":", "\"subject\":");
+        let (i, j) = (text.find(a).unwrap(), text.find(b).unwrap());
+        let serial_end = i + text[i..].find(',').unwrap() + 1;
+        let subject_end = j + text[j..].find(',').unwrap() + 1;
+        assert_eq!(serial_end, j, "serialNumber is written just before subject");
+        let members = format!(
+            "{}{}{}{}",
+            &text[..i],
+            &text[j..subject_end],
+            &text[i..serial_end],
+            &text[subject_end..]
+        );
+        assert_ne!(members, text);
+        assert!(matches!(
+            door_reads_certificate_response(&members).await,
+            Ok(CertificateJudgement::Received { .. })
+        ));
+        // The certificate's fields in another order are another signed text.
+        let open = text.find("\"fields\":{").unwrap() + "\"fields\":{".len();
+        let close = open + text[open..].find('}').unwrap();
+        let entries: Vec<&str> = text[open..close].split(',').collect();
+        assert_eq!(entries.len(), 2, "{}", &text[open..close]);
+        let reordered = format!(
+            "{}{},{}{}",
+            &text[..open],
+            entries[1],
+            entries[0],
+            &text[close..]
+        );
+        refused(
+            "fields reordered",
+            door_reads_certificate_response(&reordered).await,
+        );
+        // The 0.8 line's member name for the certificate's type.
+        refused(
+            "0.8 form",
+            door_reads_certificate_response(&text.replacen("\"type\":", "\"certType\":", 1)).await,
+        );
+        // A keyring entry whose last character carries pad bits.
+        let canonical = client_certificate(None).keyring["name"].clone();
+        assert!(canonical.ends_with('=') && !canonical.ends_with("=="));
+        let last = canonical.len() - 2;
+        let mut noncanonical = canonical.clone().into_bytes();
+        noncanonical[last] = match noncanonical[last] {
+            b'A' => b'B',
+            c => c + 1,
+        };
+        let noncanonical = String::from_utf8(noncanonical).unwrap();
+        // The same bytes to a decoder that ignores the pad bits.
+        let lenient = {
+            use base64::engine::{general_purpose::GeneralPurposeConfig, GeneralPurpose};
+            GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+            )
+        };
+        use base64::Engine;
+        assert_ne!(noncanonical, canonical);
+        assert_eq!(
+            lenient.decode(&noncanonical).unwrap(),
+            lenient.decode(&canonical).unwrap()
+        );
+        let text = certificate_response_from_a_peer(client_certificate(Some(noncanonical))).await;
+        refused(
+            "noncanonical keyring",
+            door_reads_certificate_response(&text).await,
+        );
     }
 
     #[tokio::test]

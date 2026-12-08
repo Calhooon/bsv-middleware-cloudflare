@@ -318,9 +318,7 @@ impl CloudflareTransport {
         let request_id = Self::get_request_id(req).unwrap_or([0u8; 32]);
 
         // Parse identity key
-        let identity_key = PublicKey::from_hex(&identity_key_hex).map_err(|e| {
-            AuthCloudflareError::InvalidAuthentication(format!("Invalid identity key: {}", e))
-        })?;
+        let identity_key = read_identity_key(&identity_key_hex)?;
 
         // Parse message type
         let message_type = MessageType::from_str(&message_type_str).ok_or_else(|| {
@@ -460,10 +458,93 @@ impl CloudflareTransport {
     }
 }
 
+/// Reads the `x-bsv-auth-identity-key` header in the reference's one form
+/// (bsv-blockchain/ts-stack `57c5f130`,
+/// `packages/middleware/auth-express-middleware/src/index.ts`,
+/// `isCompressedPublicKey`): `02` or `03` and the x coordinate as 64 hex
+/// digits, either case, of a point on the curve written as the key writes
+/// itself. Every other text is refused as the door's malformed message.
+pub(crate) fn read_identity_key(value: &str) -> Result<PublicKey> {
+    let invalid = || {
+        AuthCloudflareError::InvalidAuthentication(
+            "Invalid identity key: a compressed public key (02 or 03 and 64 hex digits) is required"
+                .into(),
+        )
+    };
+    let bytes = value.as_bytes();
+    if bytes.len() != 66
+        || !(value.starts_with("02") || value.starts_with("03"))
+        || !bytes.iter().all(u8::is_ascii_hexdigit)
+    {
+        return Err(invalid());
+    }
+    let key = PublicKey::from_hex(value).map_err(|_| invalid())?;
+    if key.to_hex() != value.to_ascii_lowercase() {
+        return Err(invalid());
+    }
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bsv_middleware_core::brc104::{build_request_payload, write_varint};
+
+    /// The identity-key header is read in the reference's one form: `02` or
+    /// `03` and the x coordinate as 64 hex digits, a point on the curve
+    /// written as the key writes itself (either case). A hybrid (`06`,
+    /// `07`), an uncompressed (`04`), an odd-length or an x at or past the
+    /// field prime is refused before any session is asked, though the
+    /// library's lenient reader takes each of them.
+    #[test]
+    fn the_identity_key_header_is_read_in_the_compressed_form_alone() {
+        let key = PublicKey::from_private_key(
+            &bsv_sdk::primitives::PrivateKey::from_hex(&format!("{:064x}", 7)).unwrap(),
+        );
+        let compressed = key.to_hex();
+        assert_eq!(read_identity_key(&compressed).unwrap().to_hex(), compressed);
+        assert_eq!(
+            read_identity_key(&compressed.to_uppercase())
+                .unwrap()
+                .to_hex(),
+            compressed
+        );
+        let uncompressed = key.to_hex_uncompressed();
+        let hybrid = format!(
+            "{}{}",
+            if key.y_is_even() { "06" } else { "07" },
+            &uncompressed[2..]
+        );
+        // An x past the prime: a small x on the curve, written plus p.
+        let small = (1u32..=0x3d0)
+            .find(|x| PublicKey::from_hex(&format!("02{x:064x}")).is_ok())
+            .expect("a small x on the curve");
+        let past_p = format!(
+            "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffe{:08x}",
+            0xffff_fc2f_u32 + small
+        );
+        for lenient in [&uncompressed, &hybrid, &past_p] {
+            assert!(PublicKey::from_hex(lenient).is_ok(), "{lenient}");
+        }
+        let odd = compressed[1..].to_string();
+        for refused in [
+            uncompressed.as_str(),
+            hybrid.as_str(),
+            past_p.as_str(),
+            &compressed[..65],
+            odd.as_str(),
+            "",
+            "02aa",
+        ] {
+            assert!(
+                matches!(
+                    read_identity_key(refused),
+                    Err(AuthCloudflareError::InvalidAuthentication(_))
+                ),
+                "{refused}"
+            );
+        }
+    }
 
     // ===========================================
     // Varint encoding tests
