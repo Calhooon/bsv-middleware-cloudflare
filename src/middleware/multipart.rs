@@ -2,7 +2,7 @@
 //!
 //! When a BSV payment transaction is above the x402 helper's 8,192-byte payment JSON threshold,
 //! the client sends it as a `multipart/form-data` body part instead. This module
-//! provides [`prepare_multipart_payment`] which agents call after auth verification
+//! provides [`split_multipart_payment`] which agents call after auth verification
 //! and before payment processing.
 //!
 //! The multipart body contains two named parts:
@@ -14,13 +14,6 @@
 
 use crate::error::{AuthCloudflareError, Result};
 use worker::Request;
-
-/// A parsed multipart body part.
-struct MultipartPart {
-    #[allow(dead_code)]
-    content_type: Option<String>,
-    bytes: Vec<u8>,
-}
 
 /// Authenticated payload and an optional payment retaining the original body.
 pub struct MultipartPayment {
@@ -143,10 +136,10 @@ fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPay
     let boundary = extract_boundary(content_type)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| malformed("multipart boundary missing"))?;
-    let parts = multipart_spans(&bytes, &boundary)?;
     let mut payment_span = None;
     let mut body_span = None;
-    for (name, span) in parts {
+    for part in multipart_parts(&bytes, &boundary)? {
+        let (name, _, span) = part?;
         let target = match name.as_str() {
             "x-bsv-payment" => &mut payment_span,
             "body" => &mut body_span,
@@ -243,23 +236,28 @@ pub(crate) fn read_multipart_payment(
     let Ok(parts) = multipart_parts(body, &boundary) else {
         return MultipartRead::Malformed;
     };
-    if !parts.iter().any(|(name, _, _)| name == "x-bsv-payment") {
-        return MultipartRead::NoPayment;
-    }
+    // Each part is judged as it is read. Once the payment part is read, the
+    // first part the two-part form refuses (a third part, a name other than
+    // the two, a name given twice) is refused there; one seen before the
+    // payment part refuses the payment part when it comes. A form with no
+    // payment part is the request's own.
     let mut payment = None;
     let mut payload = None;
-    for (name, content_type, span) in parts {
-        let target = match name.as_str() {
-            "x-bsv-payment" => &mut payment,
-            "body" => &mut payload,
-            _ => return MultipartRead::Malformed,
-        };
-        if target.replace((content_type, span)).is_some() {
+    let mut refused = false;
+    for part in parts {
+        let Ok((name, content_type, span)) = part else {
             return MultipartRead::Malformed;
+        };
+        match name.as_str() {
+            "x-bsv-payment" if payment.is_none() && !refused => payment = Some(span),
+            "body" if payload.is_none() => payload = Some((content_type, span)),
+            _ if payment.is_some() => return MultipartRead::Malformed,
+            "x-bsv-payment" => return MultipartRead::Malformed,
+            _ => refused = true,
         }
     }
-    let Some((_, span)) = payment else {
-        return MultipartRead::Malformed;
+    let Some(span) = payment else {
+        return MultipartRead::NoPayment;
     };
     if span.len() > limit {
         return MultipartRead::TooLong;
@@ -278,36 +276,90 @@ pub(crate) fn read_multipart_payment(
     }
 }
 
-fn multipart_spans(body: &[u8], boundary: &str) -> Result<Vec<(String, std::ops::Range<usize>)>> {
-    Ok(multipart_parts(body, boundary)?
-        .into_iter()
-        .map(|(name, _, span)| (name, span))
-        .collect())
+/// One part's name, content type and span.
+type Part = (String, Option<String>, std::ops::Range<usize>);
+
+/// Where the delimiter that opens a body leaves it.
+enum Opening {
+    /// A first part follows, its headers from this offset.
+    Parts(usize),
+    /// The closing delimiter, then nothing but one optional line break: a
+    /// form with no part.
+    Empty,
 }
 
-/// Each part's name, content type and span.
-type Parts = Vec<(String, Option<String>, std::ops::Range<usize>)>;
-
-fn multipart_parts(body: &[u8], boundary: &str) -> Result<Parts> {
-    let first = format!("--{boundary}\r\n");
-    if !body.starts_with(first.as_bytes()) {
-        return Err(malformed("initial multipart boundary missing"));
+/// The ONE comparison of a body's opening with `boundary`, used by the auth
+/// layer ([`opens_with_boundary`]) and by every parts' reader: `--`, the
+/// boundary, then EITHER a line break (a first part follows) OR the closing
+/// `--` followed by nothing but one optional line break to the body's end.
+/// Anything else opens nothing. An empty boundary opens nothing.
+fn opening(body: &[u8], boundary: &str) -> Option<Opening> {
+    if boundary.is_empty() {
+        return None;
     }
-    let marker = format!("\r\n--{boundary}");
-    let mut pos = first.len();
-    let mut parts = Vec::new();
-    loop {
+    let rest = body
+        .strip_prefix(b"--")?
+        .strip_prefix(boundary.as_bytes())?;
+    if rest.starts_with(b"\r\n") {
+        return Some(Opening::Parts(body.len() - rest.len() + 2));
+    }
+    matches!(rest, b"--" | b"--\r\n").then_some(Opening::Empty)
+}
+
+/// The parts of a body that opens with a first part, read one at a time:
+/// a reader that refuses a part stops there and reads no part after it.
+fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Parts<'a>> {
+    let Some(Opening::Parts(pos)) = opening(body, boundary) else {
+        return Err(malformed("initial multipart boundary missing"));
+    };
+    Ok(Parts {
+        body,
+        marker: format!("\r\n--{boundary}").into_bytes(),
+        pos: Some(pos),
+    })
+}
+
+/// The reader of [`multipart_parts`]: each item is the next part or what
+/// ended the reading; after an error or the closing delimiter, nothing.
+struct Parts<'a> {
+    body: &'a [u8],
+    marker: Vec<u8>,
+    /// The next part's headers start here; `None` once the reading ended.
+    pos: Option<usize>,
+}
+
+impl Iterator for Parts<'_> {
+    type Item = Result<Part>;
+
+    fn next(&mut self) -> Option<Result<Part>> {
+        let pos = self.pos.take()?;
+        let read = self.read_from(pos);
+        if let Ok((_, Some(next))) = &read {
+            self.pos = Some(*next);
+        }
+        Some(read.map(|(part, _)| part))
+    }
+}
+
+impl Parts<'_> {
+    /// The part whose headers start at `pos`, and where the next part's
+    /// headers start (`None` after the closing delimiter).
+    fn read_from(&self, pos: usize) -> Result<(Part, Option<usize>)> {
+        let body = self.body;
+        let marker = self.marker.as_slice();
         let header_end = find_bytes(body, b"\r\n\r\n", pos)
             .ok_or_else(|| malformed("multipart headers truncated"))?;
         let headers = std::str::from_utf8(&body[pos..header_end])
             .map_err(|_| malformed("invalid multipart headers"))?;
         let name =
             extract_part_name(headers).ok_or_else(|| malformed("multipart part name missing"))?;
+        #[cfg(test)]
+        tests::PARTS_READ.with(|n| n.set(n.get() + 1));
         let content_type = extract_part_content_type(headers);
         let start = header_end + 4;
         let mut search = start;
         let next = loop {
-            let next = find_bytes(body, marker.as_bytes(), search)
+            let next = find_bytes(body, marker, search)
                 .ok_or_else(|| malformed("multipart closing boundary missing"))?;
             let tail = next + marker.len();
             if body.get(tail..tail + 2) == Some(b"\r\n") || body.get(tail..tail + 2) == Some(b"--")
@@ -316,214 +368,63 @@ fn multipart_parts(body: &[u8], boundary: &str) -> Result<Parts> {
             }
             search = next + 1;
         };
-        parts.push((name, content_type, start..next));
+        let part = (name, content_type, start..next);
         let tail = next + marker.len();
         if body.get(tail..tail + 2) == Some(b"--") {
             if !matches!(&body[tail + 2..], b"" | b"\r\n") {
                 return Err(malformed("bytes after closing multipart boundary"));
             }
-            return Ok(parts);
+            return Ok((part, None));
         }
-        pos = tail + 2;
+        Ok((part, Some(tail + 2)))
     }
-}
-
-// ─── Public API ──────────────────────────────────────────────────────
-
-/// Prepare payment extraction for a request that may use multipart transport.
-///
-/// If the request `Content-Type` is `multipart/form-data`:
-/// 1. Parses the body to extract the `x-bsv-payment` part (payment JSON)
-/// 2. Returns `(body_bytes, Some(payment_json))`: the clean payload and payment string
-///
-/// If the request is NOT multipart, returns `(body, None)`.
-///
-/// Call this after auth verification and before payment processing:
-///
-/// ```rust,ignore
-/// let (auth_context, req, session, request_body) = match auth_result { ... };
-/// let (request_body, multipart_payment) = prepare_multipart_payment(&req, request_body)?;
-/// // Use multipart_payment.or_else(|| header read) for payment extraction
-/// ```
-#[deprecated(note = "use split_multipart_payment to retain one body and stream the transaction")]
-pub fn prepare_multipart_payment(
-    req: &Request,
-    body: Vec<u8>,
-) -> Result<(Vec<u8>, Option<String>)> {
-    let content_type = req
-        .headers()
-        .get("content-type")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-
-    if !content_type.starts_with("multipart/form-data") {
-        return Ok((body, None));
-    }
-
-    let boundary = extract_boundary(&content_type).ok_or_else(|| {
-        AuthCloudflareError::TransportError(
-            "Multipart Content-Type missing boundary parameter".into(),
-        )
-    })?;
-
-    let parts = parse_multipart(&body, &boundary)?;
-
-    // Extract payment JSON from the x-bsv-payment part.
-    let mut payment_json = None;
-    for (name, part) in &parts {
-        if name == "x-bsv-payment" {
-            let json = String::from_utf8(part.bytes.clone()).map_err(|_| {
-                AuthCloudflareError::MalformedPayment(
-                    "x-bsv-payment multipart part is not valid UTF-8".into(),
-                )
-            })?;
-            payment_json = Some(json);
-            break;
-        }
-    }
-
-    // Return clean body bytes from the "body" part.
-    for (name, part) in parts {
-        if name == "body" {
-            return Ok((part.bytes, payment_json));
-        }
-    }
-
-    // No body part: return empty (payment-only request).
-    Ok((Vec::new(), payment_json))
 }
 
 // ─── Multipart Parser ────────────────────────────────────────────────
 
-/// Whether `body` opens with the boundary `content_type` names: `--`, the
-/// boundary, then a line break or the closing `--`. A content type naming no
-/// boundary (or an empty one) opens no body.
+/// Whether `body` opens with the boundary `content_type` names, by the one
+/// comparison every parts' reader holds: `--`, the boundary, then EITHER a
+/// line break (a first part follows) OR the closing `--` followed by nothing
+/// but one optional line break to the body's end (a form with no part). A
+/// content type naming no boundary (or an empty one) opens no body.
 pub(crate) fn opens_with_boundary(content_type: &str, body: &[u8]) -> bool {
-    let Some(boundary) = extract_boundary(content_type).filter(|b| !b.is_empty()) else {
-        return false;
-    };
-    let delimiter = format!("--{boundary}");
-    body.strip_prefix(delimiter.as_bytes())
-        .is_some_and(|rest| rest.starts_with(b"\r\n") || rest.starts_with(b"--"))
+    extract_boundary(content_type).is_some_and(|boundary| opening(body, &boundary).is_some())
 }
 
 /// Extract the boundary string from a multipart/form-data Content-Type.
 ///
 /// `multipart/form-data; boundary=----Bsv123` → `Some("----Bsv123")`
 ///
-/// The parameter's name is read in any letter case. A content type that
-/// gives the boundary parameter twice, or whose quoted value holds `;`,
-/// `"` or `\`, names no boundary.
+/// A parameter's name is compared with white space trimmed on both sides,
+/// in any letter case. A content type that gives the boundary parameter
+/// twice, whose quoted value holds `;`, `"` or `\`, or whose value carries a
+/// quote at one end only or inside a value that is not quoted, names no
+/// boundary.
 fn extract_boundary(content_type: &str) -> Option<String> {
     let mut boundary = None;
     for segment in content_type.split(';') {
         let Some((name, value)) = segment.trim().split_once('=') else {
             continue;
         };
-        if let Some(quoted) = value.strip_prefix('"') {
-            let inner = quoted.strip_suffix('"')?;
-            if inner.contains(['"', '\\']) {
-                return None;
+        let value = match value.strip_prefix('"') {
+            Some(quoted) => {
+                let inner = quoted.strip_suffix('"')?;
+                if inner.contains(['"', '\\']) {
+                    return None;
+                }
+                inner
             }
-        }
-        if name.eq_ignore_ascii_case("boundary") {
+            None if value.contains('"') => return None,
+            None => value,
+        };
+        if name.trim().eq_ignore_ascii_case("boundary") {
             if boundary.is_some() {
                 return None;
             }
-            boundary = Some(value.trim_matches('"').to_string());
+            boundary = Some(value.to_string());
         }
     }
     boundary
-}
-
-/// Parse a multipart/form-data body into named parts.
-///
-/// Minimal RFC 7578 parser for a fixed 2-part format. Splits by boundary,
-/// extracts Content-Disposition name and Content-Type for each part.
-/// No streaming, no external crates: works in CF Workers Wasm.
-fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<(String, MultipartPart)>> {
-    let delimiter = format!("--{}", boundary);
-    let delimiter_bytes = delimiter.as_bytes();
-
-    let mut parts = Vec::new();
-    let mut search_from = 0;
-
-    // Find and skip the first delimiter.
-    let mut pos = match find_bytes(body, delimiter_bytes, search_from) {
-        Some(p) => p + delimiter_bytes.len(),
-        None => {
-            return Err(AuthCloudflareError::TransportError(
-                "Multipart body: initial boundary not found".into(),
-            ))
-        }
-    };
-
-    // Skip \r\n after first delimiter.
-    if body.get(pos..pos + 2) == Some(b"\r\n") {
-        pos += 2;
-    }
-
-    loop {
-        // Check for closing delimiter (--boundary--).
-        if pos + 2 <= body.len() && &body[pos..pos + 2] == b"--" {
-            break;
-        }
-
-        // Find end of part headers (\r\n\r\n).
-        let header_end = match find_bytes(body, b"\r\n\r\n", pos) {
-            Some(p) => p,
-            None => break,
-        };
-
-        // Parse part headers.
-        let header_text = String::from_utf8_lossy(&body[pos..header_end]);
-        let name = extract_part_name(&header_text);
-        let content_type = extract_part_content_type(&header_text);
-
-        // Part body starts after \r\n\r\n.
-        let body_start = header_end + 4;
-
-        // Find the next delimiter to determine where this part's body ends.
-        search_from = body_start;
-        let next_delim = find_bytes(body, delimiter_bytes, search_from);
-
-        let body_end = match next_delim {
-            Some(p) => {
-                // Strip trailing \r\n before delimiter.
-                if p >= 2 && &body[p - 2..p] == b"\r\n" {
-                    p - 2
-                } else {
-                    p
-                }
-            }
-            None => body.len(),
-        };
-
-        if let Some(name) = name {
-            parts.push((
-                name,
-                MultipartPart {
-                    content_type,
-                    bytes: body[body_start..body_end].to_vec(),
-                },
-            ));
-        }
-
-        // Advance past the next delimiter.
-        match next_delim {
-            Some(p) => {
-                pos = p + delimiter_bytes.len();
-                // Skip \r\n after delimiter.
-                if body.get(pos..pos + 2) == Some(b"\r\n") {
-                    pos += 2;
-                }
-            }
-            None => break,
-        }
-    }
-
-    Ok(parts)
 }
 
 /// Find a byte pattern in a slice starting from `start`.
@@ -582,6 +483,29 @@ fn extract_part_content_type(headers: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part as the parts' reader reads it, its bytes copied.
+    struct MultipartPart {
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+    }
+
+    /// Every part of `body`, through the parts' reader.
+    fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<(String, MultipartPart)>> {
+        multipart_parts(body, boundary)?
+            .map(|part| {
+                part.map(|(name, content_type, span)| {
+                    (
+                        name,
+                        MultipartPart {
+                            content_type,
+                            bytes: body[span].to_vec(),
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
 
     #[test]
     fn test_extract_boundary_standard() {
@@ -1220,5 +1144,217 @@ mod tests {
         let (ct, body) = helper_body(json, Some(payload));
         assert_eq!(split_content_type(&ct, body.clone()).unwrap().body, payload);
         assert!(split_content_type(&ct, body[..body.len() - 8].to_vec()).is_err());
+    }
+
+    thread_local! {
+        /// Parts whose headers the reader has read on this thread.
+        pub(super) static PARTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    const TRUE_BOUNDARY: &str = "----BsvPayment0123456789abcdef";
+
+    /// A header boundary that is a proper prefix of the body's own opens
+    /// nothing, and no reader reads the body by it: after the delimiter the
+    /// body carries a line break (a first part follows) or the closing `--`
+    /// and nothing more but one line break (a form with no part).
+    #[test]
+    fn a_boundary_that_is_a_proper_prefix_of_the_bodys_opens_nothing_and_reads_nothing() {
+        let (content_type, bytes) = helper_body(
+            r#"{"transaction":"","derivationPrefix":"p","derivationSuffix":"s"}"#,
+            Some(b"payload"),
+        );
+        assert!(opens_with_boundary(&content_type, &bytes));
+        let mut prefixes: Vec<String> = (1..TRUE_BOUNDARY.len())
+            .map(|n| TRUE_BOUNDARY[..n].to_string())
+            .collect();
+        prefixes.extend(["-", "--", "---", "----"].map(String::from));
+        let mut changed = TRUE_BOUNDARY.to_string();
+        changed.pop();
+        changed.push('X');
+        prefixes.push(changed);
+        for boundary in &prefixes {
+            for header in [
+                format!("multipart/form-data; boundary={boundary}"),
+                format!("multipart/form-data; boundary=\"{boundary}\""),
+            ] {
+                assert!(!opens_with_boundary(&header, &bytes), "{header}");
+                assert!(
+                    matches!(
+                        split_content_type(&header, bytes.clone()),
+                        Err(AuthCloudflareError::MalformedPayment(_))
+                    ),
+                    "{header}"
+                );
+                assert_eq!(
+                    read_multipart_payment(&header, &bytes, usize::MAX),
+                    MultipartRead::Malformed,
+                    "{header}"
+                );
+            }
+        }
+        // The true boundary: it opens the body and the parts are read.
+        let split = split_content_type(&content_type, bytes.clone()).unwrap();
+        assert_eq!(split.body, b"payload");
+        assert!(split.payment.is_some());
+        assert!(matches!(
+            read_multipart_payment(&content_type, &bytes, usize::MAX),
+            MultipartRead::Payment { .. }
+        ));
+    }
+
+    /// A form with no part (`--b--`, with or without its line break) opens
+    /// with its boundary and is read as before; a closing delimiter followed
+    /// by anything more opens nothing.
+    #[test]
+    fn a_closing_delimiter_opens_a_form_only_at_the_bodys_end() {
+        let header = "multipart/form-data; boundary=b";
+        assert!(opens_with_boundary(header, b"--b--\r\n"));
+        assert!(opens_with_boundary(header, b"--b--"));
+        assert_eq!(
+            read_multipart_payment(header, b"--b--\r\n", usize::MAX),
+            MultipartRead::NoPayment
+        );
+        assert_eq!(
+            read_multipart_payment(header, b"--b--", usize::MAX),
+            MultipartRead::Malformed
+        );
+        for empty in [&b"--b--\r\n"[..], b"--b--"] {
+            assert!(split_content_type(header, empty.to_vec()).is_err());
+        }
+        for more in [
+            &b"--b--x"[..],
+            b"--b--\r\nx",
+            b"--b--\r\n\r\n",
+            b"--b---",
+            b"--b--\n",
+            b"--b-- \r\n",
+            b"--b--\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n",
+        ] {
+            let shown = String::from_utf8_lossy(more);
+            assert!(!opens_with_boundary(header, more), "{shown}");
+            assert!(
+                split_content_type(header, more.to_vec()).is_err(),
+                "{shown}"
+            );
+            assert_eq!(
+                read_multipart_payment(header, more, usize::MAX),
+                MultipartRead::Malformed,
+                "{shown}"
+            );
+        }
+    }
+
+    /// The boundary parameter's name is compared with white space trimmed
+    /// on both sides; a value with a quote at one end only, or a quote
+    /// inside a value that is not quoted, names no boundary.
+    #[test]
+    fn the_boundary_parameter_is_read_exactly() {
+        let (content_type, bytes) = helper_body(
+            r#"{"transaction":"","derivationPrefix":"p","derivationSuffix":"s"}"#,
+            Some(b"payload"),
+        );
+        let b = TRUE_BOUNDARY;
+        for read in [
+            format!("multipart/form-data; boundary ={b}"),
+            format!("multipart/form-data;  boundary\t={b} "),
+            content_type.clone(),
+        ] {
+            assert_eq!(extract_boundary(&read).as_deref(), Some(b), "{read}");
+            assert!(opens_with_boundary(&read, &bytes), "{read}");
+            assert_eq!(
+                split_content_type(&read, bytes.clone()).unwrap().body,
+                b"payload"
+            );
+        }
+        for refused in [
+            format!("multipart/form-data; boundary =evil; boundary={b}"),
+            format!("multipart/form-data; boundary={b}; boundary =evil"),
+            format!("multipart/form-data; boundary={b}\""),
+            format!("multipart/form-data; boundary=\"{b}"),
+            format!("multipart/form-data; boundary={b}\"x"),
+            format!("multipart/form-data; boundary=a\"{b}"),
+        ] {
+            assert_eq!(extract_boundary(&refused), None, "{refused}");
+            assert!(!opens_with_boundary(&refused, &bytes), "{refused}");
+            assert!(
+                matches!(
+                    split_content_type(&refused, bytes.clone()),
+                    Err(AuthCloudflareError::MalformedPayment(_))
+                ),
+                "{refused}"
+            );
+            assert_eq!(
+                read_multipart_payment(&refused, &bytes, usize::MAX),
+                MultipartRead::Malformed,
+                "{refused}"
+            );
+        }
+    }
+
+    /// A body of the two parts followed by very many small parts: each
+    /// reader refuses it at the first part the two-part form refuses, and
+    /// reads no part after it.
+    #[test]
+    fn the_parts_reader_stops_at_the_first_part_it_refuses() {
+        let b = TRUE_BOUNDARY;
+        let payment = r#"{"transaction":"","derivationPrefix":"p","derivationSuffix":"s"}"#;
+        let many = 100_000;
+        let part = |name: &str, data: &str| {
+            format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{data}\r\n")
+        };
+        let header = format!("multipart/form-data; boundary={b}");
+        for (lead, refused_at) in [
+            (vec![part("x-bsv-payment", payment), part("body", "1")], 3),
+            (vec![part("x-bsv-payment", payment), part("z", "1")], 2),
+            (
+                vec![
+                    part("x-bsv-payment", payment),
+                    part("x-bsv-payment", payment),
+                ],
+                2,
+            ),
+            (vec![part("body", "1"), part("x-bsv-payment", payment)], 3),
+        ] {
+            let mut body = lead.concat();
+            for _ in 0..many {
+                body.push_str(&part("p", ""));
+            }
+            body.push_str(&format!("--{b}--\r\n"));
+            let bytes = body.into_bytes();
+            PARTS_READ.with(|n| n.set(0));
+            assert!(matches!(
+                split_content_type(&header, bytes.clone()),
+                Err(AuthCloudflareError::MalformedPayment(_))
+            ));
+            assert_eq!(PARTS_READ.with(|n| n.get()), refused_at, "split");
+            PARTS_READ.with(|n| n.set(0));
+            assert_eq!(
+                read_multipart_payment(&header, &bytes, usize::MAX),
+                MultipartRead::Malformed
+            );
+            assert_eq!(PARTS_READ.with(|n| n.get()), refused_at, "door");
+        }
+        // A form with no payment part is the request's own, read to its end
+        // and handed on, as before.
+        let mut own = String::new();
+        for _ in 0..1000 {
+            own.push_str(&part("p", ""));
+        }
+        own.push_str(&format!("--{b}--\r\n"));
+        assert_eq!(
+            read_multipart_payment(&header, own.as_bytes(), usize::MAX),
+            MultipartRead::NoPayment
+        );
+        // A part that is not the form's before the payment part: refused.
+        let late = [
+            part("z", "1"),
+            part("x-bsv-payment", payment),
+            format!("--{b}--\r\n"),
+        ]
+        .concat();
+        assert_eq!(
+            read_multipart_payment(&header, late.as_bytes(), usize::MAX),
+            MultipartRead::Malformed
+        );
     }
 }

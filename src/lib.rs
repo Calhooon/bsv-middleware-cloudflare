@@ -177,10 +177,7 @@ pub use middleware::auth::{
     seal_lane_response_text, sign_json_response, sign_response, AuthMiddlewareOptions, AuthResult,
     AuthSession, LaneAuth, LaneAuthResult, SessionLaneOptions,
 };
-#[allow(deprecated)]
-pub use middleware::multipart::{
-    prepare_multipart_payment, split_multipart_payment, MultipartPayment, PaymentPart,
-};
+pub use middleware::multipart::{split_multipart_payment, MultipartPayment, PaymentPart};
 #[allow(deprecated)]
 pub use middleware::payment::{
     add_payment_headers, payment_headers, process_payment_with_storage,

@@ -1650,7 +1650,7 @@ mod tests {
 
     /// A random per-message nonce (`bsv_middleware_core::auth::generate_random_nonce`).
     fn generate_random_nonce() -> String {
-        core_auth::generate_random_nonce()
+        core_auth::generate_random_nonce().unwrap()
     }
 
     // Helper to create a test wallet
@@ -3436,6 +3436,158 @@ mod tests {
                 "{content_type}: {judged:?}"
             );
         }
+    }
+
+    /// Under a signature over the media type alone, a header boundary that
+    /// is a proper prefix of the body's own, or differs from it by one
+    /// character, opens nothing: refused unsigned. A form with no part opens
+    /// with its boundary only when nothing but one line break follows its
+    /// closing delimiter.
+    #[tokio::test]
+    async fn under_the_media_type_alone_a_header_boundary_must_be_the_bodys_own_exactly() {
+        let request_id = [9u8; 32];
+        let body = b"------Bsv1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n------Bsv1--\r\n";
+        for (content_type, body) in [
+            ("multipart/form-data; boundary=--", &body[..]),
+            ("multipart/form-data; boundary=-", &body[..]),
+            ("multipart/form-data; boundary=\"--\"", &body[..]),
+            ("multipart/form-data; boundary=----", &body[..]),
+            ("multipart/form-data; boundary=----Bsv", &body[..]),
+            ("multipart/form-data; boundary=----Bsv2", &body[..]),
+            ("multipart/form-data; boundary=b", &b"--b--x"[..]),
+            ("multipart/form-data; boundary=b", &b"--b--\r\n\r\n"[..]),
+            (
+                "multipart/form-data; boundary=b",
+                &b"--b--\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+        ] {
+            let message = signed_by_media_type_alone(&request_id, "prefix-boundary-nonce", body);
+            let judged = judged_at_the_door(
+                &message,
+                &request_id,
+                session_for(CLIENT_KEY_HEX, true),
+                content_type,
+                body,
+            )
+            .await;
+            match judged {
+                GeneralJudgement::Refused(refusal) => assert_eq!(
+                    refusal,
+                    AuthRefusal::InvalidSignature("Invalid message signature".into()),
+                    "{content_type}: {}",
+                    String::from_utf8_lossy(body)
+                ),
+                other => panic!("{content_type}: refused unsigned: {other:?}"),
+            }
+        }
+        for (content_type, body) in [
+            ("multipart/form-data; boundary=----Bsv1", &body[..]),
+            ("multipart/form-data; boundary=b", &b"--b--"[..]),
+            ("multipart/form-data; boundary=b", &b"--b--\r\n"[..]),
+        ] {
+            let message = signed_by_media_type_alone(&request_id, "true-boundary-nonce", body);
+            let judged = judged_at_the_door(
+                &message,
+                &request_id,
+                session_for(CLIENT_KEY_HEX, true),
+                content_type,
+                body,
+            )
+            .await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{content_type}: {judged:?}"
+            );
+        }
+    }
+
+    /// The door's judgement of `message` against `digests` alone.
+    async fn judged_by(
+        message: &AuthMessage,
+        session: StoredSession,
+        digests: &[[u8; 32]],
+    ) -> GeneralJudgement {
+        let store = store_with(session).await;
+        judge_general_message_digest(
+            &test_wallet(SERVER_KEY_HEX),
+            message,
+            &store,
+            &door(),
+            NOW_MS,
+            digests,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A host that verifies by itself is handed every candidate digest in
+    /// order ([`CloudflareTransport::extract_auth_message_digests`]): the
+    /// content type whole first, then by its media type alone when the body
+    /// opens with its boundary. A multipart request signed whole (as the
+    /// reference's client and bsv-rs's `AuthFetch` sign it) verifies by the
+    /// first; the one digest of
+    /// [`CloudflareTransport::extract_auth_message_digest`] is the last
+    /// candidate, against which it fails.
+    #[tokio::test]
+    async fn a_host_that_verifies_by_itself_is_handed_every_candidate_digest() {
+        let content_type = "multipart/form-data; boundary=XyZb0undary";
+        let body = b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n";
+        let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+        let digests = CloudflareTransport::request_digests(
+            &request_id,
+            "POST",
+            "/protected",
+            "",
+            [("Content-Type", content_type)],
+            body,
+        )
+        .unwrap();
+        assert_eq!(digests.len(), 2);
+        let candidates = digests.clone();
+        assert!(matches!(
+            judged_by(&message, session.clone(), &candidates[..1]).await,
+            GeneralJudgement::Accepted(_)
+        ));
+        let one = CloudflareTransport::one_digest(&digests).unwrap();
+        assert_eq!(one, candidates[1]);
+        assert!(matches!(
+            judged_by(&message, session, &[one]).await,
+            GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
+        ));
+
+        // Signed by the media type alone: the second candidate verifies.
+        let message = signed_by_media_type_alone(&request_id, "media-type-candidates", body);
+        assert!(matches!(
+            judged_by(
+                &message,
+                session_for(CLIENT_KEY_HEX, true),
+                &candidates[1..]
+            )
+            .await,
+            GeneralJudgement::Accepted(_)
+        ));
+        assert!(matches!(
+            judged_by(
+                &message,
+                session_for(CLIENT_KEY_HEX, true),
+                &candidates[..1]
+            )
+            .await,
+            GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
+        ));
+
+        // A body that does not open with its boundary: the whole form alone.
+        let digests = CloudflareTransport::request_digests(
+            &request_id,
+            "POST",
+            "/protected",
+            "",
+            [("Content-Type", content_type)],
+            b"not a form",
+        )
+        .unwrap();
+        assert_eq!(digests.len(), 1);
+        assert_eq!(CloudflareTransport::one_digest(&digests), Some(digests[0]));
     }
 
     /// The content type signed whole binds its boundary: such a request is

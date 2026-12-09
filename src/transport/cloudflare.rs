@@ -213,13 +213,18 @@ impl CloudflareTransport {
 
     /// Extract a message and one owned body, hashing its signed frame incrementally.
     /// General messages have no payload copy; verify the returned digest.
-    /// The digest is of the frame with the content type by its media type
-    /// alone ([`signable_request_headers`]), a `multipart/form-data` content
-    /// type with parameters by its media type only when the body opens with
-    /// the boundary it names (whole otherwise); the middleware's own door
-    /// ([`process_auth`](crate::process_auth) and its twins) also reads a
-    /// `multipart/form-data` content type signed whole
-    /// ([`signable_request_header_forms`]).
+    ///
+    /// The one digest is the LAST candidate of
+    /// [`Self::extract_auth_message_digests`]: for a `multipart/form-data`
+    /// content type with parameters whose body opens with the boundary it
+    /// names, the content type by its media type alone; otherwise the content
+    /// type whole. A multipart request whose client signed the content type
+    /// whole (as the reference's client and bsv-rs's `AuthFetch` sign it)
+    /// does not verify against it when its body opens with its boundary. A
+    /// host that verifies by itself calls
+    /// [`Self::extract_auth_message_digests`] and tries every candidate;
+    /// [`process_auth`](crate::process_auth) and its twins remain the
+    /// documented way and try them all.
     ///
     /// The body is read as [`Self::extract_auth_message`] reads it.
     pub async fn extract_auth_message_digest(
@@ -230,8 +235,38 @@ impl CloudflareTransport {
         Ok((
             message,
             body.map(BoundedBody::into_vec).unwrap_or_default(),
-            digests.last().copied(),
+            Self::one_digest(&digests),
         ))
+    }
+
+    /// Extract a message and one owned body, with EVERY candidate digest of
+    /// its signed frame, in order: the content type whole first
+    /// ([`signable_request_header_forms`]); then, for a `multipart/form-data`
+    /// content type with parameters and only where the body opens with the
+    /// boundary it names, the content type by its media type alone
+    /// ([`signable_request_headers`]). A request whose content type is not
+    /// multipart has one candidate. A host that verifies by itself accepts
+    /// the message when its signature verifies against any candidate, as
+    /// [`process_auth`](crate::process_auth) does. A handshake message has
+    /// none.
+    ///
+    /// The body is read as [`Self::extract_auth_message`] reads it.
+    pub async fn extract_auth_message_digests(
+        req: &mut Request,
+    ) -> Result<(AuthMessage, Vec<u8>, Vec<[u8; 32]>)> {
+        let body = Self::read_body_at_defaults(req).await?;
+        let (message, body, digests) = Self::message_from_body(req, true, body)?;
+        Ok((
+            message,
+            body.map(BoundedBody::into_vec).unwrap_or_default(),
+            digests,
+        ))
+    }
+
+    /// The one digest [`Self::extract_auth_message_digest`] answers: the
+    /// last candidate.
+    pub(crate) fn one_digest(digests: &[[u8; 32]]) -> Option<[u8; 32]> {
+        digests.last().copied()
     }
 
     /// Read the request's body with [`read_bounded`], the ONE bounded
@@ -1348,6 +1383,7 @@ mod body_bound_tests {
         for name in [
             "pub async fn extract_auth_message(",
             "pub async fn extract_auth_message_digest(",
+            "pub async fn extract_auth_message_digests(",
         ] {
             let from = &src[src.find(name).unwrap()..];
             let body = &from[..from.find("\n    }\n").unwrap()];
