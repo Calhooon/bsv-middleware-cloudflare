@@ -146,9 +146,7 @@ where
 /// multipart content type with parameters, the same headers with its media
 /// type alone, as a client that signs every content type by its media type
 /// writes them. A door verifies the message's signature against each form in
-/// turn. Reading both opens nothing: each form is a function of this
-/// request's own header, and only the holder of the signing key makes a
-/// signature that verifies against either.
+/// turn.
 ///
 /// # Errors
 ///

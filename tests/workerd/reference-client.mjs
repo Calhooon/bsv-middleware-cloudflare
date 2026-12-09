@@ -334,36 +334,54 @@ try {
   })
 
   // A multipart request whose boundary is changed on the way, after the
-  // client signed its content type whole: the door refuses the signature,
-  // 401 ERR_INVALID_AUTH, signed in the client's session, so the client
-  // reads the refusal as the server's answer and sends the request once.
-  await check('a multipart boundary changed after signing: 401 ERR_INVALID_AUTH, signed, sent once', async () => {
+  // client signed its content type whole: the door refuses the signature
+  // as the reference's server refuses one, 401 and unsigned (the body
+  // {"status":"error","code":"ERR_INVALID_AUTH","description":"Invalid message signature"}),
+  // and the client meets it as it meets the reference's own unsigned 401.
+  await check('a multipart boundary changed after signing: 401 ERR_INVALID_AUTH, unsigned', async () => {
     const wallet = new CoinlessWallet()
-    let general = 0
-    let signature = null
+    const answers = []
     const changing = async (url, init = {}) => {
       const headers = new Headers(init.headers ?? {})
       const type = headers.get('content-type') ?? ''
       if (type.startsWith('multipart/form-data')) {
-        general++
         headers.set('content-type', type.replace('boundary=b0undary', 'boundary=Changed'))
         const answer = await mf.dispatchFetch(String(url), { ...init, headers })
-        signature = answer.headers.get('x-bsv-auth-signature')
+        answers.push({
+          status: answer.status,
+          signature: answer.headers.get('x-bsv-auth-signature'),
+          body: await answer.clone().text()
+        })
         return answer
       }
       return await mf.dispatchFetch(String(url), init)
     }
     const changed = new AuthFetch(wallet, undefined, undefined, undefined, {}, changing)
-    const response = await changed.fetch(`${DOOR}/paid`, {
-      method: 'POST',
-      headers: { 'content-type': 'multipart/form-data; boundary=b0undary' },
-      body: '--b0undary\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b0undary--\r\n',
-      allowPayments: false
-    })
-    assert.equal(response.status, 401)
-    assert.equal((await json(response)).code, 'ERR_INVALID_AUTH')
-    assert.ok(signature, 'the refusal is signed')
-    assert.equal(general, 1)
+    let outcome
+    try {
+      const response = await changed.fetch(`${DOOR}/paid`, {
+        method: 'POST',
+        headers: { 'content-type': 'multipart/form-data; boundary=b0undary' },
+        body: '--b0undary\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b0undary--\r\n',
+        allowPayments: false
+      })
+      outcome = `answered ${response.status}`
+    } catch (error) {
+      outcome = `threw: ${error.message}`
+    }
+    console.log(`     the client: ${outcome}; general requests sent: ${answers.length}`)
+    for (const answer of answers) {
+      assert.equal(answer.status, 401)
+      assert.equal(answer.signature, null, 'the refusal is unsigned')
+      assert.equal(
+        answer.body,
+        '{"status":"error","code":"ERR_INVALID_AUTH","description":"Invalid message signature"}'
+      )
+    }
+    // The reference's client reads an unsigned 401 by its status and its
+    // missing auth headers alone: it throws, having sent the request once.
+    assert.match(outcome, /^threw: Received HTTP 401 Unauthorized from .* without valid BSV authentication/)
+    assert.equal(answers.length, 1)
     assert.equal(wallet.payments, 0)
   })
 
