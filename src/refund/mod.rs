@@ -288,10 +288,12 @@ pub async fn issue_refund_with_derivation(
 ///
 /// A DOOR CALLS IT with the derivation it saved before the call, when it
 /// holds no receipt: after [`RefundError::ProcessAction`], and on a restart
-/// with a refund whose outcome it does not know. It lists every action
-/// under the derivation's label, the failed ones too, keeps those whose
-/// output 0 pays the client's key under that derivation, and answers by
-/// their statuses.
+/// with a refund whose outcome it does not know, and with the client key
+/// the issue used. It lists every action under the derivation's label,
+/// the failed ones too, and answers by their statuses. The label is the
+/// derivation's alone, so an action under it whose output 0 pays another
+/// key is a refund under the same derivation to another client key: it
+/// counts as live.
 ///
 /// It reads the listing until it holds still: a round is four listings
 /// (the label alone, beside the reference's failed-actions label, alone
@@ -305,7 +307,9 @@ pub async fn issue_refund_with_derivation(
 /// listing reads every page (100 actions a page, by offset, until the
 /// server's `totalActions` is reached or a page comes back short); more
 /// than 1,000 actions under the label is
-/// [`PaymentRefundError::ListActions`].
+/// [`PaymentRefundError::ListActions`], and so is a listing whose paging
+/// cannot be trusted: one that lists a txid twice, reads more actions than
+/// the server's `totalActions`, or comes back short before that count.
 ///
 /// THE DOOR'S CONTRACT (stated in the README's Refunds section, "The
 /// door's contract"): every recovery's answer holds under two conditions.
@@ -323,13 +327,14 @@ pub async fn issue_refund_with_derivation(
 /// derivation is for recovering a receipt.
 ///
 /// Each action under the label is taken (`sending`, `unproven`,
-/// `completed`, with a txid), `failed` with a txid (handed to the server,
-/// which may still send it), not yet decided (`unsigned`, `unprocessed`,
-/// `nosend`, `nonfinal`, any other status, a taken one with no txid, or
-/// one whose output 0, or its locking script, the listing leaves out), or
-/// not counted (`failed` with no txid, whatever its outputs; one whose
-/// listed output 0 pays another key). Every action but a not-counted one
-/// is live. The statuses answer:
+/// `completed`, with a txid, its output 0 paying the client's key),
+/// `failed` with a txid (handed to the server, which may still send it,
+/// whatever its outputs), not yet decided (`unsigned`, `unprocessed`,
+/// `nosend`, `nonfinal`, any other status, a taken one with no txid, one
+/// not `failed` whose output 0, or its locking script, the listing leaves
+/// out or lists as the empty string, or one whose listed output 0 pays
+/// another key), or not counted (`failed` with no txid, whatever its
+/// outputs). Every action but a not-counted one is live. The statuses answer:
 ///
 /// - a `completed` refund: its receipt. Two `completed` refunds come only
 ///   from one derivation used twice: the one whose txid is the smaller as

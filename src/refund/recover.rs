@@ -92,14 +92,17 @@ struct Taken<'a> {
 /// `bsv-wallet-infra-cloudflare` 0.7.11 or later does, and a caller that
 /// serializes issue and recovery per refund).
 ///
-/// Every action under the label whose output 0 pays the key, or whose
-/// output 0 or its locking script the listing leaves out (and, from a
-/// payment, whose transaction spends the payment when its bytes can be
-/// read), is TAKEN (`sending`, `unproven`, `completed`, with a txid and
-/// output 0 listed), MAY COME BACK (`failed` with a txid and output 0
-/// listed: it was handed to the server, which may send it after all),
-/// UNDECIDED (any other status, a taken one with no txid, or output 0 not
-/// listed), or was never handed over (`failed` with no txid, whatever its
+/// Every action under the label (from a payment, those whose output 0
+/// pays the key, or whose output 0 or its locking script the listing
+/// leaves out or lists as the empty string, and whose transaction spends
+/// the payment when its bytes can be read; by derivation, every one) is
+/// TAKEN (`sending`, `unproven`, `completed`, with a txid and output 0
+/// paying the key), MAY COME BACK (`failed` with a txid, whatever its
+/// outputs: it was handed to the server, which may send it after all),
+/// UNDECIDED (any other status, a taken one with no txid, output 0 not
+/// listed, or by derivation output 0 paying another key: the label is the
+/// derivation's alone, so that is a refund under it to another client
+/// key), or was never handed over (`failed` with no txid, whatever its
 /// outputs: not counted). The others are LIVE.
 ///
 /// A `completed` refund is answered (by derivation, of two the one whose
@@ -135,8 +138,12 @@ pub(super) async fn recover_with<S: RecoverStorage>(
         }
         let satoshis = match output_0(action, wanted.locking_script) {
             Output0::Pays(satoshis) => Some(satoshis),
-            Output0::Other => continue,
-            Output0::NotListed => None,
+            // From a payment, another script is not this refund: a refund
+            // issued again spends the same output, so at most one is mined.
+            Output0::Other if wanted.spends.is_some() => continue,
+            // By derivation the label is the derivation's alone: another
+            // script is a refund under it to another client key.
+            Output0::Other | Output0::NotListed => None,
         };
         match (TAKEN.contains(&status), status, txid, satoshis) {
             (true, _, Some(txid), Some(satoshis)) => {
@@ -155,7 +162,7 @@ pub(super) async fn recover_with<S: RecoverStorage>(
                     read,
                 });
             }
-            (false, "failed", Some(txid), Some(_)) => {
+            (false, "failed", Some(txid), _) => {
                 if !spends_another_output(storage, txid, wanted).await {
                     may_come_back.push(txid);
                 }
@@ -285,6 +292,12 @@ pub(super) async fn list<S: RecoverStorage>(
     args: &Value,
 ) -> Result<Vec<Value>, PaymentRefundError> {
     let mut actions: Vec<Value> = Vec::new();
+    let mut txids: Vec<String> = Vec::new();
+    let untrusted = |why: &str| {
+        PaymentRefundError::ListActions(format!(
+            "the storage server's paging cannot be trusted: {why}"
+        ))
+    };
     loop {
         let mut page_args = args.clone();
         page_args["limit"] = json!(PAGE);
@@ -298,13 +311,39 @@ pub(super) async fn list<S: RecoverStorage>(
         };
         let total = answer.get("totalActions").and_then(Value::as_u64);
         let short = page.len() < PAGE;
+        for action in page {
+            let txid = action.get("txid").and_then(Value::as_str).unwrap_or("");
+            if !txid.is_empty() {
+                let txid = txid.to_ascii_lowercase();
+                if txids.contains(&txid) {
+                    return Err(untrusted(&format!("the action {txid} is listed twice")));
+                }
+                txids.push(txid);
+            }
+        }
         actions.extend(page.iter().cloned());
         if actions.len() > MOST_ACTIONS || total.is_some_and(|t| t > MOST_ACTIONS as u64) {
             return Err(PaymentRefundError::ListActions(
                 "more than 1,000 actions under the label: not read".to_string(),
             ));
         }
-        if short || total.is_some_and(|t| actions.len() as u64 >= t) {
+        if let Some(total) = total {
+            let read = actions.len() as u64;
+            if read > total {
+                return Err(untrusted(&format!(
+                    "{read} actions read of {total} counted"
+                )));
+            }
+            if short && read < total {
+                return Err(untrusted(&format!(
+                    "a short page after {read} actions of {total} counted"
+                )));
+            }
+            if read == total {
+                return Ok(actions);
+            }
+        }
+        if short {
             return Ok(actions);
         }
     }
@@ -377,9 +416,11 @@ enum Output0 {
     /// It pays the key: its listed satoshis, `None` when the listing gives
     /// none.
     Pays(Option<u64>),
-    /// It pays another locking script: not this refund.
+    /// It pays another locking script: from a payment not this refund; by
+    /// derivation a refund under the derivation to another client key.
     Other,
-    /// The listing gives no output 0, or no locking script for it.
+    /// The listing gives no output 0, or no locking script for it, or the
+    /// empty string as its locking script.
     NotListed,
 }
 
@@ -393,7 +434,8 @@ fn output_0(action: &Value, locking_script: &str) -> Output0 {
                 .iter()
                 .find(|o| o.get("outputIndex").and_then(Value::as_u64) == Some(0))
         })
-        .and_then(|first| Some((first, first.get("lockingScript")?.as_str()?)));
+        .and_then(|first| Some((first, first.get("lockingScript")?.as_str()?)))
+        .filter(|(_, script)| !script.is_empty());
     match script {
         None => Output0::NotListed,
         Some((first, script)) if script.eq_ignore_ascii_case(locking_script) => {
