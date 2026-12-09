@@ -283,7 +283,7 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-The fleet uses `1000000` units per input; a one-input P2PKH witness needs 490.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 490.
 A work decline is this host's, not the payer's: not judged, 422 `ERR_PAYMENT_WORK`
 (`WorkNotJudged`), with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
@@ -415,10 +415,10 @@ Known divergences (architectural, not bugs):
 - **Payment internalizes via HTTP to a wallet storage server**, not a local `WalletInterface`. Required for Workers (no local wallet possible).
 - **No SPV on the middleware's own path.** `process_payment_with_storage` checks output 0's script and amount and nothing else about the transaction: no merkle proof is checked against a block header there. Whether the payment is real and confirmable is left to the wallet storage server's `internalizeAction`, which this crate does not verify. Run `verify_brc29_payment` (through a header service) before it when a proof must be checked.
 
-Deliberate hardening divergences (the reference is weaker here; security audit findings #30/#44):
+Where this crate answers more strictly than the reference:
 - **Auth replay protection.** The TS stack (`@bsv/sdk` `Peer.processGeneralMessage`) never records consumed per-request nonces, so a byte-identical signed request replays successfully there for the whole session TTL. This crate consumes each `(session nonce, x-bsv-auth-nonce)` pair and rejects duplicates with `401 ERR_REPLAYED_REQUEST`. See `middleware::auth` docs for the exact residual window under eventually-consistent KV.
 - **Every authentication refusal is a 401 answer (0.4.1).** The reference answers `401 UNAUTHORIZED` only when no auth headers are present; a general message its SDK refuses (another identity's key over the session, a bad signature, a session that never completed its handshake) is swallowed by the `Peer` and never answered. Here each of those is `401 ERR_INVALID_AUTH` (`ERR_SESSION_NOT_FOUND` for an unknown session), from `process_auth*` as an `AuthResult::Response` with CORS, so `AuthFetch`-class clients re-handshake; an `Err` from `process_auth*` is a fault (storage, the server's key, the transport), the host's 500.
-- **`accepted` gate.** As the reference's door (`payment-express-middleware/src/index.ts:166-175`, `:306-308`): a wallet result that is not newly accepted (`accepted` not `true`, or `isMerge` present and not `false`) is 409 `ERR_PAYMENT_REPLAYED`, never a new challenge, and never reaches the handler; its body also names the payment's `txid` and `derivationPrefix`, for a payer or a host to settle it by hand.
+- **`accepted` gate.** As the reference's door (`payment-express-middleware/src/index.ts:166-175`, `:306-308`): a wallet result that is not newly accepted (`accepted` not `true`, or `isMerge` present and not `false`) is 409 `ERR_PAYMENT_REPLAYED`, never a new challenge, and never reaches the handler; its body also names the payment's `txid`, `derivationPrefix`, `derivationSuffix` and the payer's `senderIdentityKey`, and the door logs one line with the same four, for a payer or a host to settle it by hand. One answer is served instead: `accepted: true, isMerge: true` on a payment presented again after this door's attempt with it ended in a wallet error, where the claim store answers `PrefixClaim::Retaken` (`D1PrefixStore` does, `KvPrefixStore` does not) and every door that shares the wallet identity uses that store (`docs/REFERENCE-DIFFERENCES.md`). A wallet call that ends in an error is 400 `ERR_PAYMENT_FAILED` with the door's own sentence; the wallet's text is logged alone.
 - **The paying output's script.** `payment-express-middleware` 2.1.9 reads output 0's satoshis and refuses below the price with `400 ERR_INVALID_PAYMENT`, and leaves the script to its wallet's signer. Here the storage server is not a signer, so output 0 must also pay this server's BRC-29 derived key; a short or misdirected payment gets the reference's `400 ERR_INVALID_PAYMENT` with the quote kept (no fresh challenge, the prefix not consumed), before the storage is called (0.3.8 answered 402 with a fresh challenge; 400 since 0.4.0).
 - **M14 payment derivation prefixes.** Each prefix binds its first subject txid forever before any wallet call. Another txid is refused with 400 `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund. The same txid is refused while held or served, with the reference's 409 `ERR_PAYMENT_REPLAYED` ("This payment was already used."); an internalize error releases only its own attempt for an identical retry. Wallet rejection keeps the binding held. `process_payment` was removed in 0.7.0.
 
@@ -487,8 +487,7 @@ The check runs, in order:
    the service cannot answer for (outage, timeout, HTTP error, height not yet indexed) is `Unverifiable` with
    `HeaderLookupFailed { height, .. }` (the server's own condition: 503-class, the quote kept, the client retries the
    same payment), and a root that differs from the header is `RootMismatch` (a fraud signal). 0.3.x accepted the first
-   case with a logged warning; 0.4.0 fails closed, by the project's ruling of 2026-10-08: an unchecked root is not
-   evidence.
+   case with a logged warning; 0.4.0 fails closed: an unchecked root is not evidence.
 
 > **Warning: a header service URL is required.** The crate ships no header service and never skips SPV silently.
 > Pass the base URL of your own ChainTracks-compatible service as `header_url` (for example a ChainTracks deployment
@@ -546,13 +545,13 @@ verification and before the wallet, then sign any `PrefixGate::Refuse` body.
 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, with the quote and prefix kept,
 no fresh challenge, and `Retry-After: 5`. Pass `FaultPosture::Closed` at every
 host and pass `Refuse { status, body, headers }` through `sign_json_response`.
-`FaultPosture::Open` is deprecated by the owner's ruling of 2026-10-19;
+`FaultPosture::Open` is deprecated;
 it returns `Fault` for one compatibility release only. The stock payment path
 returns the same 503 on a `PaymentPrefixStore` fault.
 
 | Claim-store failure | Status | Code | Retry |
 |---|---|---|---|
-| Store fault, missing `CLAIMS`, or invalid txid shape (fleet `Closed`); stock store fault | 503 | `ERR_PAYMENT_UNAVAILABLE` | `retryable: true`, `Retry-After: 5`; same payment, quote and prefix kept |
+| Store fault, missing `CLAIMS`, or invalid txid shape (`payment_prefix_gate`, `Closed`); stock store fault | 503 | `ERR_PAYMENT_UNAVAILABLE` | `retryable: true`, `Retry-After: 5`; same payment, quote and prefix kept |
 
 No refusal body includes either transaction's txid. `release_payment_prefix`
 retains the binding. `claim_payment_nonce` / `release_payment_nonce` and

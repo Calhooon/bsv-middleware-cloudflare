@@ -509,7 +509,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
         .map(|p| p + start)
 }
 
-/// Extract the `name` value from a Content-Disposition header line.
+/// Extract the `name` parameter's value from a Content-Disposition header
+/// line, read as a parameter (`; name=...`), never inside another parameter
+/// such as `filename`.
 ///
 /// `Content-Disposition: form-data; name="x-bsv-payment"` → `Some("x-bsv-payment")`
 fn extract_part_name(headers: &str) -> Option<String> {
@@ -518,20 +520,19 @@ fn extract_part_name(headers: &str) -> Option<String> {
         if !lower.starts_with("content-disposition:") {
             continue;
         }
-        // Try name="quoted"
-        if let Some(idx) = line.find("name=\"") {
-            let start = idx + 6;
-            if let Some(end) = line[start..].find('"') {
-                return Some(line[start..start + end].to_string());
+        for param in line["content-disposition:".len()..].split(';').skip(1) {
+            let Some((key, value)) = param.split_once('=') else {
+                continue;
+            };
+            if !key.trim().eq_ignore_ascii_case("name") {
+                continue;
             }
-        }
-        // Try name=unquoted
-        if let Some(idx) = line.find("name=") {
-            let start = idx + 5;
-            let end = line[start..]
-                .find([';', ' ', '\r'])
-                .unwrap_or(line.len() - start);
-            return Some(line[start..start + end].to_string());
+            let value = value.trim_matches([' ', '\r', '\t']);
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            return Some(value.to_string());
         }
     }
     None
@@ -581,6 +582,28 @@ mod tests {
         assert_eq!(
             extract_part_name("content-disposition: form-data; name=\"body\""),
             Some("body".into())
+        );
+    }
+
+    /// A part's name is its disposition's `name` parameter, never the text
+    /// after `name=` inside another parameter such as `filename`.
+    #[test]
+    fn a_part_name_is_read_as_the_name_parameter_alone() {
+        assert_eq!(
+            extract_part_name("Content-Disposition: form-data; filename=\"a.txt\"; name=\"body\""),
+            Some("body".into())
+        );
+        assert_eq!(
+            extract_part_name("Content-Disposition: form-data; filename=\"x-bsv-payment\""),
+            None
+        );
+        assert_eq!(
+            extract_part_name("Content-Disposition: form-data; NAME=body; filename=b"),
+            Some("body".into())
+        );
+        assert_eq!(
+            extract_part_name("Content-Disposition: form-data; filename=a; name=x-bsv-payment"),
+            Some("x-bsv-payment".into())
         );
     }
 

@@ -587,12 +587,11 @@ async fn authenticate<S: SessionStorage + ?Sized>(
 
 /// Judge a general message over the store: the session it names, its
 /// identity binding (NEW-1), its signature under the SESSION's identity, its
-/// per-request nonce (single-use, audit #30), then the liveness touch. Every
+/// per-request nonce (single-use), then the liveness touch. Every
 /// refusal is a value ([`AuthRefusal`], rendered 401 by the door); `Err` is a
 /// storage or SDK fault only. Free of `Request`, `Response` and the clock
 /// (`now_ms` is the caller's), so the whole path executes under native
-/// `cargo test` (as the payment path's `decide_payment` does, audit finding
-/// #62).
+/// `cargo test` (as the payment path's `decide_payment` does).
 async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
     wallet: &ProtoWallet,
     message: &AuthMessage,
@@ -686,7 +685,7 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
         Err(fault) => return Err(fault),
     }
 
-    // Replay protection (audit finding #30): consume the per-request
+    // Replay protection: consume the per-request
     // nonce so a byte-identical replay of a signed request is rejected.
     //
     // Reference behavior: the TS stack (@bsv/auth-express-middleware 1.2.3 →

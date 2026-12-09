@@ -10,10 +10,10 @@
 //! [`UnverifiableReason`] says whose side it is on
 //! ([`UnverifiableReason::is_server_side`]): a header lookup the service
 //! could not answer is the server's (a 5xx of its own, the quote kept, the
-//! same payment retried later: the ruling of 2026-10-08); invalid bytes, a
+//! same payment retried later); invalid bytes, a
 //! spend the interpreter refuses, a missing output, a key that does not
-//! derive and a proof that is absent are the payer's (a 4xx, no fields: the
-//! ruling of 2026-10-09 on the no-root class). The core never serves on it,
+//! derive and a proof that is absent are the payer's (a 4xx, no fields).
+//! The core never serves on it,
 //! and neither may a host.
 //!
 //! No word and no reason is a count. A refusal of the bytes is for invalid
@@ -219,8 +219,7 @@ pub enum UnverifiableReason {
     /// this.
     KeyDerivation(String),
     /// The BEEF is valid and gives no root to check for `txid`: it carries
-    /// no BUMP, so nothing is proven. The payer's side (the ruling of
-    /// 2026-10-09): the server never fetches a missing proof; the payer
+    /// no BUMP, so nothing is proven. The payer's side: the server never fetches a missing proof; the payer
     /// sends a proven BEEF. A transaction with no input is invalid bytes to
     /// the reader (bsv-rs 0.4.1, [`InvalidBeef`](Self::InvalidBeef) with the
     /// kind `NoInputs` at its leading byte), refused before this word;

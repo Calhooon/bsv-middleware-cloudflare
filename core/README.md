@@ -181,7 +181,7 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-The fleet uses `1000000` units per input; a one-input P2PKH witness needs 490.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 490.
 A resource decline is payer-side, 400 `ERR_PAYMENT_INVALID`, with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
 total request work (Paid defaults to 30 seconds); this release adds no request clock.
@@ -245,7 +245,7 @@ service could not answer makes the verdict `Unverifiable` with `HeaderLookupFail
 closed, by the rule adopted 2026-10-08: an unchecked root is not evidence); every root matched is `Verified`.
 `verify_brc29_payment_verified` answers the same with the subject's txid (`VerifiedPayment { satoshis, txid }`).
 
-`UnverifiableReason` splits the class (the no-root ruling of 2026-10-09): `is_server_side()` is true for
+`UnverifiableReason` splits the class: `is_server_side()` is true for
 `HeaderLookupFailed` and `MiningContextUnavailable` (the host's 5xx with the quote kept; the same payment retried later) and false for every
 other reason (the payer's: the host's 4xx, no fields, another payment). `PaymentFault` (an `Err`) is the host's own
 fault alone: the server's key does not derive. A payer's bytes never produce an `Err`.
@@ -269,10 +269,13 @@ answer. A host implements it over whatever it has: an HTTP header service, a ser
 a fixture (`LookupFn` wraps a closure).
 
 **The stores are traits.** `PaymentPrefixStore` binds a derivation prefix to its first subject txid
-permanently (M14, BRC-105). `claim_prefix` returns `PrefixClaim::{Won, SameTransaction,
-OtherTransaction, Unknown}`. Only `Won` proceeds to the wallet. A released record can be re-taken
-only by its own txid; held and served records refuse even that txid. `release_prefix` retains the
-binding forever. The adapter provides `D1PrefixStore` (D1) and `KvPrefixStore` (KV).
+permanently (M14, BRC-105). `claim_prefix` returns `PrefixClaim::{Won, Retaken, SameTransaction,
+OtherTransaction, Unknown}`. Only `Won` and `Retaken` proceed to the wallet. A released record can be
+re-taken only by its own txid; held and served records refuse even that txid. `release_prefix`
+retains the binding forever. `Retaken` is a re-take of a released attempt answered by a store whose
+re-take is exact, used by every door that shares the wallet identity: on it alone a door serves a
+wallet answer of `accepted: true, isMerge: true`. Any other store answers a re-take `Won`. The adapter
+provides `D1PrefixStore` (D1, answers `Retaken`) and `KvPrefixStore` (KV, answers `Won`).
 
 **What a backend must offer.** A claim is one indivisible step against the backend: a
 compare-and-set, an upsert under a unique key read back in the same transaction, or a
@@ -338,8 +341,8 @@ them, declares no executor, and its tests run on `tokio`'s current-thread runtim
 (`conformance/brc29-payment-vectors.json`, 22 cases, the stack review repository's owned file) through
 `verify_brc29_payment` with a stub service, reading the file the way a second implementation does: from JSON only,
 and checks the outcome as well as the word: only `Verified` serves; `spv-lookup-error` is refused as `Unverifiable`
-with `fields.height` (the ruling of 2026-10-08, the server's side); `spv-no-root` and `spv-incomplete-beef` are
-refused as `Unverifiable` with no fields (the ruling of 2026-10-09, the payer's side, the refusal naming the absent
+with `fields.height` (the server's side); `spv-no-root` and `spv-incomplete-beef` are
+refused as `Unverifiable` with no fields (the payer's side, the refusal naming the absent
 transaction, nothing asked of the service). The copy under this crate's `conformance/` is shipped in the package so
 the published crate runs the vectors on its own; the repository root's copy is pinned to the owner's bytes by
 digest, and this copy byte-identical to it, by the Workers adapter's runner.

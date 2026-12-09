@@ -248,8 +248,8 @@ fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReas
 /// `BeefParseBudget::per_element_overhead_multiple`) the output check reads
 /// a payment under: each element of the BEEF (a BUMP, a transaction entry)
 /// may hold at most 96 times its own wire bytes in the reader's structures.
-/// 96 carries headroom above the worst shape bsv-rs's reader accepts, so the
-/// budget refuses no payment within the door's figure the reader reads. A
+/// 96 is above the widest shapes this crate's tests read near the door's
+/// figure (`tests/payment_parse_budget.rs`). A
 /// parse of a payment at the figure holds at most 614,400 × 96 = 58,982,400
 /// bytes, under half of a Worker isolate's 128 MB ("Memory per isolate",
 /// <https://developers.cloudflare.com/workers/platform/limits/>). When bsv-rs

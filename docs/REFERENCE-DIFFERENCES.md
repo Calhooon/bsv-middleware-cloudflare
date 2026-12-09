@@ -16,15 +16,17 @@ derivation prefix this server did not issue (400 `ERR_INVALID_DERIVATION_PREFIX`
 (400 `ERR_INVALID_PAYMENT`, before the prefix is claimed or the wallet called), output 0 below
 the price (400 `ERR_INVALID_PAYMENT`), the same payment presented again (409 `ERR_PAYMENT_REPLAYED`, before the
 wallet), a wallet result that is not newly accepted (`accepted` not `true`, or `isMerge` present and not `false`: 409
-`ERR_PAYMENT_REPLAYED`, never a new challenge), a fault of the store that records payments (503
-`ERR_PAYMENT_UNAVAILABLE`), a wallet that throws (400 `ERR_PAYMENT_FAILED`), a fault of the server's own (500
-`ERR_PAYMENT_INTERNAL`), and the paid header
+`ERR_PAYMENT_REPLAYED`, never a new challenge; one case is served, a row below), a fault of the store that records
+payments (503 `ERR_PAYMENT_UNAVAILABLE`), a wallet that throws (400 `ERR_PAYMENT_FAILED`, its description the door's
+own sentence; the wallet's text is logged alone, as the reference logs its error and answers its own sentence,
+`index.ts:143-149`, `:348-350`), a fault of the server's own (500 `ERR_PAYMENT_INTERNAL`), and the paid header
 `x-bsv-payment-satoshis-paid`. As the reference's door does, this door hands the wallet the transaction an Atomic BEEF
 declares and its own dependency closure alone (`toBinaryAtomic`, `index.ts:114-118`; here bsv-rs's
 `Beef::to_binary_atomic`).
 
 Beside the reference's members, some bodies carry the door's own: the 409 of a wallet result that is not newly accepted
-names the payment's `txid` and `derivationPrefix`, what a payer or a host needs to settle that payment by hand. Every
+names the payment's `txid`, `derivationPrefix` and `derivationSuffix` and the payer's `senderIdentityKey`, what a payer
+or a host needs to settle that payment by hand, and the door logs one line with the same four. Every
 503 this door gives is meant to be retried and carries `retryable: true` and `Retry-After: 5` (the reference's 503 body
 carries neither), signed where the door signs its answers: a fault of the store that records payments and a root the
 header service could not check (retry the same payment), a challenge that cannot be made (send the request again).
@@ -45,6 +47,9 @@ no Atomic prefix, by bsv-rs's rule for the transaction written last, and answers
 | A payment in the `x-bsv-payment` header on a request whose own body is multipart | 400 `ERR_MALFORMED_PAYMENT` at a door that reads multipart ("exactly one payment source", `index.ts:245-253`) | The header's payment is read, the request's multipart handed to the host as it came; a payment both in the header and in a multipart part is 400 `ERR_MALFORMED_PAYMENT` | A client that sends every payment in the header pays a multipart request this way. |
 | A multipart payment part with no `Content-Type`, or with another than `application/json` | 400 `ERR_MALFORMED_PAYMENT` (`multipartPayment.ts:96-101`) | Read as the payment JSON | The part's bytes are the payment; its JSON is read and judged as the header's is. |
 | Output 0 not locked to this server's BRC-29 derived key | Not judged by the middleware: the wallet judges it at `internalizeAction` | 400 `ERR_INVALID_PAYMENT` before the wallet, the quote kept | The storage server this door calls checks neither the amount nor the script. |
+| A payment presented again after this door's attempt with it ended in a wallet error, the wallet answering `accepted: true, isMerge: true` | 409 `ERR_PAYMENT_REPLAYED`: not newly accepted (`index.ts:166-175`, `:306-308`) | Served, where the claim store answers `PrefixClaim::Retaken` (the claim re-taken from this door's released attempt). Two conditions make it so: the claim store is exact (one re-take alone wins; `D1PrefixStore` answers `Retaken`, `KvPrefixStore` cannot and answers `Won`), and every door that shares a wallet identity uses one claim store. On any other claim a merge is the reference's 409 | The released attempt served nothing, and the exact re-take is this door's one attempt with the payment; the reference keeps no record per prefix and cannot tell this case from a payment served before. |
+| The `body` part of a multipart payment with no `Content-Type` | 400 `ERR_MALFORMED_PAYMENT` (`multipartPayment.ts:109`, `:146`) | Read: the part's bytes handed on with no content type | The part's bytes are the request's payload; its content type is handed on as it came. |
+| A multipart part header other than `Content-Disposition` and `Content-Type`, a part header written twice, a part-header block over 2,048 bytes or outside printable ASCII, a disposition other than `form-data; name="..."` with at most a `filename` after it, or a boundary outside 1 to 70 characters of the MIME token set | 400 `ERR_MALFORMED_PAYMENT` (`multipartPayment.ts:34-45`, `:67-71`; `receiverPaymentPayload.ts:64-73`) | Read: a part's name is the `name` parameter of its first disposition, its content type its first `Content-Type`, other part headers are not read; the boundary is the `boundary` parameter's value | This door reads the two parts it needs by name and content type. |
 
 ## The verifying doors (`verify_brc29_payment*`)
 
@@ -57,6 +62,14 @@ no counterpart for.
 | A script the verifier declines memory for under the host's memory bound | None | 422 `ERR_PAYMENT_MEMORY`, "not judged" | The memory bound is this host's, not a rule of the chain. |
 | A script the verifier declines work for under the host's work bound (when the host names one) | None | 422 `ERR_PAYMENT_WORK`, "not judged" | The work bound is this host's, not a rule of the chain. |
 | A proof whose root the header service could not check | None (no proof is checked) | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept | Nothing is served on an unchecked root. |
+
+## The auth door (`process_auth` and its twins)
+
+Cited against the reference's `packages/middleware/auth-express-middleware/src/index.ts`.
+
+| situation | the reference | this door | why this door answers so |
+|---|---|---|---|
+| A general request whose `x-bsv-auth-identity-key` header is not a compressed public key | 400 `ERR_AUTH_MALFORMED`, "The authentication request is malformed." (`index.ts:370-371`, `:928-937`) | 401 `ERR_INVALID_AUTH`, before any session is asked | This door answers every malformed auth message with its one auth refusal class. |
 
 ## Forms this door also reads
 

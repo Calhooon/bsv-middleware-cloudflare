@@ -53,8 +53,7 @@
 //! [`PaymentVerdict::Verified`] serves, and [`PaymentVerdict::Unverifiable`]
 //! is a refusal (fail closed, 2026-10-08): a server-side reason (a header
 //! the service could not answer for) is a 5xx with the quote kept, a
-//! payer-side reason (invalid bytes, a refused spend, no proof) is a 4xx
-//! (the no-root ruling of 2026-10-09).
+//! payer-side reason (invalid bytes, a refused spend, no proof) is a 4xx.
 //!
 //! ## The payment's bytes
 //!

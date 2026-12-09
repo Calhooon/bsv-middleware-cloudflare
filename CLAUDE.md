@@ -218,11 +218,9 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 
 | What | Where |
 |---|---|
-| Express auth middleware (reference) | `~/bsv/auth-express-middleware/` |
-| Express payment middleware (reference) | `~/bsv/payment-express-middleware/` |
-| BSV SDK (used for auth, wallet, transaction) | `~/bsv/bsv-rs/` (crates.io: `bsv-rs = "0.9.3"`) |
-| Consumer example | `~/bsv/rust-message-box/` |
-| Agent consumers | `~/bsv/agents/{banana-agent,claude-agent,...}` |
+| Express auth middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/auth-express-middleware/` |
+| Express payment middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/payment-express-middleware/` |
+| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.9.3"` |
 
 ## The Durable Object session backend (0.3.3)
 
