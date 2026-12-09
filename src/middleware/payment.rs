@@ -2788,7 +2788,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(matches!(decision, PaymentDecision::InternalizeError { .. }));
+            assert_eq!(decision, PaymentDecision::InternalizeError);
             assert!(
                 store.is_consumed(&prefix),
                 "when release fails the prefix stays consumed (client must re-challenge)"
@@ -3145,7 +3145,7 @@ mod tests {
             .await
             .unwrap();
             assert!(
-                matches!(first, PaymentDecision::InternalizeError { .. }),
+                matches!(first, PaymentDecision::InternalizeError),
                 "{first:?}"
             );
             let retry = decide_payment(
@@ -3258,7 +3258,7 @@ mod tests {
             .await
             .unwrap();
             assert!(
-                matches!(first, PaymentDecision::InternalizeError { .. }),
+                matches!(first, PaymentDecision::InternalizeError),
                 "{first:?}"
             );
             let retry = decide_payment(
