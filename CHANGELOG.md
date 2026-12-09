@@ -45,8 +45,8 @@ the refund's outcome unknown), call `refund::recover_refund`. A door on the olde
 `issue_refund_with_derivation`, saving the derivation before the call, and recovers with
 `recover_refund_by_derivation`. THE OLDER PATH'S ORDER: `RefundError::BeefConstruction` NOW MEANS NOT SENT;
 `RefundError::ProcessAction` STILL MEANS IT MAY HAVE BEEN SENT. THE NEW VARIANT
-`PaymentRefundError::NamedInputsShort` NEVER FOLLOWS A SEND; a door that matched that refusal as
-`PaymentRefundError::Refund(RefundError::CreateAction(_))` now meets it there. A door answers `InputUnavailable` with
+`PaymentRefundError::NamedInputsShort` NEVER FOLLOWS A SEND; a door matches that refusal there, not as
+`PaymentRefundError::Refund(RefundError::CreateAction(_))`. A door answers `InputUnavailable` with
 reason `HeldByAction` as "wait", `Retry-After` at least 35 minutes.
 
 ## Core 0.5.0 and adapter 0.8.0 - 2026-12-09

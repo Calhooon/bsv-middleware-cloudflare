@@ -506,7 +506,7 @@ fn payment_refund_key(
 ///
 /// `Ok(None)`: no taken refund of `payment` stands under its label, or the
 /// one standing does not pay the rule's key (a refund made under another
-/// derivation, which this crate made before 0.8.1). No answer is final: a
+/// derivation). No answer is final: a
 /// refund the server revives later (a `failed` one it sends after all) is
 /// found by a later call. Until the refund or the payment is proven, the
 /// AtomicBEEF holds what the server serves of the refund's ancestors; when
@@ -2074,8 +2074,7 @@ mod tests {
         );
     }
 
-    /// A refund paid under another derivation (as made before the rule) is
-    /// not the rule's: `None`.
+    /// A refund paid under another derivation is not the rule's: `None`.
     #[tokio::test]
     async fn a_refund_under_another_derivation_answers_none() {
         let mut server = server_with_payment(1_000, Answer::Dropped);
