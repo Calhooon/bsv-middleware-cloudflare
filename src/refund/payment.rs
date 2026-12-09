@@ -19,7 +19,6 @@
 use super::{signer, RefundError, RefundInfo};
 use crate::client::WorkerStorageClient;
 use bsv_middleware_core::refund::refund_locking_script;
-use bsv_sdk::auth::utils::create_nonce;
 use bsv_sdk::primitives::{to_base64, PrivateKey};
 use bsv_sdk::transaction::{Beef, Transaction};
 use bsv_sdk::wallet::ProtoWallet;
@@ -228,12 +227,19 @@ impl From<RefundError> for PaymentRefundError {
 /// Refund `satoshis` to the client from the payment output `payment` of
 /// `payment_satoshis`, spending that output and no other.
 ///
-/// The arguments after `payment_satoshis` are [`super::issue_refund`]'s. The
+/// The arguments after `payment_satoshis` are [`super::issue_refund`]'s;
+/// `originator` is not used: the refund's derivation is no nonce. The
 /// refund's transaction has one input, the payment output, signed with the
 /// key derived from the derivation data the server returns for it, and pays
 /// the client at output 0; when the refund is less than
 /// [`largest_full_refund`], the rest returns to the server's wallet as change.
 /// The action is labelled [`PaymentOutpoint::refund_label`].
+///
+/// Every refund it makes, full or partial, pays the client's BRC-29 key
+/// under [`super::refund_derivation`] of `payment`: the derivation prefix and
+/// suffix are computed from the outpoint by a stated rule, the same for
+/// every refund of that output, and the receipt can be rebuilt from the
+/// payment alone ([`super::recover_refund`]).
 ///
 /// Before any call: a txid that is not 64 hex characters, a refund of 0, or a
 /// refund above [`largest_full_refund`] of `payment_satoshis` is an error.
@@ -284,22 +290,16 @@ pub async fn issue_refund_from_payment(
     storage_url: Option<&str>,
 ) -> Result<RefundInfo, PaymentRefundError> {
     check_request(payment, payment_satoshis, satoshis)?;
+    // The refund's derivation is the rule's, not a nonce of this originator.
+    let _ = originator;
 
     let private_key = PrivateKey::from_hex(server_key)
         .map_err(|e| RefundError::KeyDerivation(format!("Invalid server key: {}", e)))?;
     let wallet = ProtoWallet::new(Some(private_key.clone()));
     let server_identity = wallet.identity_key().to_hex();
 
-    let refund_prefix = create_nonce(&wallet, None, Some(originator))
-        .await
-        .map_err(|e| RefundError::KeyDerivation(format!("Nonce creation: {}", e)))?;
-    let mut suffix_bytes = [0u8; 32];
-    getrandom::getrandom(&mut suffix_bytes)
-        .map_err(|e| RefundError::KeyDerivation(format!("RNG: {}", e)))?;
-    let refund_suffix = to_base64(&suffix_bytes);
-    let locking_script =
-        refund_locking_script(&wallet, client_identity_key, &refund_prefix, &refund_suffix)
-            .map_err(|e| RefundError::KeyDerivation(e.0))?;
+    let (refund_prefix, refund_suffix, locking_script) =
+        payment_refund_key(&wallet, client_identity_key, payment)?;
 
     let (client, auth) = connect(private_key, &server_identity, storage_url)
         .await
@@ -355,6 +355,20 @@ pub async fn refund_status(
         .await
         .map_err(|e| PaymentRefundError::ListActions(e.to_string()))?;
     status_from_list(&result, refund_txid)
+}
+
+/// The derivation prefix and suffix of a refund of `payment`, and the
+/// locking script of the client's key under them.
+fn payment_refund_key(
+    wallet: &ProtoWallet,
+    client_identity_key: &str,
+    payment: &PaymentOutpoint,
+) -> Result<(String, String, String), RefundError> {
+    let (refund_prefix, refund_suffix) = super::refund_derivation(payment);
+    let locking_script =
+        refund_locking_script(wallet, client_identity_key, &refund_prefix, &refund_suffix)
+            .map_err(|e| RefundError::KeyDerivation(e.0))?;
+    Ok((refund_prefix, refund_suffix, locking_script))
 }
 
 /// The figures of one refund from a payment.
@@ -985,6 +999,7 @@ mod tests {
         answer: Answer,
         calls: Vec<String>,
         processed: Option<String>,
+        processed_raw: Option<Vec<u8>>,
     }
 
     impl RefundStorage for FakeServer {
@@ -1004,6 +1019,7 @@ mod tests {
             let txid = args["txid"].as_str().unwrap().to_string();
             assert_eq!(signer::compute_txid(&raw), txid);
             self.processed = Some(txid.clone());
+            self.processed_raw = Some(raw.clone());
             match self.answer {
                 Answer::Sending => Ok(json!({
                     "sendWithResults": [{"txid": txid, "status": "sending"}],
@@ -1068,6 +1084,7 @@ mod tests {
             answer,
             calls: Vec::new(),
             processed: None,
+            processed_raw: None,
         }
     }
 
@@ -1559,5 +1576,48 @@ mod tests {
             list_actions_args(&p),
             json!({"labels": [p.refund_label()], "labelQueryMode": "any", "limit": 100})
         );
+    }
+
+    /// Every refund of a payment output pays the client under the rule's
+    /// derivation for that outpoint.
+    #[test]
+    fn a_refund_pays_under_the_rules_derivation() {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
+        let client = identity(CLIENT_KEY);
+        let p = payment();
+        let (prefix, suffix, script) = payment_refund_key(&wallet, &client, &p).unwrap();
+        assert_eq!(
+            (prefix.clone(), suffix.clone()),
+            crate::refund::refund_derivation(&p)
+        );
+        assert_eq!(
+            script,
+            refund_locking_script(&wallet, &client, &prefix, &suffix).unwrap()
+        );
+        let again = payment_refund_key(&wallet, &client, &p).unwrap();
+        assert_eq!(again, (prefix, suffix, script));
+    }
+
+    /// Two refunds of one payment output at two amounts, a full one and a
+    /// partial one, pay one locking script.
+    #[tokio::test]
+    async fn two_refunds_of_one_output_pay_one_script() {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
+        let client = identity(CLIENT_KEY);
+        let mut scripts = Vec::new();
+        for satoshis in [977, 600] {
+            let mut server = server_with_payment(1_000, Answer::Sending);
+            let p = server.payment.clone();
+            let (_, _, script) = payment_refund_key(&wallet, &client, &p).unwrap();
+            let r = refund(&client, &p, 1_000, satoshis, &script);
+            refund_with(&mut server, &wallet, &r, "a refund")
+                .await
+                .unwrap();
+            let raw = server.processed_raw.clone().unwrap();
+            let tx = Transaction::from_binary(&raw).unwrap();
+            assert_eq!(tx.outputs()[0].satoshis, Some(satoshis));
+            scripts.push(hex::encode(tx.outputs()[0].locking_script.to_binary()));
+        }
+        assert_eq!(scripts[0], scripts[1]);
     }
 }

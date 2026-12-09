@@ -19,7 +19,9 @@
 
 pub use bsv_middleware_core::refund::signer;
 
+mod derivation;
 mod payment;
+pub use derivation::refund_derivation;
 pub use payment::{
     issue_refund_from_payment, largest_full_refund, payment_refund_fee, refund_status,
     PaymentOutpoint, PaymentRefundError, RefundStatus, REFUND_FEE_RATE_SATS_PER_KB,
@@ -39,9 +41,13 @@ use bsv_sdk::wallet::ProtoWallet;
 pub struct RefundInfo {
     /// Base64-encoded AtomicBEEF transaction for the client to internalize.
     pub transaction: String,
-    /// HMAC-derived nonce used as the derivation prefix.
+    /// The derivation prefix (base64) the refund pays the client under. For
+    /// a refund from a payment, [`refund_derivation`]'s prefix of the
+    /// payment's outpoint.
     pub derivation_prefix: String,
-    /// Random base64 string used as the derivation suffix.
+    /// The derivation suffix (base64) the refund pays the client under. For
+    /// a refund from a payment, [`refund_derivation`]'s suffix of the
+    /// payment's outpoint.
     pub derivation_suffix: String,
     /// Server's identity public key (66-char hex compressed).
     pub sender_identity_key: String,
