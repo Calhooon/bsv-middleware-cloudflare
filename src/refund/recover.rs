@@ -6,7 +6,7 @@
 //! receive can be rebuilt: the server lists the refund's action under its
 //! label, and serves its transaction and its ancestors by `getBeefForTxid`.
 
-use super::{signer, PaymentOutpoint, PaymentRefundError, RefundError, RefundInfo};
+use super::{signer, PaymentOutpoint, PaymentRefundError, RefundInfo};
 use bsv_sdk::primitives::to_base64;
 use bsv_sdk::transaction::{Beef, MerklePath, Transaction};
 use serde_json::{json, Value};
@@ -16,7 +16,9 @@ use serde_json::{json, Value};
 const MAX_TRANSACTIONS: usize = 64;
 
 /// The statuses of an action the server took from `processAction`: what a
-/// refund's `Ok` was answered for.
+/// refund's `Ok` was answered for, in the order the chain holds them, the
+/// least first: a `completed` refund is proven, an `unproven` one taken by
+/// a broadcaster, a `sending` one not yet.
 const TAKEN: [&str; 3] = ["sending", "unproven", "completed"];
 
 /// The read calls a recovery makes, after the session.
@@ -53,7 +55,11 @@ pub(super) fn list_args(label: &str) -> Value {
 }
 
 /// The receipt of the taken refund `wanted` describes, or `None` when the
-/// server lists none.
+/// server lists none. Of several taken refunds that pass every check, the
+/// one at the best status ([`TAKEN`]); two or more at the best status are
+/// [`PaymentRefundError::RefundStands`] with every one's txid. A taken
+/// refund whose receipt cannot be assembled now is
+/// [`PaymentRefundError::RefundStands`] with its txid.
 pub(super) async fn recover_with<S: RecoverStorage>(
     storage: &mut S,
     wanted: &Wanted<'_>,
@@ -66,37 +72,51 @@ pub(super) async fn recover_with<S: RecoverStorage>(
         .get("actions")
         .and_then(Value::as_array)
         .ok_or_else(|| PaymentRefundError::ListActions("no actions list".into()))?;
+    let mut found = Vec::new();
     for action in actions {
-        let Some((txid, satoshis)) = taken_refund(action, wanted.locking_script) else {
+        let Some((txid, satoshis, rank)) = taken_refund(action, wanted.locking_script) else {
             continue;
         };
-        let (raw, proof) = match served(storage, txid).await? {
-            Some(served) => served,
-            None => return Err(beef_error(txid, "the server serves no transaction")),
+        let (raw, proof) = match served(storage, txid).await {
+            Ok(Some(served)) => served,
+            Ok(None) => return Err(stands(txid, "the server serves no transaction")),
+            Err(why) => return Err(stands(txid, &why)),
         };
-        if !spends_and_pays(&raw, satoshis, wanted) {
-            continue;
+        if spends_and_pays(&raw, satoshis, wanted) {
+            found.push((txid, satoshis, rank, raw, proof));
         }
-        let beef = atomic_beef(storage, txid, raw, proof).await?;
-        return Ok(Some(RefundInfo {
-            transaction: to_base64(&beef),
-            derivation_prefix: wanted.derivation_prefix.clone(),
-            derivation_suffix: wanted.derivation_suffix.clone(),
-            sender_identity_key: wanted.sender_identity_key.clone(),
-            satoshis,
-            txid: txid.to_ascii_lowercase(),
-        }));
     }
-    Ok(None)
+    let Some(best) = found.iter().map(|f| f.2).max() else {
+        return Ok(None);
+    };
+    found.retain(|f| f.2 == best);
+    if found.len() > 1 {
+        return Err(PaymentRefundError::RefundStands {
+            txids: found.iter().map(|f| f.0.to_ascii_lowercase()).collect(),
+            debug: format!(
+                "{} taken refunds stand as {}; which one the chain takes is not yet decided",
+                found.len(),
+                TAKEN[best]
+            ),
+        });
+    }
+    let (txid, satoshis, _, raw, proof) = found.remove(0);
+    let beef = atomic_beef(storage, txid, raw, proof).await?;
+    Ok(Some(RefundInfo {
+        transaction: to_base64(&beef),
+        derivation_prefix: wanted.derivation_prefix.clone(),
+        derivation_suffix: wanted.derivation_suffix.clone(),
+        sender_identity_key: wanted.sender_identity_key.clone(),
+        satoshis,
+        txid: txid.to_ascii_lowercase(),
+    }))
 }
 
-/// The txid and output 0's satoshis of a listed action the server took,
-/// whose output 0 pays `locking_script`.
-fn taken_refund<'a>(action: &'a Value, locking_script: &str) -> Option<(&'a str, u64)> {
+/// The txid, output 0's satoshis and the status's rank in [`TAKEN`] of a
+/// listed action the server took, whose output 0 pays `locking_script`.
+fn taken_refund<'a>(action: &'a Value, locking_script: &str) -> Option<(&'a str, u64, usize)> {
     let status = action.get("status").and_then(Value::as_str)?;
-    if !TAKEN.contains(&status) {
-        return None;
-    }
+    let rank = TAKEN.iter().position(|t| *t == status)?;
     let txid = action.get("txid").and_then(Value::as_str)?;
     if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -110,20 +130,20 @@ fn taken_refund<'a>(action: &'a Value, locking_script: &str) -> Option<(&'a str,
     if !script.eq_ignore_ascii_case(locking_script) {
         return None;
     }
-    Some((txid, first.get("satoshis").and_then(Value::as_u64)?))
+    Some((txid, first.get("satoshis").and_then(Value::as_u64)?, rank))
 }
 
 /// The transaction `txid` as `getBeefForTxid` serves it, and its merkle
 /// path when it is proven; `None` when the server does not serve it. The
-/// bytes served must hash to `txid`.
+/// bytes served must hash to `txid`. The error is why it was not read.
 async fn served<S: RecoverStorage>(
     storage: &mut S,
     txid: &str,
-) -> Result<Option<(Vec<u8>, Option<MerklePath>)>, PaymentRefundError> {
+) -> Result<Option<(Vec<u8>, Option<MerklePath>)>, String> {
     let answer = storage
         .get_beef_for_txid(txid)
         .await
-        .map_err(|e| beef_error(txid, &format!("getBeefForTxid: {e}")))?;
+        .map_err(|e| format!("getBeefForTxid {txid}: {e}"))?;
     if answer.is_null() {
         return Ok(None);
     }
@@ -131,18 +151,14 @@ async fn served<S: RecoverStorage>(
         .get("rawTx")
         .and_then(Value::as_str)
         .and_then(|h| hex::decode(h).ok())
-        .ok_or_else(|| beef_error(txid, "getBeefForTxid answered no rawTx"))?;
+        .ok_or_else(|| format!("getBeefForTxid {txid} answered no rawTx"))?;
     if !signer::compute_txid(&raw).eq_ignore_ascii_case(txid) {
-        return Err(beef_error(
-            txid,
-            "getBeefForTxid served another transaction",
-        ));
+        return Err(format!("getBeefForTxid {txid} served another transaction"));
     }
     let proof = match answer.get("merklePath").and_then(Value::as_str) {
-        Some(h) => Some(
-            MerklePath::from_hex(h)
-                .map_err(|e| beef_error(txid, &format!("its merkle path: {e}")))?,
-        ),
+        Some(h) => {
+            Some(MerklePath::from_hex(h).map_err(|e| format!("the merkle path of {txid}: {e}"))?)
+        }
         None => None,
     };
     Ok(Some((raw, proof)))
@@ -185,26 +201,29 @@ async fn atomic_beef<S: RecoverStorage>(
     while let Some((raw, proof)) = pending.pop() {
         if proof.is_none() {
             let tx = Transaction::from_binary(&raw)
-                .map_err(|e| beef_error(txid, &format!("a transaction served: {e}")))?;
+                .map_err(|e| stands(txid, &format!("a transaction served: {e}")))?;
             for input in tx.inputs() {
                 let source = input
                     .get_source_txid()
-                    .map_err(|e| beef_error(txid, &e.to_string()))?
+                    .map_err(|e| stands(txid, &e.to_string()))?
                     .to_string();
                 if seen.contains(&source) {
                     continue;
                 }
                 if seen.len() >= MAX_TRANSACTIONS {
-                    return Err(beef_error(
+                    return Err(stands(
                         txid,
                         &format!("more than {MAX_TRANSACTIONS} unproven transactions"),
                     ));
                 }
                 seen.push(source.clone());
-                match served(storage, &source).await? {
+                match served(storage, &source)
+                    .await
+                    .map_err(|why| stands(txid, &why))?
+                {
                     Some(next) => pending.push(next),
                     None => {
-                        return Err(beef_error(
+                        return Err(stands(
                             txid,
                             &format!(
                                 "the server does not serve {source}, spent by an unproven \
@@ -217,16 +236,17 @@ async fn atomic_beef<S: RecoverStorage>(
         }
         let bump = proof.map(|p| beef.merge_bump(p));
         beef.merge_raw_tx(raw, bump)
-            .map_err(|e| beef_error(txid, &e.to_string()))?;
+            .map_err(|e| stands(txid, &e.to_string()))?;
     }
-    let subject = bsv_sdk::Txid::from_hex(txid).map_err(|e| beef_error(txid, &e.to_string()))?;
+    let subject = bsv_sdk::Txid::from_hex(txid).map_err(|e| stands(txid, &e.to_string()))?;
     beef.to_binary_atomic(subject)
-        .map_err(|e| beef_error(txid, &e.to_string()))
+        .map_err(|e| stands(txid, &e.to_string()))
 }
 
-/// The refund `txid` stands, and its AtomicBEEF could not be built.
-fn beef_error(txid: &str, why: &str) -> PaymentRefundError {
-    PaymentRefundError::Refund(RefundError::BeefConstruction(format!(
-        "the AtomicBEEF of refund {txid}: {why}"
-    )))
+/// The refund `txid` stands, and its AtomicBEEF could not be built now.
+fn stands(txid: &str, why: &str) -> PaymentRefundError {
+    PaymentRefundError::RefundStands {
+        txids: vec![txid.to_ascii_lowercase()],
+        debug: format!("the AtomicBEEF of refund {txid}: {why}"),
+    }
 }

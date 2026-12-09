@@ -74,13 +74,14 @@ pub enum RefundError {
     CreateAction(String),
     /// Local transaction signing failed.
     Signing(String),
-    /// processAction call to storage server failed. The server may hold
-    /// the refund and send it.
+    /// processAction call to storage server failed, or the server answered
+    /// the refund `failed`. The server may hold the refund and send it.
     ProcessAction(String),
-    /// BEEF envelope construction failed. From [`issue_refund`] and
-    /// [`issue_refund_with_derivation`]: before `processAction`, so the
-    /// refund was not sent. From a recovery: the refund stands, and its
-    /// AtomicBEEF could not be built from what the server serves.
+    /// BEEF envelope construction failed. Answered by [`issue_refund`] and
+    /// [`issue_refund_with_derivation`] alone, before `processAction`: the
+    /// refund was not sent. No recovery answers it: a refund that stands
+    /// and whose receipt cannot be assembled is
+    /// [`PaymentRefundError::RefundStands`].
     BeefConstruction(String),
 }
 
@@ -126,8 +127,12 @@ impl std::fmt::Display for RefundError {
 ///
 /// The AtomicBEEF is built before `processAction`:
 /// [`RefundError::BeefConstruction`] MEANS THE REFUND WAS NOT SENT (the
-/// action is aborted, best effort); [`RefundError::ProcessAction`] MEANS IT
-/// MAY HAVE BEEN SENT.
+/// action is aborted, best effort). `processAction`'s answer is read as
+/// [`issue_refund_from_payment`] reads it: a refund the server answers
+/// `failed` returns no receipt but [`RefundError::ProcessAction`], in the
+/// server's words. [`RefundError::ProcessAction`] MEANS IT MAY HAVE BEEN
+/// SENT: this function has no recovery, so the door holds the claim (the
+/// refund is owed and may stand) and does not issue another for it.
 pub async fn issue_refund(
     server_key: &str,
     client_identity_key: &str,
@@ -196,8 +201,14 @@ pub async fn issue_refund(
 ///
 /// The steps and the errors are [`issue_refund`]'s: the AtomicBEEF is built
 /// before `processAction`, so [`RefundError::BeefConstruction`] means the
-/// refund was not sent, and [`RefundError::ProcessAction`] means it may have
-/// been. A refund of a payment is made with
+/// refund was not sent; a failed `processAction` call, or a `failed`
+/// answer for the refund, is [`RefundError::ProcessAction`], which means
+/// it may have been sent. AFTER [`RefundError::ProcessAction`] THE DOOR
+/// CALLS [`recover_refund_by_derivation`] with the saved derivation:
+/// `Ok(None)` means no refund stands under it, and the door may issue the
+/// refund again under a NEW derivation; a receipt means the refund was
+/// taken; [`PaymentRefundError::RefundStands`] means it stands, and the
+/// door issues no other. A refund of a payment is made with
 /// [`issue_refund_from_payment`], which needs no saved derivation.
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_refund_with_derivation(
@@ -250,7 +261,9 @@ pub async fn issue_refund_with_derivation(
 
 /// The receipt of the refund [`issue_refund_with_derivation`] made under
 /// `derivation_prefix` and `derivation_suffix`, rebuilt from what the
-/// storage server holds: exactly the [`RefundInfo`] its `Ok` returns.
+/// storage server holds: the same refund its `Ok` returns (txid,
+/// derivation, amount, sender). Its AtomicBEEF may differ from `Ok`'s
+/// bytes: once the refund is mined it carries the refund's own proof.
 ///
 /// A DOOR CALLS IT with the derivation it saved before the call, when it
 /// holds no receipt: after [`RefundError::ProcessAction`], and on a restart
@@ -258,8 +271,27 @@ pub async fn issue_refund_with_derivation(
 /// the derivation's label and answers as [`recover_refund`] does, with
 /// the same checks (the action taken, output 0 paying the client's key
 /// under that derivation) save the outpoint, which this path has none of.
-/// `Ok(None)`: no taken refund stands under that label; no answer is final.
-/// A derivation that is not one [`issue_refund_with_derivation`] takes is
+/// Of two or more taken refunds under the label (a derivation used
+/// twice), it returns the `completed` one over an `unproven` one, an
+/// `unproven` one over a `sending` one, and none when two or more stand
+/// at the best status.
+///
+/// `Ok(None)`: no taken refund stands under that label; the door may issue
+/// the refund again, under a NEW derivation. No answer is final. A receipt
+/// recovered from a `sending` or `unproven` refund can still end failed,
+/// as `Ok`'s can.
+///
+/// [`PaymentRefundError::RefundStands`] FOLLOWS A SEND: THE REFUND STANDS
+/// ON THE SERVER AND ITS RECEIPT CANNOT BE ASSEMBLED NOW. A DOOR MUST NOT
+/// ISSUE ANOTHER REFUND ON IT: it keeps what it owes and calls again
+/// later. It is the answer when a `getBeefForTxid` call fails, when the
+/// server does not serve the refund or an unproven ancestor of it (while
+/// the refund's inputs are unproven, a storage server that serves one
+/// transaction a call, as `bsv-wallet-infra-cloudflare` does, usually
+/// cannot serve their ancestors), and when two refunds stand at the best
+/// status. A failed session or `listActions` call is
+/// [`PaymentRefundError::ListActions`]. A derivation that is not one
+/// [`issue_refund_with_derivation`] takes is
 /// [`PaymentRefundError::Refund`] with [`RefundError::KeyDerivation`],
 /// before any call.
 pub async fn recover_refund_by_derivation(
@@ -361,10 +393,15 @@ async fn refund_from_coins<S: payment::RefundStorage>(
         "isNewTx": true, "isNoSend": false,
         "isDelayed": false, "isSendWith": false,
     });
-    storage
+    let answer = storage
         .process_action(process_args)
         .await
         .map_err(RefundError::ProcessAction)?;
+    if let Some(log) = payment::failed_in_answer(&answer, &txid) {
+        return Err(RefundError::ProcessAction(format!(
+            "the server answered refund {txid} failed and did not broadcast it: {log}"
+        )));
+    }
 
     // 5b. Relinquish the refund output so the wallet doesn't track it as
     //     spendable — it belongs to the recipient, not us. Best-effort.

@@ -177,6 +177,15 @@ fn the_auth_and_payment_types_keep_their_paths_and_fields() {
             crate::refund::PaymentRefundError::ZeroAmount.input_unavailable_reason();
         assert!(reason.is_none());
         let _ = crate::refund::InputUnavailableReason::HeldByAction.as_str();
+        // 0.8.1: a recovery's answer that the refund stands.
+        let stands = crate::refund::PaymentRefundError::RefundStands {
+            txids: vec!["ab".repeat(32)],
+            debug: String::new(),
+        };
+        assert_eq!(stands.txid(), Some("ab".repeat(32).as_str()));
+        if let crate::refund::PaymentRefundError::RefundStands { txids, debug } = &stands {
+            let _: (&Vec<String>, &String) = (txids, debug);
+        }
     }
 }
 
