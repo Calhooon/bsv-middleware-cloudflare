@@ -496,8 +496,8 @@ struct Refund<'a> {
     locking_script: &'a str,
 }
 
-/// The storage calls a refund from a payment makes, after the session.
-trait RefundStorage {
+/// The storage calls a refund makes, after the session.
+pub(super) trait RefundStorage {
     async fn create_action(&mut self, args: Value) -> Result<Value, String>;
     async fn abort_action(&mut self, reference: &str);
     async fn process_action(&mut self, args: Value) -> Result<Value, String>;
@@ -505,9 +505,9 @@ trait RefundStorage {
 }
 
 /// The storage server, through a client with a session.
-struct Remote {
-    client: WorkerStorageClient,
-    auth: Value,
+pub(super) struct Remote {
+    pub(super) client: WorkerStorageClient,
+    pub(super) auth: Value,
 }
 
 impl RefundStorage for Remote {
@@ -627,7 +627,7 @@ async fn refund_with<S: RefundStorage>(
 }
 
 /// A storage client with a session, and the `auth` member of its calls.
-async fn connect(
+pub(super) async fn connect(
     private_key: PrivateKey,
     server_identity: &str,
     storage_url: Option<&str>,
@@ -651,7 +651,7 @@ async fn connect(
 
 /// Release the inputs of an action that will not be sent, when the server
 /// named it.
-async fn abort<S: RefundStorage>(storage: &mut S, reference: &str) {
+pub(super) async fn abort<S: RefundStorage>(storage: &mut S, reference: &str) {
     if !reference.is_empty() {
         storage.abort_action(reference).await;
     }
@@ -843,7 +843,11 @@ fn check_signed(raw: &[u8], refund: &Refund<'_>) -> Result<(), String> {
 
 /// The template's `inputBeef` with the signed refund merged in, as AtomicBEEF
 /// for `txid`.
-fn atomic_beef(template: &Value, signed_tx: Vec<u8>, txid: &str) -> Result<Vec<u8>, RefundError> {
+pub(super) fn atomic_beef(
+    template: &Value,
+    signed_tx: Vec<u8>,
+    txid: &str,
+) -> Result<Vec<u8>, RefundError> {
     let input_beef = template
         .get("inputBeef")
         .and_then(|v| v.as_array())
@@ -2025,5 +2029,80 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The older path builds the AtomicBEEF before it hands the refund to
+    /// the server: when it cannot be built, the action is aborted and
+    /// `processAction` is never called.
+    #[tokio::test]
+    async fn the_older_path_builds_the_beef_before_sending() {
+        let mut server = server_with_payment(1_000, Answer::Sending);
+        server.input_beef = vec![1, 2, 3];
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
+        let script = refund_script();
+        let err = crate::refund::refund_from_coins(&mut server, &wallet, &script, 600, "r", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RefundError::BeefConstruction(_)), "{err:?}");
+        assert!(server.processed.is_none());
+        assert_eq!(server.calls, vec!["createAction", "abortAction ref"]);
+    }
+
+    /// A refund from the server's coins under a derivation the door chose:
+    /// its action carries the derivation's label, and when the
+    /// `processAction` answer is lost the recovery by that derivation
+    /// returns what `Ok` returns; another derivation finds nothing.
+    #[tokio::test]
+    async fn the_older_path_under_a_chosen_derivation_is_recovered() {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
+        let client = identity(CLIENT_KEY);
+        let prefix = to_base64(&[7u8; 32]);
+        let suffix = to_base64(&[9u8; 32]);
+        let label = crate::refund::derivation::derivation_label(&prefix, &suffix).unwrap();
+        let script = refund_locking_script(&wallet, &client, &prefix, &suffix).unwrap();
+        let labels = [label.clone()];
+        let mut undisturbed = server_with_payment(1_000, Answer::Sending);
+        let (txid, beef) =
+            crate::refund::refund_from_coins(&mut undisturbed, &wallet, &script, 600, "r", &labels)
+                .await
+                .unwrap();
+        assert_eq!(undisturbed.label.as_deref(), Some(label.as_str()));
+        let ok = receipt(
+            prefix.clone(),
+            suffix.clone(),
+            identity(SERVER_KEY),
+            600,
+            txid,
+            &beef,
+        );
+
+        let mut server = server_with_payment(1_000, Answer::Dropped);
+        let err =
+            crate::refund::refund_from_coins(&mut server, &wallet, &script, 600, "r", &labels)
+                .await
+                .unwrap_err();
+        assert!(matches!(err, RefundError::ProcessAction(_)), "{err:?}");
+        let w = Wanted {
+            label: label.clone(),
+            locking_script: &script,
+            spends: None,
+            derivation_prefix: prefix.clone(),
+            derivation_suffix: suffix.clone(),
+            sender_identity_key: identity(SERVER_KEY),
+        };
+        let recovered = recover_with(&mut server, &w).await.unwrap().unwrap();
+        same_receipt(&recovered, &ok);
+
+        let other_suffix = to_base64(&[8u8; 32]);
+        let other = Wanted {
+            label: crate::refund::derivation::derivation_label(&prefix, &other_suffix).unwrap(),
+            locking_script: &refund_locking_script(&wallet, &client, &prefix, &other_suffix)
+                .unwrap(),
+            spends: None,
+            derivation_prefix: prefix.clone(),
+            derivation_suffix: other_suffix.clone(),
+            sender_identity_key: identity(SERVER_KEY),
+        };
+        assert!(recover_with(&mut server, &other).await.unwrap().is_none());
     }
 }

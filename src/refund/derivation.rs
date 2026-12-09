@@ -4,9 +4,17 @@
 //! a payment output, computed from the outpoint alone. Anyone who holds the
 //! outpoint (the door, the client, another implementation) computes the same
 //! two strings, so the refund's receipt can be rebuilt from the payment.
+//!
+//! For the older path, which has no outpoint, the door chooses the
+//! derivation itself ([`super::issue_refund_with_derivation`]); this module
+//! checks it and makes the label its action carries.
 
 use super::PaymentOutpoint;
-use bsv_sdk::primitives::{sha256, to_base64};
+use bsv_sdk::primitives::{from_base64, sha256, to_base64};
+
+/// The most bytes each half of a chosen derivation decodes to: the label
+/// that carries both in hex stays within 300 bytes.
+const MAX_DERIVATION_BYTES: usize = 64;
 
 /// The text hashed ahead of the outpoint for the derivation prefix.
 const PREFIX_TAG: &str = "bsv-middleware refund v1 prefix ";
@@ -66,10 +74,34 @@ pub fn refund_derivation(payment: &PaymentOutpoint) -> (String, String) {
     (half(PREFIX_TAG), half(SUFFIX_TAG))
 }
 
+/// The derivation's halves checked (each standard base64, as written back,
+/// of 1 to 64 bytes), and the label of the older path's refund action:
+/// `refund derivation <prefix in lowercase hex> <suffix in lowercase hex>`,
+/// at most 275 bytes, unchanged by a server that lowers labels.
+pub(super) fn derivation_label(prefix: &str, suffix: &str) -> Result<String, String> {
+    let half = |name: &str, value: &str| -> Result<String, String> {
+        let bytes = from_base64(value)
+            .ok()
+            .filter(|b| to_base64(b) == value)
+            .ok_or_else(|| format!("the derivation {name} is not standard base64"))?;
+        if bytes.is_empty() || bytes.len() > MAX_DERIVATION_BYTES {
+            return Err(format!(
+                "the derivation {name} is {} bytes, not 1 to {MAX_DERIVATION_BYTES}",
+                bytes.len()
+            ));
+        }
+        Ok(hex::encode(bytes))
+    };
+    Ok(format!(
+        "refund derivation {} {}",
+        half("prefix", prefix)?,
+        half("suffix", suffix)?
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bsv_sdk::primitives::from_base64;
 
     fn outpoint(txid: &str, vout: u32) -> PaymentOutpoint {
         PaymentOutpoint {
@@ -148,6 +180,37 @@ mod tests {
             let key_id = bsv_middleware_core::brc29::brc29_key_id(&prefix, &suffix);
             assert_ne!(key_id, "brc197 authority");
             assert_eq!(key_id.len(), 89);
+        }
+    }
+
+    #[test]
+    fn a_chosen_derivation_is_checked_and_labelled_in_hex() {
+        let prefix = to_base64(&[0xAB; 32]);
+        let suffix = to_base64(&[0x01, 0x02, 0x03]);
+        let label = derivation_label(&prefix, &suffix).unwrap();
+        assert_eq!(
+            label,
+            format!("refund derivation {} 010203", "ab".repeat(32))
+        );
+        assert_eq!(label, label.to_lowercase());
+        assert_eq!(label, label.trim());
+
+        let longest = to_base64(&[0xFF; 64]);
+        let label = derivation_label(&longest, &longest).unwrap();
+        assert_eq!(label.len(), 275);
+        assert!(label.len() <= 300);
+
+        for (p, s) in [
+            ("", suffix.as_str()),
+            (prefix.as_str(), ""),
+            ("not base64!", suffix.as_str()),
+            // URL-safe and unpadded forms are not the standard form.
+            ("_w==", suffix.as_str()),
+            ("Zm8", suffix.as_str()),
+            (prefix.as_str(), " AQID"),
+            (&to_base64(&[0u8; 65]), suffix.as_str()),
+        ] {
+            assert!(derivation_label(p, s).is_err(), "{p:?} {s:?}");
         }
     }
 }

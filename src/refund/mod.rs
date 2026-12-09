@@ -1,6 +1,6 @@
 //! Server-to-client refund payments via BRC-29.
 //!
-//! This module provides a high-level `issue_refund()` function that creates a
+//! This module provides high-level functions that create a
 //! BSV transaction paying the client back when a service fails after accepting
 //! payment. The transaction is broadcast via the configured storage server and
 //! returned as AtomicBEEF for the client to internalize.
@@ -12,6 +12,13 @@
 //!
 //! The result is an `AtomicBEEF` envelope that the client can pass to
 //! `internalizeAction` to receive the refunded funds.
+//!
+//! Every refund but [`issue_refund`]'s pays under a derivation known before
+//! the call, so a door that did not receive the storage server's answer can
+//! rebuild the refund's receipt: [`issue_refund_from_payment`] pays under
+//! [`refund_derivation`] of the payment, rebuilt by [`recover_refund`];
+//! [`issue_refund_with_derivation`] pays under the door's saved derivation,
+//! rebuilt by [`recover_refund_by_derivation`].
 
 //!
 //! The pure half (the client's receiving key, the template signer) is
@@ -23,17 +30,17 @@ mod derivation;
 mod payment;
 mod recover;
 pub use derivation::refund_derivation;
+
 pub use payment::{
     issue_refund_from_payment, largest_full_refund, payment_refund_fee, recover_refund,
     refund_status, PaymentOutpoint, PaymentRefundError, RefundStatus, REFUND_FEE_RATE_SATS_PER_KB,
     REFUND_UNLOCK_BYTES,
 };
+use recover::{recover_with, Wanted};
 
-use crate::client::WorkerStorageClient;
 use bsv_middleware_core::refund::refund_locking_script;
 use bsv_sdk::auth::utils::create_nonce;
 use bsv_sdk::primitives::{to_base64, PrivateKey};
-use bsv_sdk::transaction::Beef;
 use bsv_sdk::wallet::ProtoWallet;
 
 /// Information about a completed refund, returned to the caller for inclusion
@@ -67,9 +74,13 @@ pub enum RefundError {
     CreateAction(String),
     /// Local transaction signing failed.
     Signing(String),
-    /// processAction call to storage server failed.
+    /// processAction call to storage server failed. The server may hold
+    /// the refund and send it.
     ProcessAction(String),
-    /// BEEF envelope construction failed.
+    /// BEEF envelope construction failed. From [`issue_refund`] and
+    /// [`issue_refund_with_derivation`]: before `processAction`, so the
+    /// refund was not sent. From a recovery: the refund stands, and its
+    /// AtomicBEEF could not be built from what the server serves.
     BeefConstruction(String),
 }
 
@@ -101,6 +112,22 @@ impl std::fmt::Display for RefundError {
 ///
 /// `RefundInfo` containing the AtomicBEEF transaction and derivation info
 /// that the client needs to internalize the refund.
+///
+/// # Superseded
+///
+/// SUPERSEDED by [`issue_refund_from_payment`] for a refund of a payment,
+/// and by [`issue_refund_with_derivation`] for a refund from the server's
+/// own coins. This function makes its derivation inside the call and
+/// returns it only on `Ok`; the two others use a derivation known before
+/// the call, and [`recover_refund`] and [`recover_refund_by_derivation`]
+/// rebuild their receipts.
+///
+/// # Errors
+///
+/// The AtomicBEEF is built before `processAction`:
+/// [`RefundError::BeefConstruction`] MEANS THE REFUND WAS NOT SENT (the
+/// action is aborted, best effort); [`RefundError::ProcessAction`] MEANS IT
+/// MAY HAVE BEEN SENT.
 pub async fn issue_refund(
     server_key: &str,
     client_identity_key: &str,
@@ -128,30 +155,162 @@ pub async fn issue_refund(
             .map_err(|e| RefundError::KeyDerivation(e.0))?;
 
     // 2. Create refund transaction via storage server
-    let storage_wallet = ProtoWallet::new(Some(private_key));
-    let mut storage_client = match storage_url {
-        Some(url) => WorkerStorageClient::new(storage_wallet, url),
-        None => WorkerStorageClient::mainnet(storage_wallet),
+    let (client, auth) = payment::connect(private_key, &server_identity, storage_url)
+        .await
+        .map_err(RefundError::CreateAction)?;
+    let mut storage = payment::Remote { client, auth };
+    let (txid, beef_bytes) = refund_from_coins(
+        &mut storage,
+        &wallet,
+        &locking_script,
+        satoshis,
+        description,
+        &[],
+    )
+    .await?;
+
+    Ok(RefundInfo {
+        transaction: to_base64(&beef_bytes),
+        derivation_prefix: refund_prefix,
+        derivation_suffix: refund_suffix,
+        sender_identity_key: server_identity,
+        satoshis,
+        txid,
+    })
+}
+
+/// [`issue_refund`] under a derivation the door chose: the refund pays the
+/// client's BRC-29 key for (the server as sender, `derivation_prefix`,
+/// `derivation_suffix`), and its action carries the label
+/// `refund derivation <prefix in lowercase hex> <suffix in lowercase hex>`
+/// (the bytes each half decodes to), so [`recover_refund_by_derivation`]
+/// finds it.
+///
+/// THE DOOR CHOOSES THE DERIVATION AND SAVES IT BEFORE THE CALL: two
+/// strings of standard base64 (padded, as written back), each of 1 to 64
+/// bytes, fresh for each refund (32 random bytes each, for example).
+/// Anything else is [`RefundError::KeyDerivation`], before any call.
+/// `originator` is not used. With the derivation saved, a door that did not
+/// receive the answer rebuilds the receipt with
+/// [`recover_refund_by_derivation`].
+///
+/// The steps and the errors are [`issue_refund`]'s: the AtomicBEEF is built
+/// before `processAction`, so [`RefundError::BeefConstruction`] means the
+/// refund was not sent, and [`RefundError::ProcessAction`] means it may have
+/// been. A refund of a payment is made with
+/// [`issue_refund_from_payment`], which needs no saved derivation.
+#[allow(clippy::too_many_arguments)]
+pub async fn issue_refund_with_derivation(
+    server_key: &str,
+    client_identity_key: &str,
+    satoshis: u64,
+    description: &str,
+    originator: &str,
+    storage_url: Option<&str>,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+) -> Result<RefundInfo, RefundError> {
+    let _ = originator;
+    let label = derivation::derivation_label(derivation_prefix, derivation_suffix)
+        .map_err(RefundError::KeyDerivation)?;
+    let private_key = PrivateKey::from_hex(server_key)
+        .map_err(|e| RefundError::KeyDerivation(format!("Invalid server key: {}", e)))?;
+    let wallet = ProtoWallet::new(Some(private_key.clone()));
+    let server_identity = wallet.identity_key().to_hex();
+    let locking_script = refund_locking_script(
+        &wallet,
+        client_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+    )
+    .map_err(|e| RefundError::KeyDerivation(e.0))?;
+
+    let (client, auth) = payment::connect(private_key, &server_identity, storage_url)
+        .await
+        .map_err(RefundError::CreateAction)?;
+    let mut storage = payment::Remote { client, auth };
+    let (txid, beef_bytes) = refund_from_coins(
+        &mut storage,
+        &wallet,
+        &locking_script,
+        satoshis,
+        description,
+        &[label],
+    )
+    .await?;
+    Ok(RefundInfo {
+        transaction: to_base64(&beef_bytes),
+        derivation_prefix: derivation_prefix.to_string(),
+        derivation_suffix: derivation_suffix.to_string(),
+        sender_identity_key: server_identity,
+        satoshis,
+        txid,
+    })
+}
+
+/// The receipt of the refund [`issue_refund_with_derivation`] made under
+/// `derivation_prefix` and `derivation_suffix`, rebuilt from what the
+/// storage server holds: exactly the [`RefundInfo`] its `Ok` returns.
+///
+/// A DOOR CALLS IT with the derivation it saved before the call, when it
+/// holds no receipt: after [`RefundError::ProcessAction`], and on a restart
+/// with a refund whose outcome it does not know. It finds the action by
+/// the derivation's label and answers as [`recover_refund`] does, with
+/// the same checks (the action taken, output 0 paying the client's key
+/// under that derivation) save the outpoint, which this path has none of.
+/// `Ok(None)`: no taken refund stands under that label; no answer is final.
+/// A derivation that is not one [`issue_refund_with_derivation`] takes is
+/// [`PaymentRefundError::Refund`] with [`RefundError::KeyDerivation`],
+/// before any call.
+pub async fn recover_refund_by_derivation(
+    server_key: &str,
+    client_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    storage_url: Option<&str>,
+) -> Result<Option<RefundInfo>, PaymentRefundError> {
+    let label = derivation::derivation_label(derivation_prefix, derivation_suffix)
+        .map_err(RefundError::KeyDerivation)?;
+    let private_key = PrivateKey::from_hex(server_key)
+        .map_err(|e| RefundError::KeyDerivation(format!("Invalid server key: {}", e)))?;
+    let wallet = ProtoWallet::new(Some(private_key.clone()));
+    let server_identity = wallet.identity_key().to_hex();
+    let locking_script = refund_locking_script(
+        &wallet,
+        client_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+    )
+    .map_err(|e| RefundError::KeyDerivation(e.0))?;
+    let (client, auth) = payment::connect(private_key, &server_identity, storage_url)
+        .await
+        .map_err(PaymentRefundError::ListActions)?;
+    let wanted = Wanted {
+        label,
+        locking_script: &locking_script,
+        spends: None,
+        derivation_prefix: derivation_prefix.to_string(),
+        derivation_suffix: derivation_suffix.to_string(),
+        sender_identity_key: server_identity,
     };
-    storage_client
-        .make_available()
-        .await
-        .map_err(|e| RefundError::CreateAction(e.to_string()))?;
-    let user_result = storage_client
-        .find_or_insert_user(&server_identity)
-        .await
-        .map_err(|e| RefundError::CreateAction(e.to_string()))?;
-    let user_id = user_result.get("userId").and_then(|v| v.as_i64());
+    recover_with(&mut payment::Remote { client, auth }, &wanted).await
+}
 
-    let auth_json = serde_json::json!({
-        "identityKey": server_identity,
-        "userId": user_id,
-    });
-
+/// The older path's steps from `createAction` on, paying `locking_script`
+/// from the server's own coins: the signed refund's txid and its
+/// AtomicBEEF.
+async fn refund_from_coins<S: payment::RefundStorage>(
+    storage: &mut S,
+    wallet: &ProtoWallet,
+    locking_script: &str,
+    satoshis: u64,
+    description: &str,
+    labels: &[String],
+) -> Result<(String, Vec<u8>), RefundError> {
     let create_args = serde_json::json!({
         "description": description,
         "version": 1, "lockTime": 0,
-        "inputs": [], "labels": [],
+        "inputs": [], "labels": labels,
         "outputs": [{
             "lockingScript": locking_script,
             "satoshis": satoshis,
@@ -168,25 +327,32 @@ pub async fn issue_refund(
         "isSignAction": false, "includeAllSourceTransactions": true,
     });
 
-    let create_result = storage_client
-        .create_action(auth_json.clone(), create_args)
+    let create_result = storage
+        .create_action(create_args)
         .await
-        .map_err(|e| RefundError::CreateAction(e.to_string()))?;
-
-    // 3. Sign the template
-    let signing_wallet = ProtoWallet::new(Some(
-        PrivateKey::from_hex(server_key).map_err(|e| RefundError::Signing(e.to_string()))?,
-    ));
-    let signed_tx = signer::sign_create_action_template(&signing_wallet, &create_result)
-        .map_err(RefundError::Signing)?;
-    let txid = signer::compute_txid(&signed_tx);
-
-    // 4. Broadcast via processAction
+        .map_err(RefundError::CreateAction)?;
     let reference = create_result
         .get("reference")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+
+    // 3. Sign the template
+    let signed_tx = signer::sign_create_action_template(wallet, &create_result)
+        .map_err(RefundError::Signing)?;
+    let txid = signer::compute_txid(&signed_tx);
+
+    // 4. Build the AtomicBEEF before anything is handed over: when it cannot
+    //    be built, the action is aborted and nothing is sent.
+    let beef_bytes = match payment::atomic_beef(&create_result, signed_tx.clone(), &txid) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            payment::abort(storage, &reference).await;
+            return Err(e);
+        }
+    };
+
+    // 5. Hand the signed refund to the server via processAction
     let process_args = serde_json::json!({
         "reference": reference,
         "txid": txid,
@@ -195,58 +361,14 @@ pub async fn issue_refund(
         "isNewTx": true, "isNoSend": false,
         "isDelayed": false, "isSendWith": false,
     });
-    storage_client
-        .process_action(auth_json.clone(), process_args)
+    storage
+        .process_action(process_args)
         .await
-        .map_err(|e| RefundError::ProcessAction(e.to_string()))?;
+        .map_err(RefundError::ProcessAction)?;
 
-    // 4b. Relinquish the refund output so the wallet doesn't track it as
-    //     spendable — it belongs to the recipient, not us.
-    let relinquish_args = serde_json::json!({
-        "basket": "default",
-        "output": format!("{}.0", txid),
-    });
-    // Best-effort: don't fail the refund if relinquish fails
-    let _ = storage_client
-        .relinquish_output(auth_json, relinquish_args)
-        .await;
+    // 5b. Relinquish the refund output so the wallet doesn't track it as
+    //     spendable — it belongs to the recipient, not us. Best-effort.
+    storage.relinquish_output(&format!("{}.0", txid)).await;
 
-    // 5. Build AtomicBEEF
-    let input_beef_array = create_result
-        .get("inputBeef")
-        .and_then(|v| v.as_array())
-        .ok_or(RefundError::BeefConstruction("Missing inputBeef".into()))?;
-    let input_beef_bytes: Vec<u8> = input_beef_array
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            v.as_u64()
-                .and_then(|n| u8::try_from(n).ok())
-                .ok_or_else(|| {
-                    RefundError::BeefConstruction(format!(
-                        "inputBeef[{}]: invalid byte value: {}",
-                        i, v
-                    ))
-                })
-        })
-        .collect::<std::result::Result<Vec<u8>, _>>()?;
-
-    let mut beef = Beef::from_binary(&input_beef_bytes)
-        .map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
-    beef.merge_raw_tx(signed_tx, None)
-        .map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
-    let subject =
-        bsv_sdk::Txid::from_hex(&txid).map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
-    let beef_bytes = beef
-        .to_binary_atomic(subject)
-        .map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
-
-    Ok(RefundInfo {
-        transaction: to_base64(&beef_bytes),
-        derivation_prefix: refund_prefix,
-        derivation_suffix: refund_suffix,
-        sender_identity_key: server_identity,
-        satoshis,
-        txid,
-    })
+    Ok((txid, beef_bytes))
 }
