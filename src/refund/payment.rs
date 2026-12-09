@@ -221,8 +221,9 @@ pub enum PaymentRefundError {
     /// payment is mined. It holds one txid when a taken refund's served
     /// transaction does not match its listing. It holds every candidate's
     /// txid when, with none `completed`, more than one refund under the
-    /// label was handed to the server (taken, or `failed` with a txid):
-    /// from a payment, which one the chain takes is not decided, and a call
+    /// label was handed to the server (taken, or `failed` with a txid) and,
+    /// from a payment, at least one of them is taken: from a payment, which
+    /// one the chain takes is not decided, and a call
     /// once one is mined answers its receipt; by derivation, both can be
     /// mined. From a payment it holds both txids of two `completed` ones.
     /// It holds the txids of the refunds not yet decided by the server
@@ -581,20 +582,22 @@ fn payment_refund_key(
 ///
 /// - a `completed` refund: its receipt (two `completed` ones:
 ///   [`PaymentRefundError::RefundStands`]).
-/// - otherwise, when more than one refund of `payment` was handed to the
-///   server (taken: `sending`, `unproven`; or `failed` with a txid),
-///   [`PaymentRefundError::RefundStands`] with every txid: they spend one
-///   output, so at most one is mined, and which one the chain takes is not
-///   decided; call again when one is mined.
+/// - otherwise, when a refund of `payment` was taken by the server
+///   (`sending`, `unproven`) and another was handed over beside it (taken,
+///   or `failed` with a txid), [`PaymentRefundError::RefundStands`] with
+///   every txid: they spend one output, so at most one is mined, and which
+///   one the chain takes is not decided; call again when one is mined.
 /// - otherwise a single taken refund (`sending`, `unproven`), with no
 ///   other handed over beside it: its receipt.
-/// - otherwise, one not yet decided (`unsigned`, `unprocessed`, `nosend`,
-///   `nonfinal`): [`PaymentRefundError::RefundStands`].
-/// - otherwise `Ok(None)`: no refund of `payment` stands but, perhaps, one
-///   `failed` refund. A refund issued again spends the same output as any
-///   refund the server sends after all, so at most one is mined: issuing
-///   again cannot pay twice. The failed one may still come back and be the
-///   one mined: after issuing again, the door calls `recover_refund` again
+/// - otherwise (none taken), one not yet decided (`unsigned`,
+///   `unprocessed`, `nosend`, `nonfinal`):
+///   [`PaymentRefundError::RefundStands`].
+/// - otherwise `Ok(None)`: no refund of `payment` stands but, perhaps,
+///   `failed` refunds, however many, with a txid or without. A refund
+///   issued again spends the same output as any refund the server sends
+///   after all, so at most one is mined: issuing again cannot pay twice. A
+///   failed one may still come back and be the one mined: after issuing
+///   again, the door calls `recover_refund` again
 ///   later, and when it answers a receipt whose txid differs from the one
 ///   the door handed over, the door hands over that receipt.
 ///
@@ -2491,8 +2494,10 @@ mod tests {
     }
 
     /// Two refunds of one payment handed to the server: a `completed` one
-    /// is answered; with none completed, both stand, whatever their
-    /// statuses (`sending`, `unproven`, or `failed` with a txid).
+    /// is answered; with none completed and one taken, both stand, whatever
+    /// the other's status (`sending`, `unproven`, or `failed` with a txid);
+    /// with none taken, `failed` ones answer `None` unless an undecided one
+    /// stands beside them.
     #[tokio::test]
     async fn two_refunds_of_one_payment_answer_the_completed_one_or_stand() {
         let (older, newer, server, script) = two_refunds_of_one_payment().await;
@@ -2523,7 +2528,8 @@ mod tests {
             ("completed", "completed"),
             ("unproven", "sending"),
             ("sending", "unproven"),
-            ("failed", "failed"),
+            ("unproven", "failed"),
+            ("failed", "unproven"),
         ] {
             let mut storage = listed(&server, vec![(a, newer.clone()), (b, older.clone())]);
             let err = recover_with(&mut storage, &w).await.unwrap_err();
@@ -2534,6 +2540,18 @@ mod tests {
                 "{err}"
             );
             assert_eq!(standing(err), both, "{a} {b}");
+        }
+
+        for (a, b) in [(&newer, &older), (&older, &newer)] {
+            let mut storage = listed(&server, vec![("failed", a.clone()), ("failed", b.clone())]);
+            assert!(recover_with(&mut storage, &w).await.unwrap().is_none());
+
+            let mut storage = listed(&server, vec![("failed", a.clone())])
+                .with(no_txid(listed_action(b, "unsigned")));
+            assert!(matches!(
+                recover_with(&mut storage, &w).await,
+                Err(PaymentRefundError::RefundStands { .. })
+            ));
         }
     }
 
@@ -2579,6 +2597,7 @@ mod tests {
             ("unproven", "unproven"),
             ("sending", "unproven"),
             ("unproven", "sending"),
+            ("failed", "failed"),
         ] {
             let mut storage = listed(&server, vec![(a, newer.clone()), (b, older.clone())]);
             let err = recover_with(&mut storage, &w).await.unwrap_err();

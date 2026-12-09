@@ -429,17 +429,18 @@ output. The prefix is therefore not a nonce. Known answers:
   outcome is unknown. It lists every action under the refund's label (`refund <txid>.<vout>`), the failed ones too (the
   label alone, beside the reference's failed-actions label, and alone again), keeps those whose output 0 pays the rule's
   key and whose transaction, when its bytes can be read, spends the payment, and answers by their statuses: a
-  `completed` refund (two `completed` ones: `RefundStands`); otherwise, when more than one refund of the payment was
-  handed to the server (taken: `sending`, `unproven`; or `failed` with a txid), `RefundStands` with every txid (they
-  spend one output, so at most one is mined, and which one the chain takes is not decided: call again when one is
-  mined); otherwise a single taken refund with no other handed over beside it; with none taken, `RefundStands` for one
-  not yet decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`). `Ok(None)` otherwise: no refund of the payment
-  stands but, perhaps, one `failed` refund, and a refund issued again spends the same output as any refund the server
-  sends after all, so issuing again cannot pay twice. The failed one may still come back and be the one mined: after
-  issuing again, a door calls `recover_refund` again later, and when it answers a receipt whose txid differs from the
-  one the door handed over, the door hands over that receipt. The receipt is the same refund `Ok` returns (txid,
-  derivation, amount, sender); its AtomicBEEF may differ from `Ok`'s bytes (once the refund is mined it carries the
-  refund's own proof). A receipt recovered from a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
+  `completed` refund (two `completed` ones: `RefundStands`); otherwise, when a refund of the payment was taken by the
+  server (`sending`, `unproven`) and another was handed over beside it (taken, or `failed` with a txid), `RefundStands`
+  with every txid (they spend one output, so at most one is mined, and which one the chain takes is not decided: call
+  again when one is mined); otherwise a single taken refund with no other handed over beside it; with none taken,
+  `RefundStands` for one not yet decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`). `Ok(None)` otherwise: no
+  refund of the payment stands but, perhaps, `failed` refunds, however many, with a txid or without, and a refund issued
+  again spends the same output as any refund the server sends after all, so issuing again cannot pay twice. A failed
+  one may still come back and be the one mined: after issuing again, a door calls `recover_refund` again later, and
+  when it answers a receipt whose txid differs from the one the door handed over, the door hands over that receipt.
+  The receipt is the same refund `Ok` returns (txid, derivation, amount, sender); its AtomicBEEF may differ from
+  `Ok`'s bytes (once the refund is mined it carries the refund's own proof). A receipt recovered from a `sending` or
+  `unproven` refund can still end failed, as `Ok`'s can.
 - Both recoveries read the listing until it holds still: a round is those three `listActions` calls, and a recovery
   answers from a round whose first and third calls list the same actions at the same statuses (an action in both the
   label's listing and the failed one counts in both: at its status under the label, and as failed with its txid), or,
@@ -520,7 +521,7 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
 | `PaymentRefundError::ListActions` | `recover_refund`, `recover_refund_by_derivation` | UNKNOWN: issue nothing, call again later |
 | `PaymentRefundError::RefundStands` | `recover_refund`, `recover_refund_by_derivation` | STANDS: issue no other, call again later |
 | `Ok(Some(receipt))` | `recover_refund`, `recover_refund_by_derivation` | TAKEN: hand the receipt |
-| `Ok(None)` | `recover_refund` | no refund of the payment stands but perhaps one failed one: issue again from the payment (it spends the same output); call `recover_refund` again later, and hand over the receipt it then answers when its txid differs |
+| `Ok(None)` | `recover_refund` | none taken and none undecided; perhaps failed ones, however many: issue again from the payment (it spends the same output); call `recover_refund` again later, and hand over the receipt it then answers when its txid differs |
 | `Ok(None)` | `recover_refund_by_derivation` | from `bsv-wallet-infra-cloudflare` 0.7.11 or later: no refund under the derivation was ever handed to the server, issue again under a NEW derivation. ON ANY OTHER STORAGE SERVER: DO NOT ISSUE AGAIN; hold the claim (below the table) |
 
 The recoveries need a storage server that lists every `failed` action under the reference's failed-actions label and

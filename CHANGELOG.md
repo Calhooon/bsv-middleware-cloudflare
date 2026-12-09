@@ -32,13 +32,13 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   and whose transaction, when `getBeefForTxid` serves it, spends the payment, and returns the same refund `Ok` returns
   (txid, derivation, amount, sender; its unproven ancestors read the same way, down to proven ones). Its AtomicBEEF may
   differ from `Ok`'s bytes: once the refund is mined it carries the refund's own proof. It answers a `completed` refund
-  (two `completed` ones: `RefundStands`); otherwise, when more than one refund of the payment was handed to the server
-  (taken: `sending`, `unproven`; or `failed` with a txid), `RefundStands` with every txid; otherwise a single taken
-  refund with no other handed over beside it; with none taken, `RefundStands` for one not yet decided (`unsigned`,
-  `unprocessed`, `nosend`, `nonfinal`). `Ok(None)` otherwise: a refund issued again spends the same output as any refund
-  the server sends after all, so issuing again cannot pay twice; the failed one may still come back and be the one
-  mined, so after issuing again a door calls `recover_refund` again later, and hands over the receipt it then answers
-  when its txid differs. A receipt recovered from a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
+  (two `completed` ones: `RefundStands`); otherwise, when a refund of the payment was taken by the server (`sending`,
+  `unproven`) and another was handed over beside it (taken, or `failed` with a txid), `RefundStands` with every txid;
+  otherwise a single taken refund with no other handed over beside it; with none taken, `RefundStands` for one not yet
+  decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`). `Ok(None)` otherwise, however many `failed` refunds stand,
+  with a txid or without: a refund issued again spends the same output as any refund the server sends after all, so
+  issuing again cannot pay twice; a failed one may still come back and be the one mined, so after issuing again a door
+  calls `recover_refund` again later, and hands over the receipt it then answers when its txid differs. A receipt recovered from a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
 - Both recoveries read the listing until it holds still: a round is three `listActions` calls (the label alone, beside
   the reference's failed-actions label, and alone again), and a recovery answers from a round whose first and third
   calls list the same actions at the same statuses (an action in both the label's listing and the failed one counts in

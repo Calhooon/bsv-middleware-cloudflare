@@ -92,13 +92,13 @@ struct Taken<'a> {
 ///
 /// A `completed` refund is answered (by derivation, of two the one whose
 /// txid is the smaller as lowercase hex text; from a payment, two stand).
-/// Otherwise, when more than one refund was handed over (taken, or one
-/// that may come back), [`PaymentRefundError::RefundStands`] with every
-/// txid; a single taken one with no other handed over beside it is
-/// answered. With none taken, an undecided refund stands; by derivation a
-/// refund that may come back stands too, as a refund issued again spends
-/// other coins; from a payment it does not, as a refund issued again
-/// spends the same output.
+/// Otherwise, when at least one is taken: a single taken one with no other handed
+/// over beside it (taken, or one that may come back) is answered; with
+/// more, [`PaymentRefundError::RefundStands`] with every txid. With none
+/// taken, an undecided refund stands. By derivation, with none taken,
+/// refunds that may come back stand too, as a refund issued again spends
+/// other coins; from a payment they do not, however many, as a refund
+/// issued again spends the same output: `None`.
 /// A refund answered whose receipt cannot be assembled now is
 /// [`PaymentRefundError::RefundStands`] with its txid.
 ///
@@ -164,7 +164,7 @@ pub(super) async fn recover_with<S: RecoverStorage>(
             return Err(several(&taken, &may_come_back, from_payment));
         }
         *smallest
-    } else if taken.len() + may_come_back.len() > 1 {
+    } else if taken.len() + may_come_back.len() > 1 && !(from_payment && taken.is_empty()) {
         return Err(several(&taken, &may_come_back, from_payment));
     } else if let Some(only) = taken.first() {
         only
