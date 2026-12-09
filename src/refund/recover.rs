@@ -115,8 +115,9 @@ struct Taken<'a> {
 /// one, [`PaymentRefundError::RefundStands`] with every txid known. With
 /// none taken, an undecided refund stands. By derivation, with none taken,
 /// refunds that may come back stand too, as a refund issued again spends
-/// other coins; from a payment they do not, however many, as a refund
-/// issued again spends the same output: `None`.
+/// other coins; from a payment they do not, however many (up to the
+/// listing's bound, `list`), as a refund issued again spends the same
+/// output: `None`.
 /// A refund answered whose receipt cannot be assembled now is
 /// [`PaymentRefundError::RefundStands`] with its txid.
 ///
@@ -294,7 +295,13 @@ async fn failed_list<S: RecoverStorage>(
 /// each action, in order, is an earlier page's, with a txid among them
 /// (the server does not page), more actions read than `totalActions`, or
 /// a short page before that count. A txid listed more than once is not by
-/// itself a fault: actions of one txid are one refund.
+/// itself a fault: actions of one txid are one refund, up to 199 of them.
+/// From 200 actions of one txid at one status, once they fill two pages in
+/// a row, the second page repeats the first: the listing answers
+/// [`PaymentRefundError::ListActions`], as for a server that does not
+/// page, since the two cannot be told apart from the listing. A door
+/// therefore bounds how often it issues one refund again: a handful of
+/// attempts, far below 200.
 pub(super) async fn list<S: RecoverStorage>(
     storage: &mut S,
     args: &Value,

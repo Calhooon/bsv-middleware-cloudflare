@@ -590,7 +590,9 @@ fn payment_refund_key(
 /// (`listFailedActions` with `unfail`) at the status `unfail`, which
 /// neither listing returns. (ii) The caller serializes issue and recovery
 /// per refund: it issues again only when no earlier issue of this refund
-/// can still be running, and holds one claim per refund.
+/// can still be running, holds one claim per refund, and bounds how often
+/// it issues one refund again (a handful of attempts, far below 200; after
+/// its bound it holds its claim and issues nothing more by itself).
 ///
 /// It lists every action labelled [`PaymentOutpoint::refund_label`], the
 /// failed ones too (`listActions`, outputs and their locking scripts
@@ -623,7 +625,15 @@ fn payment_refund_key(
 /// Actions that carry one txid, in one listing or both, are one refund,
 /// at the most advanced status any of them shows (`completed` over
 /// `unproven` over `sending` over any other status over `failed`): a txid
-/// listed more than once is not by itself a fault.
+/// listed more than once is not by itself a fault, up to a bound. The same
+/// full refund issued again is the same transaction: one txid, another
+/// action on the storage server. A listing reads up to 199 actions of one
+/// txid as one refund; from 200 actions of one txid at one status, once
+/// they fill two pages in a row, the second page repeats the first and the
+/// listing answers [`PaymentRefundError::ListActions`], as for a storage
+/// server that does not page: the two cannot be told apart from the
+/// listing. So a door bounds how often it issues one refund again (the
+/// door's contract): a handful of attempts, far below 200.
 ///
 /// An action under the label whose listed output 0 pays another key is
 /// not this refund and is NOT COUNTED AT ANY STATUS: a refund issued again
@@ -647,7 +657,9 @@ fn payment_refund_key(
 /// - otherwise (none taken), one not yet decided:
 ///   [`PaymentRefundError::RefundStands`].
 /// - otherwise `Ok(None)`: none taken and none undecided, perhaps `failed`
-///   refunds, however many, with a txid or without. A refund issued again
+///   refunds, however many, with a txid or without, up to the listing's
+///   bound (199 actions of one txid; from 200 at one status,
+///   [`PaymentRefundError::ListActions`]). A refund issued again
 ///   spends the same output as any refund the server sends after all, so
 ///   at most one is mined: issuing again cannot pay twice. A failed one may
 ///   still come back and be the one mined: after issuing again, the door

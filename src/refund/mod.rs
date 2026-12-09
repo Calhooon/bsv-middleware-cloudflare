@@ -224,8 +224,10 @@ pub async fn issue_refund(
 /// at a status one of the two listings returns, as
 /// `bsv-wallet-infra-cloudflare` 0.7.11 and later does. (ii) The caller
 /// serializes issue and recovery per refund: it issues again only when no
-/// earlier issue of this refund can still be running, and holds one claim
-/// per refund. On [`recover_refund_by_derivation`]'s `Ok(None)` a door MAY
+/// earlier issue of this refund can still be running, holds one claim per
+/// refund, and bounds how often it issues one refund again (a handful of
+/// attempts, far below 200; after its bound it holds its claim and issues
+/// nothing more by itself). On [`recover_refund_by_derivation`]'s `Ok(None)` a door MAY
 /// issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS. It is
 /// advised to hold the claim and refund from the payment
 /// ([`issue_refund_from_payment`] with [`recover_refund`]), where a second
@@ -313,7 +315,15 @@ pub async fn issue_refund_with_derivation(
 /// listing or both, are one refund, at the most advanced status any of
 /// them shows (`completed` over `unproven` over `sending` over any other
 /// status over `failed`): a txid listed more than once is not by itself a
-/// fault.
+/// fault, up to a bound. The same full refund issued again is the same
+/// transaction: one txid, another action on the storage server. A listing
+/// reads up to 199 actions of one txid as one refund; from 200 actions of
+/// one txid at one status, once they fill two pages in a row, the second
+/// page repeats the first and the listing answers
+/// [`PaymentRefundError::ListActions`], as for a storage server that does
+/// not page: the two cannot be told apart from the listing. So a door
+/// bounds how often it issues one refund again (the door's contract): a
+/// handful of attempts, far below 200.
 ///
 /// THE DOOR'S CONTRACT (stated in the README's Refunds section, "The
 /// door's contract"): every recovery's answer holds under two conditions.
@@ -322,8 +332,10 @@ pub async fn issue_refund_with_derivation(
 /// at a status one of the two listings returns, as
 /// `bsv-wallet-infra-cloudflare` 0.7.11 and later does. (ii) The caller
 /// serializes issue and recovery per refund: it issues again only when no
-/// earlier issue of this refund can still be running, and holds one claim
-/// per refund. On [`recover_refund_by_derivation`]'s `Ok(None)` a door MAY
+/// earlier issue of this refund can still be running, holds one claim per
+/// refund, and bounds how often it issues one refund again (a handful of
+/// attempts, far below 200; after its bound it holds its claim and issues
+/// nothing more by itself). On [`recover_refund_by_derivation`]'s `Ok(None)` a door MAY
 /// issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS. It is
 /// advised to hold the claim and refund from the payment
 /// ([`issue_refund_from_payment`] with [`recover_refund`]), where a second

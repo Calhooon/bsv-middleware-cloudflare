@@ -434,7 +434,9 @@ keeps both:
    holds a failed action its wallet's owner asks to unfail (`listFailedActions` with `unfail`) at the status `unfail`,
    which neither listing returns.
 2. **The caller serializes issue and recovery per refund.** It issues again only when no earlier issue of this refund
-   can still be running, and it holds one claim per refund.
+   can still be running, it holds one claim per refund, and IT BOUNDS HOW OFTEN IT ISSUES ONE REFUND AGAIN: a handful
+   of attempts, far below 200 ("How a recovery reads an action"); after its bound it holds its claim and issues nothing
+   more by itself.
 
 BY DERIVATION, a door MAY issue again under a NEW derivation on `recover_refund_by_derivation`'s `Ok(None)` ONLY UNDER
 BOTH CONDITIONS. It is advised not to: it holds the claim, and refunds from the payment (`issue_refund_from_payment`
@@ -453,7 +455,13 @@ call `recover_refund_by_derivation` with the client key the issue used. From a p
 refund and is NOT COUNTED AT ANY STATUS: a refund issued again spends the same output, so at most one is mined; a
 `failed` action is classed by its txid alone among the actions that are this refund's. Actions that carry one txid,
 in one listing or both, are ONE REFUND, at the most advanced status any of them shows (`completed` over `unproven`
-over `sending` over any other status over `failed`): a txid listed more than once is not by itself a fault.
+over `sending` over any other status over `failed`): a txid listed more than once is not by itself a fault, UP TO A
+BOUND. The same full refund issued again is the same transaction: one txid, another action on the storage server. A
+listing reads up to 199 actions of one txid as one refund; from 200 actions of one txid at one status, once they fill
+two pages in a row, the second page repeats the first and the listing answers `ListActions`, as for a storage server
+that does not page: the two cannot be told apart from the listing. So a door bounds how often it issues one refund
+again (the door's contract): a handful of attempts, far below 200; after its bound it holds its claim and issues
+nothing more by itself.
 
 **When a door calls each recovery.**
 
@@ -466,10 +474,11 @@ over `sending` over any other status over `failed`): a txid listed more than onc
   STANDS UNDER THE LABEL; anything live beside a taken one, `RefundStands` with every txid known (they spend one
   output, so at most one is mined, and which one the chain takes is not decided: call again when one is mined); with
   none taken, `RefundStands` for one not yet decided. `Ok(None)` otherwise: none taken and none undecided, perhaps
-  `failed` refunds, however many, with a txid or without. A refund issued again spends the same output as any refund
-  the server sends after all, so issuing again cannot pay twice. A failed one may still come back and be the one
-  mined: after issuing again, a door calls `recover_refund` again later, and when it answers a receipt whose txid
-  differs from the one the door handed over, the door hands over that receipt. The receipt is the same refund `Ok`
+  `failed` refunds, however many, with a txid or without, up to the listing's bound (199 actions of one txid; from
+  200 at one status, `ListActions`: "How a recovery reads an action"). A refund issued again spends the same output
+  as any refund the server sends after all, so issuing again cannot pay twice. A failed one may still come back and be
+  the one mined: after issuing again, a door calls `recover_refund` again later, and when it answers a receipt whose
+  txid differs from the one the door handed over, the door hands over that receipt. The receipt is the same refund `Ok`
   returns (txid, derivation, amount, sender); its AtomicBEEF may differ from `Ok`'s bytes (once the refund is mined it
   carries the refund's own proof). A receipt recovered from a `sending` or `unproven` refund can still end failed, as
   `Ok`'s can.
@@ -552,10 +561,10 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
 | `PaymentRefundError::InputUnavailable` | `issue_refund_from_payment` | NOT SENT by this call; an earlier refund may hold the output: `recover_refund` first |
 | `PaymentRefundError::ProcessAction`, `SendFailed` | `issue_refund_from_payment` | MAY HAVE BEEN SENT: `recover_refund` |
 | `PaymentRefundError::InvalidOutpoint` (`recover_refund` alone), `Refund(KeyDerivation)` | `recover_refund`, `recover_refund_by_derivation` | answered before any call: nothing was read; mend the arguments |
-| `PaymentRefundError::ListActions` | `recover_refund`, `recover_refund_by_derivation`, `refund_status` | UNKNOWN: issue nothing, call again later (a failed call; more than 1,000 actions under the label; a listing whose paging cannot be trusted; a listing that changed while it was read; a server that does not serve the failed-actions label) |
+| `PaymentRefundError::ListActions` | `recover_refund`, `recover_refund_by_derivation`, `refund_status` | UNKNOWN: issue nothing, call again later (a failed call; more than 1,000 actions under the label; a listing whose paging cannot be trusted, among them 200 or more actions of one txid at one status filling two pages in a row; a listing that changed while it was read; a server that does not serve the failed-actions label) |
 | `PaymentRefundError::RefundStands` | `recover_refund`, `recover_refund_by_derivation` | STANDS: issue no other, call again later |
 | `Ok(Some(receipt))` | `recover_refund`, `recover_refund_by_derivation` | TAKEN: hand the receipt |
-| `Ok(None)` | `recover_refund` | UNDER THE DOOR'S CONTRACT (both conditions): none taken and none undecided; perhaps failed ones, however many: issue again from the payment (it spends the same output and cannot pay twice); call `recover_refund` again later, and hand over the receipt it then answers when its txid differs. `InputUnavailable` on that issue: "When issuing again ends" (below) |
+| `Ok(None)` | `recover_refund` | UNDER THE DOOR'S CONTRACT (both conditions): none taken and none undecided; perhaps failed ones, however many up to the listing's bound (199 actions of one txid; from 200 at one status, `ListActions`): issue again from the payment (it spends the same output and cannot pay twice), a handful of times at most, far below 200, then hold the claim and issue nothing more by itself; call `recover_refund` again later, and hand over the receipt it then answers when its txid differs. `InputUnavailable` on that issue: "When issuing again ends" (below) |
 | `Ok(None)` | `recover_refund_by_derivation`, called with the client key the issue used | no refund under the derivation was ever handed to the server. A door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS OF THE DOOR'S CONTRACT; it is advised to hold the claim and refund from the payment (`issue_refund_from_payment` with `recover_refund`), where a second issue cannot pay twice |
 | any variant a later version adds (the enum is `non_exhaustive`) | any | a wildcard arm: MAY HAVE BEEN SENT; issue no other |
 
