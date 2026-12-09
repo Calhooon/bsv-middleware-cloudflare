@@ -49,7 +49,8 @@ impl PaymentPart {
     /// Decode bounded chunks directly into the reader, never a whole decoded BEEF.
     ///
     /// This source is the payment part alone: a verifying door counts its
-    /// decoded bytes as it pulls them and reads no further than its figure
+    /// decoded bytes (the figure is measured on the decoded transaction, not
+    /// on the part's base64) as it pulls them and reads no further than its figure
     /// ([`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
     /// unless the host names another) plus one byte; the request's other
     /// parts keep whatever the host allows. At the default figure the source

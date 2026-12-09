@@ -20,8 +20,9 @@
 //! ## The payment's bytes
 //!
 //! Every verifying door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`]
-//! bytes of a payment (614,400: the BEEF or transaction as bytes,
-//! whatever encoding carried it) unless the host names another figure, and
+//! bytes of a payment (614,400, measured on the decoded transaction: the
+//! BEEF or transaction as bytes, never the length of the header's value or
+//! the multipart part that carried them) unless the host names another figure, and
 //! refuses a longer one before it parses or verifies any of it (below). A
 //! payment within the figure is read ONCE through the streaming reader of
 //! bsv-rs 0.5 (0.5.0 at least) (`transaction::verify_stream`), the scripts
@@ -113,8 +114,8 @@
 //! ## A payment longer than this host reads: not judged
 //!
 //! Every verifying door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes
-//! of a payment unless the host names another figure
-//! ([`verify_brc29_payment_budgeted_with_limits`],
+//! of a payment, measured on the decoded transaction, unless the host names
+//! another figure ([`verify_brc29_payment_budgeted_with_limits`],
 //! [`verify_brc29_payment_source_with_limits`]). A door that takes a slice
 //! compares its length before any reader is built; a door that takes a
 //! source (the multipart transport's [`PaymentTransaction`](crate::middleware::multipart::PaymentTransaction)
@@ -236,7 +237,9 @@ pub const ERR_PAYMENT_WORK: &str = "ERR_PAYMENT_WORK";
 
 /// The most every verifying function of this adapter reads of a payment
 /// unless the host names another figure: 614,400 bytes (600 KiB) of the
-/// payment itself (the BEEF or transaction as bytes, whatever encoding carried it).
+/// payment itself, measured on the decoded transaction (the BEEF or
+/// transaction as bytes, never the length of the header's value or the
+/// multipart part that carried them).
 /// A longer payment is refused before it is parsed or verified,
 /// [`UnverifiableReason::SizeNotJudged`], answered 413 [`ERR_PAYMENT_SIZE`].
 /// A Worker's isolate is memory-limited, and a door bounds what it reads.

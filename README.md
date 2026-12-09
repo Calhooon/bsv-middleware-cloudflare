@@ -97,17 +97,18 @@ SDK's `MerklePath`, with a payer-side refusal naming the offset. See [the migrat
 
 ### A payment longer than this host reads: 413, not judged
 
-Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment (614,400, 600 KiB: the BEEF or
-transaction as bytes, whatever encoding carried it) and refuses a longer one **before** it parses or verifies any of
+Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment (614,400, 600 KiB) and refuses a longer one **before** it parses or verifies any of
 it, before anything is claimed or handed to a wallet. A Worker's isolate is memory-limited, and a door bounds what it
-reads. A door that takes a slice compares the slice's length before any reader
+reads. The figure is measured on the decoded transaction: the bytes of the BEEF or transaction that the payment's
+`transaction` member decodes to, never the length of the `x-bsv-payment` header's value or of the multipart part as
+presented (its base64 and the JSON around it). A door that takes a slice compares the slice's length before any reader
 is built. A door that takes a source counts the bytes as it pulls them and pulls no further once it holds one byte
 past the figure; no reader sees a byte past it. The multipart transport's source (`PaymentPart::transaction()`) is the
 payment part alone: it is counted, and the request's other parts keep whatever the host allows. `split_multipart_payment`
 checks the base64 of the whole payment part, so a malformed encoding is the payer's 400 `ERR_MALFORMED_PAYMENT` at any
 figure a host names. The header door
-(`process_payment_with_storage`) counts the payment from its base64's length before decoding it. The cap is on the
-payment's part only.
+(`process_payment_with_storage`) computes the decoded transaction's length from its base64's length, before decoding it.
+The figure bounds the payment alone: the request's other parts keep whatever the host allows.
 
 The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's. An ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
 
@@ -305,11 +306,13 @@ names no boundary and is refused so. A multipart request with no part named `x-b
 included) is no payment, as the reference's door reads it: the 402 challenge.
 
 The largest payment a payer can make through this door, by transport:
-- In a multipart body: `DEFAULT_PAYMENT_BYTES_LIMIT`, 614,400 bytes of transaction (its
-  base64 and 4,096 bytes for the JSON's other members in the part): the door's figure. The
+- In a multipart body: `DEFAULT_PAYMENT_BYTES_LIMIT`, 614,400 bytes of decoded transaction: the door's figure,
+  measured on the bytes the part's `transaction` member decodes to. The part as presented is read up to the base64 of
+  that figure and 4,096 bytes for the JSON's other members; a longer part is 413 `ERR_PAYMENT_SIZE`, not judged, with no
+  size named. The
   request's body as a whole is bound by the auth layer (`BodyBounds`, 8 MiB by default) and by
   the zone's Cloudflare plan (100 MB on Free and Pro).
-- In the `x-bsv-payment` header: under 96,000 bytes of transaction. Cloudflare takes at most
+- In the `x-bsv-payment` header: under 96,000 bytes of decoded transaction. Cloudflare takes at most
   128 KB of request headers in total ("Request header size | 128 KB (total)",
   https://developers.cloudflare.com/workers/platform/limits/), the payment travels as base64
   (4 characters for 3 bytes: 128,000 × 3 / 4 = 96,000) inside JSON, and the request's other

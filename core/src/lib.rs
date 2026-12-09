@@ -58,7 +58,8 @@
 //! ## The payment's bytes
 //!
 //! Every verifying door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes
-//! of a payment unless the host names another figure, and refuses a longer
+//! of a payment, measured on the decoded transaction (the BEEF or
+//! transaction bytes, never an encoding that carried them), unless the host names another figure, and refuses a longer
 //! one before it parses any of it
 //! ([`UnverifiableReason::SizeNotJudged`], not judged: a bound of the host,
 //! not a rule of the chain). No count bound lives here: a payment within

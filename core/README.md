@@ -11,7 +11,7 @@ bsv-middleware-core = "0.5.0"
 ```
 
 The SDK requirement is bsv-rs 0.9.5 (caret: 0.9.5 or a later 0.9 patch, since core 0.5.0); core 0.4.0 provides a source API and an optional work limit.
-Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment (below).
+Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
 The crates set no work bound themselves; every script is held to
@@ -63,7 +63,8 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
 ### A payment longer than this host reads: not judged
 
 Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a
-payment, the BEEF or transaction as bytes, and refuses a longer one before it parses or
+payment, measured on the decoded transaction: the BEEF or transaction as bytes, never the length of an encoding
+(base64, JSON, a header's value or a multipart part) that carried them. It refuses a longer one before it parses or
 verifies any of it. A Worker's isolate is memory-limited, and a door bounds what it reads.
 A door that takes a slice compares its length
 before any reader is built; `verify_brc29_payment_stream` counts the bytes as it pulls

@@ -4,7 +4,9 @@
 //! # The payment's bytes
 //!
 //! Every door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes of a
-//! payment unless the host names another figure
+//! payment, measured on the decoded transaction (the BEEF or transaction
+//! bytes, never an encoding that carried them), unless the host names
+//! another figure
 //! ([`verify_brc29_payment_stream_with_limits`]), and refuses a longer one
 //! before it parses or verifies any of it:
 //! [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), not judged. A
@@ -243,8 +245,10 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 }
 
 /// The most a door reads of a payment, in bytes, unless the host names
-/// another figure: 614,400 (600 KiB) of the payment itself, the BEEF or
-/// transaction as bytes, whatever encoding carried it.
+/// another figure: 614,400 (600 KiB) of the payment itself, measured on the
+/// decoded transaction: the BEEF or transaction as bytes, never the length of
+/// an encoding (base64, JSON, a header's value or a multipart part) that
+/// carried them.
 ///
 /// A door that takes a payment's bytes from outside reads at most this many
 /// of them, and refuses a longer payment BEFORE it parses or verifies any of

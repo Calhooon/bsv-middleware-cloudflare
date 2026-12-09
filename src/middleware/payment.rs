@@ -200,8 +200,9 @@ pub enum PaymentResult {
 ///    root; the client retries the same payment later). `satoshis_paid` is
 ///    the amount read, not the price. A payment longer than
 ///    [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
-///    bytes (counted from the base64's length, before it is decoded) is not
-///    judged: 413 `ERR_PAYMENT_SIZE` with the body of
+///    bytes, measured on the decoded transaction (its length computed from
+///    the `transaction` member's base64 before it is decoded; never the
+///    header's value or the multipart part as presented), is not judged: 413 `ERR_PAYMENT_SIZE` with the body of
 ///    [`PaymentVerifyError::size_decline_body`](crate::PaymentVerifyError::size_decline_body),
 ///    the quote kept, the prefix not consumed, the wallet not called, one
 ///    `payment.not_judged` line logged.
@@ -401,9 +402,10 @@ impl Transports {
     }
 }
 
-/// The most of a multipart payment part the door reads: the base64 of
-/// [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT) bytes
-/// and 4,096 bytes for the JSON's other members.
+/// The most of a multipart payment part, as presented, the door reads: the
+/// base64 of [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
+/// bytes and 4,096 bytes for the JSON's other members. The figure itself is
+/// measured on the decoded transaction the part carries.
 const PAYMENT_PART_LIMIT: usize = crate::DEFAULT_PAYMENT_BYTES_LIMIT.div_ceil(3) * 4 + 4096;
 
 /// Where the payment door found a request's payment.

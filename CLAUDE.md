@@ -10,7 +10,8 @@ Since 0.4.0 this is a two-crate workspace: `core/` is `bsv-middleware-core` (the
 no fetch, no KV/DO/D1, no clock; 0.4.1), and the root crate is the Workers adapter over it (0.7.2). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
 Since 0.5.0 the payment is read through bsv-rs 0.4's streaming reader with the scripts run, and nothing is refused
 for its counts. Since 0.7.7 (core 0.4.6) every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400) bytes of a
-payment and refuses a longer one before parsing it: `UnverifiableReason::SizeNotJudged`, 413 `ERR_PAYMENT_SIZE`.
+payment, measured on the decoded transaction (the BEEF or transaction bytes, not the header's value or the multipart
+part as presented), and refuses a longer one before parsing it: `UnverifiableReason::SizeNotJudged`, 413 `ERR_PAYMENT_SIZE`.
 Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no input is the reader's invalid bytes
 (`InvalidBeef { kind: "NoInputs", .. }` at its leading byte, bsv-stack-lean #58/#59; the same change as
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.

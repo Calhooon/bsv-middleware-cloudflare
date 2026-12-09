@@ -208,7 +208,8 @@ pub(crate) fn judge_output(
 /// transaction, are the payer's
 /// [`MalformedTransaction`](UnverifiableReason::MalformedTransaction).
 /// A payment longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
-/// is [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), before any of it
+/// bytes (the slice's length: the decoded transaction) is
+/// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), before any of it
 /// is parsed.
 fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReason> {
     within_the_figure(tx_bytes)?;
@@ -294,7 +295,8 @@ pub fn payment_subject_txid(tx_bytes: &[u8]) -> Result<String, UnverifiableReaso
 /// named output only, never a search for one that would pay. The subject is
 /// the Atomic BEEF's named transaction, else the last one, read alone (its
 /// input ancestry is not linked). A payment longer than
-/// [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT) is
+/// [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT) bytes
+/// (the slice's length: the decoded transaction) is
 /// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged) before anything
 /// else is checked.
 pub fn verify_payment_output(
