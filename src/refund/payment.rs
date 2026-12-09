@@ -17,25 +17,34 @@ use bsv_sdk::transaction::{Beef, Transaction};
 use bsv_sdk::wallet::ProtoWallet;
 use serde_json::{json, Value};
 
-/// The fee rate the storage server builds a transaction at, in satoshis per
-/// 1,000 bytes.
+/// The fee rate a refund's template is checked against, in satoshis per 1,000
+/// bytes: the fee model of a storage server that builds a transaction at this
+/// rate and counts a [`REFUND_UNLOCK_BYTES`] unlock, as the
+/// `bsv-wallet-infra-cloudflare` storage server does. The default server
+/// (`storage_url: None`) is not established to use this fee model. A server
+/// whose fee differs answers [`PaymentRefundError::UnexpectedTemplate`], with
+/// nothing signed.
 pub const REFUND_FEE_RATE_SATS_PER_KB: u64 = 101;
 
-/// The length the storage server counts for each input's unlocking script, in
-/// bytes.
+/// The length counted for each input's unlocking script, in bytes, in the fee
+/// model of [`REFUND_FEE_RATE_SATS_PER_KB`].
 pub const REFUND_UNLOCK_BYTES: u64 = 106;
 
 /// The length of a P2PKH locking script, in bytes.
 const P2PKH_LOCK_BYTES: u64 = 25;
 
 /// A `createAction` options member, sent `true` with a refund from a payment:
-/// spend the named inputs only. A server that does not read it ignores it.
+/// spend the named inputs only. The template is checked to spend the named
+/// output alone; any other template is aborted (`UnexpectedTemplate`).
 const NAMED_INPUTS_ONLY: &str = "namedInputsOnly";
 
 /// The fee of a refund that spends one payment output, in satoshis: the size
 /// the storage server estimates for one input, the refund's output and one
 /// change output, at [`REFUND_FEE_RATE_SATS_PER_KB`], rounded up. 23 at
-/// 101 satoshis per 1,000 bytes and a 106-byte unlock.
+/// 101 satoshis per 1,000 bytes and a 106-byte unlock: the fee of a storage
+/// server that uses that fee model (see [`REFUND_FEE_RATE_SATS_PER_KB`]). A
+/// server with another fee answers [`PaymentRefundError::UnexpectedTemplate`],
+/// with nothing signed.
 pub const fn payment_refund_fee() -> u64 {
     // version, input count, output count, lock time
     let fixed = 4 + 1 + 1 + 4;
@@ -78,9 +87,8 @@ impl PaymentOutpoint {
 
 /// What the storage server lists for a refund's transaction.
 ///
-/// No answer is final. The server may move a refund from one status to
-/// another later, a failed refund back to `unproven` among them, so a later
-/// read may answer otherwise.
+/// No answer is final: a later read may answer otherwise. A refund is retried
+/// only through [`issue_refund_from_payment`], on the same output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RefundStatus {
@@ -90,8 +98,8 @@ pub enum RefundStatus {
     /// The server lists the refund as `sending`: no broadcaster has taken it
     /// yet, and the server asks again.
     NotTaken,
-    /// The server lists the refund as `failed`. A server that leaves failed
-    /// actions out of `listActions` never answers this.
+    /// The server lists the refund as `failed`. Answered only by a server that
+    /// lists failed actions.
     Failed,
     /// The server lists the refund with a status other than these.
     Unknown,
@@ -226,6 +234,13 @@ impl From<RefundError> for PaymentRefundError {
 /// or output, whose input is not `payment_satoshis`, whose input was not paid
 /// by `client_identity_key`, or whose fee is not [`payment_refund_fee`], is
 /// aborted and answers [`PaymentRefundError::UnexpectedTemplate`].
+///
+/// The fee is [`payment_refund_fee`], 23 satoshis: the fee model of a storage
+/// server that builds at [`REFUND_FEE_RATE_SATS_PER_KB`] and counts a
+/// [`REFUND_UNLOCK_BYTES`] unlock, as the `bsv-wallet-infra-cloudflare`
+/// storage server does. The default server (`storage_url: None`) is not
+/// established to use this fee model. A server whose fee differs answers
+/// [`PaymentRefundError::UnexpectedTemplate`], with nothing signed.
 ///
 /// Once the refund is signed, every error carries its txid
 /// ([`PaymentRefundError::txid`]). The AtomicBEEF is built before the refund
