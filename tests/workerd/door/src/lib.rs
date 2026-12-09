@@ -10,7 +10,12 @@
 //! - `/paid`: newly accepted;
 //! - `/paid-not-accepted`: `accepted: false`;
 //! - `/paid-wallet-error`: a JSON-RPC error (the wallet throws);
+//! - `/paid-merge`: `accepted: true, isMerge: true` (the wallet already holds
+//!   the transaction);
 //! - `/paid-store-down`: the prefix store faults on every claim.
+//!
+//! Each route keeps its prefixes in KV (`KvPrefixStore`); under `/d1/` the
+//! same routes keep them in D1 (`D1PrefixStore`, the `CLAIMS` binding).
 //!
 //! A served request answers 200, signed, with the payment's satoshis and the
 //! request's own payload as the handler reads it.
@@ -22,8 +27,8 @@
 
 use bsv_middleware_cloudflare::{
     process_auth, process_payment_with_storage_signed_and_body, sign_json_response,
-    AuthMiddlewareOptions, AuthResult, KvPrefixStore, KvSessionStorage, PaymentMiddlewareOptions,
-    PaymentResult,
+    AuthMiddlewareOptions, AuthResult, D1PrefixStore, KvPrefixStore, KvSessionStorage,
+    PaymentMiddlewareOptions, PaymentResult, PAYMENT_CLAIMS_SCHEMA,
 };
 use bsv_middleware_core::{PaymentPrefixStore, PrefixClaim, StoreError};
 use serde_json::{json, Value};
@@ -96,10 +101,16 @@ async fn door(req: Request, env: &Env) -> Result<Response> {
     let Some(session) = session else {
         return Response::error("no session", 500);
     };
-    let label = match request.path().as_str() {
+    let path = request.path();
+    let (d1, route) = match path.strip_prefix("/d1") {
+        Some(route) => (true, route.to_string()),
+        None => (false, path.clone()),
+    };
+    let label = match route.as_str() {
         "/paid" => "accept",
         "/paid-not-accepted" => "not-accepted",
         "/paid-wallet-error" => "wallet-error",
+        "/paid-merge" => "merge",
         "/paid-store-down" => "accept",
         _ => return Response::error("no such route", 404),
     };
@@ -111,9 +122,21 @@ async fn door(req: Request, env: &Env) -> Result<Response> {
     .with_labels(vec![label.to_string()]);
     let sessions = KvSessionStorage::new(env.kv("PREFIXES")?, "prefix", 3600);
     let store = KvPrefixStore(&sessions);
-    let (result, payload) = if request.path() == "/paid-store-down" {
+    let (result, payload) = if route == "/paid-store-down" {
         process_payment_with_storage_signed_and_body(
             &request, body, &context, &options, &Down, &session,
+        )
+        .await
+    } else if d1 {
+        let db = env.d1("CLAIMS")?;
+        db.exec(PAYMENT_CLAIMS_SCHEMA).await?;
+        process_payment_with_storage_signed_and_body(
+            &request,
+            body,
+            &context,
+            &options,
+            &D1PrefixStore(&db),
+            &session,
         )
         .await
     } else {
@@ -169,6 +192,9 @@ async fn storage(req: Request, env: &Env) -> Result<Response> {
                 "jsonrpc": "2.0", "id": id,
                 "error": { "code": -32000, "message": "the stub storage refuses this payment" }
             }),
+            Some("merge") => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "accepted": true, "isMerge": true } })
+            }
             _ => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": { "accepted": true, "isMerge": false } })
             }

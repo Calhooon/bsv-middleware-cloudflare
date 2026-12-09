@@ -40,6 +40,7 @@ const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
 const here = dirname(fileURLToPath(import.meta.url))
 const DOOR = 'http://door.test'
 const PRICE = 100
+const WALLET_ERROR = 'The payment could not be accepted. Nothing was served. Present this same payment again; if it is refused again, ask for a new challenge and pay with a new transaction. The payment already sent is the host\'s to settle or return.'
 
 /** An OP_RETURN output of `n` bytes: room to make a payment large. */
 function padding (n) {
@@ -111,6 +112,7 @@ const mf = new Miniflare({
     kvNamespaces: role === 'door'
       ? { AUTH_SESSIONS: 'door-sessions', PREFIXES: 'door-prefixes' }
       : { AUTH_SESSIONS: 'storage-sessions' },
+    ...(role === 'door' ? { d1Databases: { CLAIMS: 'door-claims' } } : {}),
     ...(role === 'door' ? { outboundService: 'storage' } : {})
   }))
 })
@@ -170,6 +172,31 @@ async function paymentFor (wallet, response, write) {
   })
   const tx = wallet.made.at(-1).tx
   return JSON.stringify({ derivationPrefix: prefix, derivationSuffix: suffix, transaction: Utils.toBase64(write(tx, made)) })
+}
+
+/** The wallet's first payment again, by header, at `path`. */
+async function presentAgain (wallet, path) {
+  const made = wallet.made[0]
+  const payment = JSON.stringify({
+    derivationPrefix: made.derivationPrefix,
+    derivationSuffix: made.derivationSuffix,
+    transaction: Utils.toBase64(made.atomic)
+  })
+  return await client(wallet).fetch(`${DOOR}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-bsv-payment': payment },
+    body: JSON.stringify({ ask: 'a lighthouse' })
+  })
+}
+
+/** The 409 of a payment the wallet did not take as new names it whole. */
+function assertNamedWhole (body, wallet) {
+  const made = wallet.made[0]
+  assert.equal(body.code, 'ERR_PAYMENT_REPLAYED')
+  assert.equal(body.txid, made.tx.id('hex'))
+  assert.equal(body.derivationPrefix, made.derivationPrefix)
+  assert.equal(body.derivationSuffix, made.derivationSuffix)
+  assert.match(body.senderIdentityKey, /^0[23][0-9a-f]{64}$/)
 }
 
 async function paidRequest (wallet, path, body = { ask: 'a lighthouse' }) {
@@ -301,11 +328,47 @@ try {
     const wallet = new CoinlessWallet()
     const response = await paidRequest(wallet, '/paid-not-accepted')
     assert.equal(response.status, 409)
-    const body = await json(response)
-    assert.equal(body.code, 'ERR_PAYMENT_REPLAYED')
-    assert.equal(body.txid, wallet.made[0].tx.id('hex'))
-    assert.equal(body.derivationPrefix, wallet.made[0].derivationPrefix)
+    assertNamedWhole(await json(response), wallet)
     assert.equal(response.headers.get('x-bsv-payment-derivation-prefix'), null)
+    assert.equal(wallet.payments, 1)
+  })
+
+  // The wallet already holds the transaction (accepted, isMerge) on a fresh
+  // claim: the reference's 409 (index.ts:166-175, :306-308), the payment named
+  // whole. One payment.
+  await check('a wallet merge on a fresh claim: 409, the payment named whole, one payment', async () => {
+    const wallet = new CoinlessWallet()
+    const response = await paidRequest(wallet, '/paid-merge')
+    assert.equal(response.status, 409)
+    assertNamedWhole(await json(response), wallet)
+    assert.equal(wallet.payments, 1)
+  })
+
+  // A payment whose attempt at this door ended in a wallet error, presented
+  // again, the wallet answering a merge: served where the claim store re-takes
+  // the released attempt exactly (D1), once; a later presentation is 409.
+  await check('a retry after a wallet error, D1, the wallet merging: served once, one payment', async () => {
+    const wallet = new CoinlessWallet()
+    const first = await paidRequest(wallet, '/d1/paid-wallet-error')
+    assert.equal(first.status, 400)
+    assert.equal((await json(first)).description, WALLET_ERROR)
+    const retry = await presentAgain(wallet, '/d1/paid-merge')
+    assert.equal(retry.status, 200, await retry.clone().text())
+    assert.equal((await json(retry)).paid, PRICE)
+    const again = await presentAgain(wallet, '/d1/paid-merge')
+    assert.equal(again.status, 409)
+    assert.equal((await json(again)).code, 'ERR_PAYMENT_REPLAYED')
+    assert.equal(wallet.payments, 1)
+  })
+
+  // The same on KV, whose re-take is not exclusive: the reference's 409.
+  await check('a retry after a wallet error, KV, the wallet merging: 409, one payment', async () => {
+    const wallet = new CoinlessWallet()
+    const first = await paidRequest(wallet, '/paid-wallet-error')
+    assert.equal(first.status, 400)
+    const retry = await presentAgain(wallet, '/paid-merge')
+    assert.equal(retry.status, 409)
+    assertNamedWhole(await json(retry), wallet)
     assert.equal(wallet.payments, 1)
   })
 
@@ -314,7 +377,10 @@ try {
     const wallet = new CoinlessWallet()
     const response = await paidRequest(wallet, '/paid-wallet-error')
     assert.equal(response.status, 400)
-    assert.equal((await json(response)).code, 'ERR_PAYMENT_FAILED')
+    const body = await json(response)
+    assert.equal(body.code, 'ERR_PAYMENT_FAILED')
+    assert.equal(body.description, WALLET_ERROR)
+    assert.ok(!JSON.stringify(body).includes('stub storage'), JSON.stringify(body))
     assert.equal(wallet.payments, 1)
   })
 
