@@ -10,7 +10,8 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
 
 - The adapter requires `bsv-rs = "0.9.6"` (caret, 0.9.6 or a later 0.9 patch), feature lists and Rust 1.88 unchanged;
   the core 0.5.0 keeps its requirement, `bsv-rs = "0.9.5"` (caret), and the adapter names it exactly, `=0.5.0`. The test
-  Workers' locks (`tests/workerd/Cargo.lock`, `tests/workerd/door/Cargo.lock`) resolve bsv-rs 0.9.6.
+  Workers' locks (`tests/workerd/Cargo.lock`, `tests/workerd/door/Cargo.lock`) resolve bsv-rs 0.9.6, and the tracked
+  test locks take `ecdsa` 0.17.1.
 - A request's signed header list takes the content type by its exact name, as the reference's server and client do: a
   header whose name begins `content-type` beyond it (`Content-Type-Options`, say) is not signed, so a request whose
   client signed the content type alone authenticates with such a header beside it. Pinned by
@@ -38,12 +39,15 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   second issue spends the same output and cannot pay twice; the recovery by derivation is for recovering a receipt.
 - `refund::recover_refund(server_key, client_identity_key, &PaymentOutpoint, storage_url) -> Result<Option<RefundInfo>,
   PaymentRefundError>`: lists every action under the refund's label with its outputs, the failed ones too, keeps those
-  whose output 0 pays the rule's key (or is not listed) and whose transaction, when `getBeefForTxid` serves it, spends
+  whose output 0 pays the rule's key (or is not listed, or lists the empty string as its script) and whose
+  transaction, when `getBeefForTxid` serves it, spends
   the payment, and returns the same refund `Ok` returns (txid, derivation, amount, sender; its unproven ancestors read
   the same way, down to proven ones). Its AtomicBEEF may differ from `Ok`'s bytes: once the refund is mined it carries
-  the refund's own proof. Each action is taken (`sending`, `unproven`, `completed`, with a txid), `failed` with a txid,
-  not yet decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, a taken one with no txid, or one whose output 0, or
-  its locking script, the listing leaves out), or not counted (`failed` with no txid, whatever its outputs). It answers
+  the refund's own proof. Each action is taken (`sending`, `unproven`, `completed`, with a txid), `failed` with a txid
+  (whatever its outputs), not yet decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, a taken one with no txid,
+  or one not `failed` whose output 0, or its locking script, the listing leaves out or lists as the empty string), or
+  not counted (`failed` with no txid, whatever its outputs; one whose output 0 pays another key, which is not this
+  refund: a refund issued again spends the same output, so at most one is mined). It answers
   a `completed` refund (two `completed` ones: `RefundStands`); otherwise a receipt ONLY WHEN EXACTLY ONE REFUND IS
   TAKEN AND NOTHING ELSE LIVE STANDS UNDER THE LABEL; anything live beside a taken one, `RefundStands` with every txid
   known; with none taken, `RefundStands` for one not yet decided. `Ok(None)` otherwise, however many `failed` refunds
@@ -58,7 +62,9 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   count, `PaymentRefundError::ListActions`. A round can still miss an action whose status changes and changes back
   between its listings. Each listing, and `refund_status`'s, reads every page (100 actions a page, by offset, until the
   server's `totalActions` is reached or a page comes back short); more than 1,000 actions under one refund's label is
-  `PaymentRefundError::ListActions`. An action the failed-actions listing returns at a status other than `failed` is
+  `PaymentRefundError::ListActions` (from `refund_status` too), and so is a listing whose paging cannot be trusted: one
+  that lists an action's txid twice, reads more actions than the server's `totalActions`, or comes back short before
+  that count is read. An action the failed-actions listing returns at a status other than `failed` is
   `PaymentRefundError::ListActions`: the storage server does not serve that label.
 - New variant `PaymentRefundError::RefundStands { txids: Vec<String>, debug: String }`, answered by `recover_refund`
   and `recover_refund_by_derivation` alone. IT FOLLOWS A SEND: THE REFUND STANDS ON THE SERVER AND ITS RECEIPT CANNOT BE
@@ -75,12 +81,13 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   server's answer (`bsv-wallet-infra-cloudflare` answers `failed` for a refund its own check refused before any
   broadcast, and does not broadcast it). `refund::issue_refund_with_derivation(…, derivation_prefix, derivation_suffix)`
   takes a derivation the door chose and saved before the call; its action carries the label `refund derivation <prefix
-  hex> <suffix hex>`, and `refund::recover_refund_by_derivation` rebuilds its receipt. It lists every action under the
-  label, the failed ones too, and answers a `completed` refund (of two, from a derivation used twice, the one whose txid
+  hex> <suffix hex>`, and `refund::recover_refund_by_derivation`, called with the client key the issue used, rebuilds
+  its receipt. It lists every action under the label, the failed ones too, and answers a `completed` refund (of two, from a derivation used twice, the one whose txid
   is the smaller as lowercase hex text, whatever the order the server lists them in: a derivation used twice can pay
   twice, and no recovery undoes it); otherwise a receipt only when exactly one refund is taken and nothing else live
   stands under the label; anything live beside a taken one, `RefundStands` with every txid known; with none taken,
-  `RefundStands` for a `failed` refund with a txid or one not yet decided. `Ok(None)` ONLY WHEN NO ACTION THE LISTINGS
+  `RefundStands` for a `failed` refund with a txid, one not yet decided, or one whose output 0 pays another key (the
+  label is the derivation's alone: a refund under it to another client key). `Ok(None)` ONLY WHEN NO ACTION THE LISTINGS
   RETURN UNDER THE LABEL WAS EVER HANDED TO THE SERVER, on which the door's contract decides (above): the refunds of
   this path spend other coins, so a refund the server answered `failed` after it was handed over stands for good here,
   and the door holds its claim. `issue_refund` is documented as superseded.

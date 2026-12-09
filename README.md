@@ -442,19 +442,23 @@ with `recover_refund`), where a second issue spends the same output and cannot p
 is for recovering a receipt.
 
 **How a recovery reads an action.** Each action under the label is TAKEN (`sending`, `unproven`, `completed`, with a
-txid, its output 0 paying the client's key), `failed` WITH A TXID (handed to the server, which may still send it), NOT
-YET DECIDED (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, any other status, a taken one with no txid, or one whose
-output 0, or its locking script, the listing leaves out), or NOT COUNTED (`failed` with no txid, whatever its outputs;
-an action whose listed output 0 pays another key; from a payment, one whose transaction spends another output). Every
-action but a not-counted one is LIVE.
+txid, its output 0 paying the client's key), `failed` WITH A TXID (handed to the server, which may still send it,
+whatever its outputs), NOT YET DECIDED (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, any other status, a taken one
+with no txid, or one not `failed` whose output 0, or its locking script, the listing leaves out or lists as the empty
+string; by derivation, one whose listed output 0 pays another key), or NOT COUNTED (`failed` with no txid, whatever its
+outputs; from a payment, an action whose listed output 0 pays another key, or whose transaction spends another
+output). Every action but a not-counted one is LIVE. The label of a derivation is that derivation's alone, so by
+derivation an action under it that pays another key is a refund under the same derivation to another client key:
+call `recover_refund_by_derivation` with the client key the issue used. From a payment such an action is not this
+refund: a refund issued again spends the same output, so at most one is mined.
 
 **When a door calls each recovery.**
 
 - `refund::recover_refund(server_key, client_identity_key, &payment, storage_url)`: after
   `PaymentRefundError::ProcessAction`, after `PaymentRefundError::SendFailed`, and on a restart with a refund whose
   outcome is unknown, under the door's contract. It lists every action under the refund's label
-  (`refund <txid>.<vout>`), the failed ones too, keeps those whose output 0 pays the rule's key (or is not listed) and
-  whose transaction, when its bytes can be read, spends the payment, and answers: a `completed` refund (two
+  (`refund <txid>.<vout>`), the failed ones too, keeps those whose output 0 pays the rule's key (or is not listed, or
+  lists the empty string as its script) and whose transaction, when its bytes can be read, spends the payment, and answers: a `completed` refund (two
   `completed` ones: `RefundStands`); otherwise a receipt ONLY WHEN EXACTLY ONE REFUND IS TAKEN AND NOTHING ELSE LIVE
   STANDS UNDER THE LABEL; anything live beside a taken one, `RefundStands` with every txid known (they spend one
   output, so at most one is mined, and which one the chain takes is not decided: call again when one is mined); with
@@ -469,7 +473,9 @@ action but a not-counted one is LIVE.
 - Both recoveries read the listing until it holds still. A ROUND IS FOUR LISTINGS: the label alone, the label beside
   the reference's failed-actions label, the label alone again, and beside it again. Each listing reads every page (100
   actions a page, by offset, until the server's `totalActions` is reached or a page comes back short); more than
-  1,000 actions under one refund's label is `PaymentRefundError::ListActions`. A round counts only when the first and
+  1,000 actions under one refund's label is `PaymentRefundError::ListActions`, and so is a listing whose paging cannot
+  be trusted: one that lists an action's txid twice, reads more actions than the server's `totalActions`, or comes
+  back short before that count is read. A round counts only when the first and
   third listings list the same actions at the same statuses and the second and fourth do (an action in both the
   label's listing and the failed one counts in both: at its status under the label, and as failed with its txid);
   after three rounds that never count, `PaymentRefundError::ListActions` (issue nothing, call again later). A round
@@ -478,12 +484,14 @@ action but a not-counted one is LIVE.
 - `refund::issue_refund_with_derivation(..., derivation_prefix, derivation_suffix)`: the older path (a refund from the
   server's own coins) under a derivation the door chose and SAVED BEFORE THE CALL (two standard base64 strings of 1 to
   64 bytes each); `refund::recover_refund_by_derivation` rebuilds its receipt from that derivation, under the door's
-  contract. It lists every action under the derivation's label, the failed ones too, and answers: a `completed` refund
+  contract, called with the client key the issue used. It lists every action under the derivation's label, the failed
+  ones too, and answers: a `completed` refund
   (of two, which come only from a derivation used twice, the one whose txid is the smaller as lowercase hex text,
   whatever the order the server lists them in: a derivation used twice can pay twice, and no recovery undoes it);
   otherwise a receipt ONLY WHEN EXACTLY ONE REFUND IS TAKEN AND NOTHING ELSE LIVE STANDS UNDER THE LABEL; anything live
   beside a taken one, `RefundStands` with every txid known (the refunds of this path spend other coins, so both can be
-  mined); with none taken, `RefundStands` for a `failed` refund with a txid or one not yet decided. `Ok(None)` ONLY
+  mined); with none taken, `RefundStands` for a `failed` refund with a txid, one not yet decided, or one that pays
+  another key (with its txid when it has one). `Ok(None)` ONLY
   WHEN NO ACTION THE LISTINGS RETURN UNDER THE LABEL WAS EVER HANDED TO THE SERVER (none listed, or `failed` with no
   txid): the door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS of the door's contract, and is
   advised to hold the claim and refund from the payment (above). A refund the server answered `failed` after it was
@@ -540,11 +548,11 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
 | `PaymentRefundError::InputUnavailable` | `issue_refund_from_payment` | NOT SENT by this call; an earlier refund may hold the output: `recover_refund` first |
 | `PaymentRefundError::ProcessAction`, `SendFailed` | `issue_refund_from_payment` | MAY HAVE BEEN SENT: `recover_refund` |
 | `PaymentRefundError::InvalidOutpoint` (`recover_refund` alone), `Refund(KeyDerivation)` | `recover_refund`, `recover_refund_by_derivation` | answered before any call: nothing was read; mend the arguments |
-| `PaymentRefundError::ListActions` | `recover_refund`, `recover_refund_by_derivation` | UNKNOWN: issue nothing, call again later |
+| `PaymentRefundError::ListActions` | `recover_refund`, `recover_refund_by_derivation`, `refund_status` | UNKNOWN: issue nothing, call again later (a failed call; more than 1,000 actions under the label; a listing whose paging cannot be trusted) |
 | `PaymentRefundError::RefundStands` | `recover_refund`, `recover_refund_by_derivation` | STANDS: issue no other, call again later |
 | `Ok(Some(receipt))` | `recover_refund`, `recover_refund_by_derivation` | TAKEN: hand the receipt |
 | `Ok(None)` | `recover_refund` | UNDER THE DOOR'S CONTRACT (both conditions): none taken and none undecided; perhaps failed ones, however many: issue again from the payment (it spends the same output and cannot pay twice); call `recover_refund` again later, and hand over the receipt it then answers when its txid differs. `InputUnavailable` on that issue: "When issuing again ends" (below) |
-| `Ok(None)` | `recover_refund_by_derivation` | no refund under the derivation was ever handed to the server. A door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS OF THE DOOR'S CONTRACT; it is advised to hold the claim and refund from the payment (`issue_refund_from_payment` with `recover_refund`), where a second issue cannot pay twice |
+| `Ok(None)` | `recover_refund_by_derivation`, called with the client key the issue used | no refund under the derivation was ever handed to the server. A door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS OF THE DOOR'S CONTRACT; it is advised to hold the claim and refund from the payment (`issue_refund_from_payment` with `recover_refund`), where a second issue cannot pay twice |
 | any variant a later version adds (the enum is `non_exhaustive`) | any | a wildcard arm: MAY HAVE BEEN SENT; issue no other |
 
 **When issuing again ends.** From a payment, a door that issues again on `recover_refund`'s `Ok(None)` may be answered
