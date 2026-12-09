@@ -28,7 +28,9 @@ use worker::kv::KvStore;
 pub(crate) struct RpcFailure {
     /// The error [`WorkerStorageClient::rpc_call`] answers.
     pub(crate) error: AuthCloudflareError,
-    /// The JSON-RPC error's `data`, as the server wrote it.
+    /// The JSON-RPC error's `data`, as the server wrote it (read by the
+    /// refund's calls, feature `refund`).
+    #[cfg_attr(not(feature = "refund"), allow(dead_code))]
     pub(crate) data: Option<Value>,
 }
 

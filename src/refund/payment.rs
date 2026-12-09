@@ -18,7 +18,7 @@
 //! `createAction`, [`PaymentRefundError::Refund`] with
 //! [`RefundError::CreateAction`] and the server's words, with nothing signed.
 
-use super::recover::{list_args, recover_with, RecoverStorage, Wanted};
+use super::recover::{recover_with, RecoverStorage, Wanted};
 use super::{signer, RefundError, RefundInfo};
 use crate::client::WorkerStorageClient;
 use bsv_middleware_core::refund::refund_locking_script;
@@ -1059,6 +1059,7 @@ fn status_from_list(result: &Value, refund_txid: &str) -> Result<RefundStatus, P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::refund::recover::list_args;
     use bsv_middleware_core::brc29::expected_locking_script;
     use bsv_sdk::script::{LockingScript, UnlockingScript};
     use bsv_sdk::transaction::{MerklePath, TransactionInput, TransactionOutput};

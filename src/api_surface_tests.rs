@@ -166,6 +166,17 @@ fn the_auth_and_payment_types_keep_their_paths_and_fields() {
         assert!(err.to_string().contains("Signing"));
         let _ = crate::refund::signer::compute_txid;
         let _ = crate::refund::signer::hash160;
+        // 0.8.1: the refund's receipt rebuilt from the payment, and the
+        // storage server's reason for a refused output.
+        let _: fn(&crate::refund::PaymentOutpoint) -> (String, String) =
+            crate::refund::refund_derivation;
+        let _ = crate::refund::recover_refund;
+        let _ = crate::refund::issue_refund_with_derivation;
+        let _ = crate::refund::recover_refund_by_derivation;
+        let reason: Option<crate::refund::InputUnavailableReason> =
+            crate::refund::PaymentRefundError::ZeroAmount.input_unavailable_reason();
+        assert!(reason.is_none());
+        let _ = crate::refund::InputUnavailableReason::HeldByAction.as_str();
     }
 }
 

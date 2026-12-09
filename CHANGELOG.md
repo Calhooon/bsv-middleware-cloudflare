@@ -3,6 +3,52 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## Adapter 0.8.1 - unreleased
+
+A refund's receipt can be rebuilt from the payment alone. Additive: no public signature, type, variant or field of
+0.8.0 moves; the core is 0.5.0, unchanged.
+
+- `refund::refund_derivation(&PaymentOutpoint) -> (String, String)`: the derivation prefix and suffix of a payment
+  output's refund, by a stated rule: prefix = standard base64 (padded) of SHA-256 over the ASCII bytes
+  `bsv-middleware refund v1 prefix ` followed by the outpoint as `<txid in lowercase hex>.<vout in decimal>`; suffix =
+  the same with `bsv-middleware refund v1 suffix `. Nothing in it is secret (the output's key takes the server's or the
+  client's private key to derive). Known answers: `4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b.0` →
+  `nVkpn/aHpzJF1U+S/v9+o2+1MbhjlrpFB+lYVpi3uw4=`, `vwXWbCA7/yH7bblrWFmeUmYcp12JwI0n+0DeQ7zGRFM=`;
+  `00000000000000000000000000000000000000000000000000000000000000ff.4294967295` →
+  `vRFVdHDhuMGTN1X6V3I0ZqgxZunIS/xnF8CsR0TyLe4=`, `2fE1F2KYCC8LL70cEmw0pLncdozW88jjId0tnN0NFnU=`.
+- `refund::issue_refund_from_payment` pays every refund it makes, full or partial, under `refund_derivation` of the
+  payment: the refund's prefix is no longer a nonce, and `originator` is not used. Two refunds of one output pay one
+  locking script; only one can be mined.
+- `refund::recover_refund(server_key, client_identity_key, &PaymentOutpoint, storage_url) -> Result<Option<RefundInfo>,
+  PaymentRefundError>`: lists the refund's action by its label with its outputs, takes the one the server took
+  (`sending`, `unproven`, `completed`) whose output 0 pays the rule's key, reads its transaction by `getBeefForTxid`,
+  checks that it spends the payment, and returns exactly the `RefundInfo` `Ok` returns (its unproven ancestors read the
+  same way, down to proven ones). `Ok(None)` when no such refund stands; no answer is final.
+- The older path: `refund::issue_refund` builds its AtomicBEEF before `processAction`.
+  `refund::issue_refund_with_derivation(…, derivation_prefix, derivation_suffix)` takes a derivation the door chose and
+  saved before the call; its action carries the label `refund derivation <prefix hex> <suffix hex>`, and
+  `refund::recover_refund_by_derivation` rebuilds its receipt. `issue_refund` is documented as superseded.
+- The storage server's refusals are read by their `data` first: a refund's failed `createAction` is classified by
+  `data.code` and `data.reason` (`ERR_INPUT_UNAVAILABLE`), and by its words for a server that answers in words alone.
+  `PaymentRefundError::input_unavailable_reason()` returns `Option<refund::InputUnavailableReason>` (`HeldByAction`,
+  `Spent`, `Unknown`, `SourceFailed`, `SourcePending`). New variant `PaymentRefundError::NamedInputsShort { debug }`:
+  under `namedInputsOnly`, the payment's output does not cover the refund and the fee. IT NEVER FOLLOWS A SEND.
+  `InputUnavailable`'s docs state the wait for a held output: `bsv-wallet-infra-cloudflare` releases it after 30
+  minutes, its monitor running every 5, so a door answers "wait" with a `Retry-After` of at least 35 minutes.
+- The stock `_and_body` door answers a payment carried as the multipart part `x-bsv-payment` whose JSON does not parse
+  with the part's sentence ("The multipart part x-bsv-payment is not a JSON object of derivationPrefix,
+  derivationSuffix and transaction."); 400 `ERR_MALFORMED_PAYMENT`, the statuses, codes and members are unchanged.
+
+**Migration.** Nothing a 0.8.0 caller must change. What a door should now do: when it holds no receipt for a refund
+from a payment (after `PaymentRefundError::ProcessAction`, after `PaymentRefundError::SendFailed`, or on a restart with
+the refund's outcome unknown), call `refund::recover_refund`. A door on the older path moves to
+`issue_refund_with_derivation`, saving the derivation before the call, and recovers with
+`recover_refund_by_derivation`. THE OLDER PATH'S ORDER: `RefundError::BeefConstruction` NOW MEANS NOT SENT;
+`RefundError::ProcessAction` STILL MEANS IT MAY HAVE BEEN SENT. THE NEW VARIANT
+`PaymentRefundError::NamedInputsShort` NEVER FOLLOWS A SEND; a door that matched that refusal as
+`PaymentRefundError::Refund(RefundError::CreateAction(_))` now meets it there. A door answers `InputUnavailable` with
+reason `HeldByAction` as "wait", `Retry-After` at least 35 minutes.
+
 ## Core 0.5.0 and adapter 0.8.0 - 2026-12-09
 
 - Both crates build on bsv-rs 0.9: the requirement is `bsv-rs = "0.9.5"` (caret, 0.9.5 or a later 0.9 patch), feature lists and Rust 1.88 unchanged; the adapter names its core exactly, `bsv-middleware-core = "=0.5.0"`. An adapter release names its core exactly: a caret requirement would let a fresh resolution take a later core, on another line of bsv-rs. Pinned by `the_adapter_names_its_core_exactly`. The public items that carry bsv-rs types are bsv-rs 0.9's, so a host moves to bsv-rs 0.9 with this release; the test Worker's lock (`tests/workerd/Cargo.lock`) resolves bsv-rs 0.9.5.

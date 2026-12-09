@@ -17,7 +17,7 @@ Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no in
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.8.0 / core 0.5.0, both on `bsv-rs = "0.9.5"` (caret, so a later 0.9 patch resolves), Rust 1.88.
+Current release: adapter 0.8.1 / core 0.5.0, both on `bsv-rs = "0.9.5"` (caret, so a later 0.9 patch resolves), Rust 1.88.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build
@@ -95,7 +95,7 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
 │                         (the 0.3.6 URL gate + Workers fetch), PaymentVerifyError (is_server_side),
 │                         accept_verdict (the one match from the six words; only Verified is Ok)
 ├── payment_claims.rs   : feature `d1-claims`: exact D1PrefixStore, fleet prefix gate, idempotency D1ClaimStore
-├── refund/             — feature-gated BRC-41 refund builder (issue_refund); signer re-exported from the core
+├── refund/             — feature-gated BRC-41 refunds: issue_refund_from_payment under refund_derivation (the stated rule) and recover_refund; issue_refund_with_derivation and recover_refund_by_derivation; issue_refund (superseded); signer re-exported from the core
 ├── api_surface_tests.rs — the 0.3 surface pinned as call sites (cfg(test))
 └── utils/
     └── cors.rs         — CorsConfig and preflight helpers

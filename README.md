@@ -49,7 +49,7 @@ Where the payment door answers a situation otherwise than the reference's paymen
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.8.0"
+bsv-middleware-cloudflare = "0.8.1"
 # Runtime-free hosts:
 bsv-middleware-core = "0.5.0"
 ```
@@ -400,8 +400,59 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 
 | Feature | Default | Pulls in |
 |---|---|---|
-| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0) |
+| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0); `refund::refund_derivation` and `refund::recover_refund`, `refund::issue_refund_with_derivation` and `refund::recover_refund_by_derivation` (0.8.1); see [Refunds](#refunds) |
 | `d1-claims` | off | `worker/d1` - enables exact payment-prefix bindings and idempotency claims on D1 |
+
+## Refunds
+
+Feature `refund`. A refund pays the client's BRC-29 key, with the server as sender, under a derivation prefix and
+suffix. From 0.8.1 that derivation is known before the call, so a door that did not receive the storage server's answer
+can rebuild the refund's receipt (`RefundInfo`) from the payment.
+
+**The rule** (`refund::refund_derivation`, used by every refund `refund::issue_refund_from_payment` makes, full or
+partial): prefix = standard base64 (padded) of SHA-256 over the ASCII bytes `bsv-middleware refund v1 prefix ` followed
+by the outpoint as `<txid in lowercase hex>.<vout in decimal>`; suffix = the same with `bsv-middleware refund v1 suffix `.
+Nothing in it is secret: the output's public key takes the server's private key or the client's, and its private key
+the client's, so someone who knows the rule, the outpoint and both identity keys can neither derive the key nor link the
+output. The prefix is therefore not a nonce. Known answers:
+
+| outpoint | prefix | suffix |
+|---|---|---|
+| `4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b.0` | `nVkpn/aHpzJF1U+S/v9+o2+1MbhjlrpFB+lYVpi3uw4=` | `vwXWbCA7/yH7bblrWFmeUmYcp12JwI0n+0DeQ7zGRFM=` |
+| `00000000000000000000000000000000000000000000000000000000000000ff.4294967295` | `vRFVdHDhuMGTN1X6V3I0ZqgxZunIS/xnF8CsR0TyLe4=` | `2fE1F2KYCC8LL70cEmw0pLncdozW88jjId0tnN0NFnU=` |
+
+**When a door calls each recovery.**
+
+- `refund::recover_refund(server_key, client_identity_key, &payment, storage_url)`: after
+  `PaymentRefundError::ProcessAction`, after `PaymentRefundError::SendFailed`, and on a restart with a refund whose
+  outcome is unknown. It lists the refund's action by its label (`refund <txid>.<vout>`), takes the one the server took
+  whose output 0 pays the rule's key and whose transaction spends the payment, and returns exactly what `Ok` returns.
+  `Ok(None)`: no such refund stands (or the one standing was made under another derivation). No answer is final: a
+  refund the server revives later is found by a later call.
+- `refund::issue_refund_with_derivation(..., derivation_prefix, derivation_suffix)`: the older path (a refund from the
+  server's own coins) under a derivation the door chose and SAVED BEFORE THE CALL (two standard base64 strings of 1 to
+  64 bytes each); `refund::recover_refund_by_derivation` rebuilds its receipt from that derivation. `refund::issue_refund`
+  is superseded. On the older path `RefundError::BeefConstruction` MEANS NOT SENT; `RefundError::ProcessAction` MEANS IT
+  MAY HAVE BEEN SENT.
+
+```rust,ignore
+match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "door", Some(url)).await {
+    Ok(receipt) => hand(receipt),
+    Err(PaymentRefundError::ProcessAction { .. } | PaymentRefundError::SendFailed { .. }) => {
+        if let Some(receipt) = recover_refund(key, client, &payment, Some(url)).await? {
+            hand(receipt)
+        }
+    }
+    Err(e) => return Err(e),
+}
+```
+
+**A held output.** `PaymentRefundError::input_unavailable_reason()` gives the storage server's reason for
+`InputUnavailable` (`data.reason` of its `ERR_INPUT_UNAVAILABLE` refusal). With `HeldByAction` the payment's output is held
+by an action left unsigned: `bsv-wallet-infra-cloudflare` releases it 30 minutes after that action was last updated, its
+monitor running every 5 minutes, so a door answers "wait" with a `Retry-After` of at least 35 minutes. Another storage
+server may use another age. `PaymentRefundError::NamedInputsShort` (the output does not cover the refund and the fee)
+never follows a send.
 
 ## Parity with Express middleware
 
