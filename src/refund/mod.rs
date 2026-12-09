@@ -33,8 +33,8 @@ pub use derivation::refund_derivation;
 
 pub use payment::{
     issue_refund_from_payment, largest_full_refund, payment_refund_fee, recover_refund,
-    refund_status, PaymentOutpoint, PaymentRefundError, RefundStatus, REFUND_FEE_RATE_SATS_PER_KB,
-    REFUND_UNLOCK_BYTES,
+    refund_status, InputUnavailableReason, PaymentOutpoint, PaymentRefundError, RefundStatus,
+    REFUND_FEE_RATE_SATS_PER_KB, REFUND_UNLOCK_BYTES,
 };
 use recover::{recover_with, Wanted};
 
@@ -330,7 +330,7 @@ async fn refund_from_coins<S: payment::RefundStorage>(
     let create_result = storage
         .create_action(create_args)
         .await
-        .map_err(RefundError::CreateAction)?;
+        .map_err(|refusal| RefundError::CreateAction(refusal.text))?;
     let reference = create_result
         .get("reference")
         .and_then(|v| v.as_str())

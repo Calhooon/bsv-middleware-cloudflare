@@ -142,7 +142,17 @@ pub enum PaymentRefundError {
     /// spent, locked by another action, unknown to the server, or not
     /// spendable. Nothing was signed or sent. The output may be held by an
     /// earlier refund of the same payment: read that refund with
-    /// [`refund_status`] before anything else.
+    /// [`refund_status`], or rebuild its receipt with [`recover_refund`],
+    /// before anything else.
+    ///
+    /// [`PaymentRefundError::input_unavailable_reason`] gives the server's
+    /// reason when it stated one (`data.reason` of its
+    /// `ERR_INPUT_UNAVAILABLE` refusal). With
+    /// [`InputUnavailableReason::HeldByAction`] the output is held by an
+    /// action left unsigned: `bsv-wallet-infra-cloudflare` releases it 30
+    /// minutes after that action was last updated (its monitor runs every
+    /// 5 minutes), so a door answers "wait", with a `Retry-After` of at least
+    /// 35 minutes. Another storage server may release it at another age.
     InputUnavailable {
         /// The server's words, for logs only; their form is not stable.
         debug: String,
@@ -182,6 +192,15 @@ pub enum PaymentRefundError {
     },
     /// The `listActions` call failed, or its answer had no `actions` list.
     ListActions(String),
+    /// The storage server refused the refund under `namedInputsOnly`: the
+    /// payment's output does not cover the refund and the fee (the output
+    /// holds less than `payment_satoshis`, or the server's fee is higher).
+    /// THIS ERROR NEVER FOLLOWS A SEND: it is the answer of `createAction`,
+    /// before anything is signed, and nothing was sent.
+    NamedInputsShort {
+        /// The server's words, for logs only; their form is not stable.
+        debug: String,
+    },
     /// A step of the refund before signing failed as it does for
     /// [`super::issue_refund`].
     Refund(RefundError),
@@ -196,6 +215,66 @@ impl PaymentRefundError {
             | Self::SendFailed { txid, .. } => Some(txid),
             _ => None,
         }
+    }
+}
+
+impl PaymentRefundError {
+    /// The storage server's reason for an
+    /// [`InputUnavailable`](Self::InputUnavailable), when it stated one; `None`
+    /// for any other error, and for a server that answers its refusal in
+    /// words alone.
+    pub fn input_unavailable_reason(&self) -> Option<InputUnavailableReason> {
+        let Self::InputUnavailable { debug } = self else {
+            return None;
+        };
+        let (_, marked) = debug.rsplit_once(REASON_MARK)?;
+        InputUnavailableReason::of_word(marked.strip_suffix(']')?)
+    }
+}
+
+/// Why the storage server refused the payment's output as an input: the
+/// `data.reason` of its `ERR_INPUT_UNAVAILABLE` refusal, as
+/// `bsv-wallet-infra-cloudflare` states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InputUnavailableReason {
+    /// `heldByAction`: held by an action not yet signed. The server
+    /// releases it when it fails that action (see
+    /// [`PaymentRefundError::InputUnavailable`]); a door answers "wait".
+    HeldByAction,
+    /// `spent`: spent by an action past signing.
+    Spent,
+    /// `unknown`: the server holds no such output for this wallet.
+    Unknown,
+    /// `sourceFailed`: the payment's transaction failed or was refused.
+    SourceFailed,
+    /// `sourcePending`: the payment's transaction is not yet completed.
+    SourcePending,
+}
+
+impl InputUnavailableReason {
+    /// The server's word for the reason.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HeldByAction => "heldByAction",
+            Self::Spent => "spent",
+            Self::Unknown => "unknown",
+            Self::SourceFailed => "sourceFailed",
+            Self::SourcePending => "sourcePending",
+        }
+    }
+
+    /// The reason the server's word names.
+    fn of_word(word: &str) -> Option<Self> {
+        [
+            Self::HeldByAction,
+            Self::Spent,
+            Self::Unknown,
+            Self::SourceFailed,
+            Self::SourcePending,
+        ]
+        .into_iter()
+        .find(|r| r.as_str() == word)
     }
 }
 
@@ -216,6 +295,9 @@ impl std::fmt::Display for PaymentRefundError {
             }
             Self::SendFailed { txid, .. } => write!(f, "the server answered refund {txid} failed"),
             Self::ListActions(msg) => write!(f, "listActions: {msg}"),
+            Self::NamedInputsShort { .. } => {
+                f.write_str("the payment output does not cover the refund and the fee")
+            }
             Self::Refund(e) => e.fmt(f),
         }
     }
@@ -249,7 +331,10 @@ impl From<RefundError> for PaymentRefundError {
 /// Before any call: a txid that is not 64 hex characters, a refund of 0, or a
 /// refund above [`largest_full_refund`] of `payment_satoshis` is an error.
 /// A server that refuses the output answers
-/// [`PaymentRefundError::InputUnavailable`]. A template with any other input
+/// [`PaymentRefundError::InputUnavailable`], with its reason where it states
+/// one ([`PaymentRefundError::input_unavailable_reason`]); a server whose
+/// output does not cover the refund and the fee answers
+/// [`PaymentRefundError::NamedInputsShort`]. A template with any other input
 /// or output, whose input is not `payment_satoshis`, whose input was not paid
 /// by `client_identity_key`, or whose fee is not [`payment_refund_fee`], is
 /// aborted and answers [`PaymentRefundError::UnexpectedTemplate`].
@@ -498,10 +583,18 @@ struct Refund<'a> {
 
 /// The storage calls a refund makes, after the session.
 pub(super) trait RefundStorage {
-    async fn create_action(&mut self, args: Value) -> Result<Value, String>;
+    async fn create_action(&mut self, args: Value) -> Result<Value, Refusal>;
     async fn abort_action(&mut self, reference: &str);
     async fn process_action(&mut self, args: Value) -> Result<Value, String>;
     async fn relinquish_output(&mut self, output: &str);
+}
+
+/// A failed `createAction`: the error's words, and the `data` of the
+/// server's JSON-RPC error when it answered one.
+#[derive(Debug, Clone)]
+pub(super) struct Refusal {
+    pub(super) text: String,
+    pub(super) data: Option<Value>,
 }
 
 /// The storage server, through a client with a session.
@@ -511,11 +604,14 @@ pub(super) struct Remote {
 }
 
 impl RefundStorage for Remote {
-    async fn create_action(&mut self, args: Value) -> Result<Value, String> {
+    async fn create_action(&mut self, args: Value) -> Result<Value, Refusal> {
         self.client
-            .create_action(self.auth.clone(), args)
+            .rpc_call_with_data("createAction", vec![self.auth.clone(), args])
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|f| Refusal {
+                text: f.error.to_string(),
+                data: f.data,
+            })
     }
 
     /// Best effort: release the inputs of an action that will not be sent.
@@ -575,7 +671,7 @@ async fn refund_with<S: RefundStorage>(
     let template = storage
         .create_action(args)
         .await
-        .map_err(|e| classify_create_error(payment, &e))?;
+        .map_err(|refusal| classify_create_error(payment, &refusal))?;
     let reference = template
         .get("reference")
         .and_then(|v| v.as_str())
@@ -719,13 +815,44 @@ fn create_args(
     })
 }
 
-/// A failed `createAction`: the server's refusal of the named output is
-/// [`PaymentRefundError::InputUnavailable`], anything else
+/// The `data.code` of a storage server's refusal of a named input.
+const INPUT_UNAVAILABLE_CODE: &str = "ERR_INPUT_UNAVAILABLE";
+
+/// What [`PaymentRefundError::InputUnavailable`]'s `debug` ends with when the
+/// server stated its reason: `[reason: <word>]`.
+const REASON_MARK: &str = " [reason: ";
+
+/// A failed `createAction`, classified by the server's `data` first (its
+/// `ERR_INPUT_UNAVAILABLE` refusal of the payment's output, with its
+/// reason), then by its words, as an older server answers: the refusal of
+/// the named output is [`PaymentRefundError::InputUnavailable`], the
+/// refusal of named inputs that do not cover the outputs
+/// [`PaymentRefundError::NamedInputsShort`], anything else
 /// [`RefundError::CreateAction`].
-fn classify_create_error(payment: &PaymentOutpoint, text: &str) -> PaymentRefundError {
+fn classify_create_error(payment: &PaymentOutpoint, refusal: &Refusal) -> PaymentRefundError {
+    let text = refusal.text.as_str();
+    let data = refusal.data.as_ref();
+    let member = |name: &str| data.and_then(|d| d.get(name)).and_then(Value::as_str);
+    let this_output =
+        member("outpoint").is_none_or(|o| o.eq_ignore_ascii_case(&payment.outpoint()));
+    if member("code") == Some(INPUT_UNAVAILABLE_CODE) && this_output {
+        let debug = match member("reason") {
+            Some(reason) => format!("{text}{REASON_MARK}{reason}]"),
+            None => text.to_string(),
+        };
+        return PaymentRefundError::InputUnavailable { debug };
+    }
+    let lower = text.to_ascii_lowercase();
     let needle = format!("explicit input {} is unavailable", payment.outpoint());
-    if text.to_ascii_lowercase().contains(&needle) {
+    if lower.contains(&needle) {
         PaymentRefundError::InputUnavailable {
+            debug: text.to_string(),
+        }
+    } else if lower.contains("the named inputs (")
+        && lower.contains("do not cover the outputs")
+        && lower.contains("namedinputsonly")
+    {
+        PaymentRefundError::NamedInputsShort {
             debug: text.to_string(),
         }
     } else {
@@ -1156,11 +1283,16 @@ mod tests {
         /// The status the server lists the action under, in place of the
         /// one its `processAction` answer implies.
         listed_status: Option<&'static str>,
+        /// The server's refusal of `createAction`.
+        refusal: Option<Refusal>,
     }
 
     impl RefundStorage for FakeServer {
-        async fn create_action(&mut self, args: Value) -> Result<Value, String> {
+        async fn create_action(&mut self, args: Value) -> Result<Value, Refusal> {
             self.calls.push("createAction".into());
+            if let Some(refusal) = &self.refusal {
+                return Err(refusal.clone());
+            }
             self.label = args["labels"][0].as_str().map(str::to_string);
             let (template, _) = self.stub.create_action(&args);
             Ok(server_shape(template, Some(&self.input_beef)))
@@ -1350,6 +1482,7 @@ mod tests {
             parent_raw: parent.to_binary(),
             parent_proof: Some(proof.to_hex().unwrap()),
             listed_status: None,
+            refusal: None,
         }
     }
 
@@ -1650,20 +1783,20 @@ mod tests {
              (already spent or locked by transaction_id 7)",
             p.outpoint()
         );
-        match classify_create_error(&p, &text) {
+        match classify_create_error(&p, &words(&text)) {
             PaymentRefundError::InputUnavailable { debug } => assert_eq!(debug, text),
             other => panic!("{other:?}"),
         }
-        let e = classify_create_error(&p, &text);
+        let e = classify_create_error(&p, &words(&text));
         assert_eq!(e.to_string(), "the payment output is unavailable");
 
         let other = format!("{} is unavailable", "cd".repeat(32));
         assert!(matches!(
-            classify_create_error(&p, &other),
+            classify_create_error(&p, &words(&other)),
             PaymentRefundError::Refund(RefundError::CreateAction(_))
         ));
         assert!(matches!(
-            classify_create_error(&p, "Insufficient funds"),
+            classify_create_error(&p, &words("Insufficient funds")),
             PaymentRefundError::Refund(RefundError::CreateAction(_))
         ));
     }
@@ -2104,5 +2237,130 @@ mod tests {
             sender_identity_key: identity(SERVER_KEY),
         };
         assert!(recover_with(&mut server, &other).await.unwrap().is_none());
+    }
+
+    /// A refusal in words alone, as an older server answers.
+    fn words(text: &str) -> Refusal {
+        Refusal {
+            text: text.to_string(),
+            data: None,
+        }
+    }
+
+    /// The server's machine-readable refusal is read first: its code and
+    /// its reason, whatever its words.
+    #[test]
+    fn a_refusal_is_classified_by_its_data_first() {
+        let p = payment();
+        for (word, reason) in [
+            ("heldByAction", InputUnavailableReason::HeldByAction),
+            ("spent", InputUnavailableReason::Spent),
+            ("unknown", InputUnavailableReason::Unknown),
+            ("sourceFailed", InputUnavailableReason::SourceFailed),
+            ("sourcePending", InputUnavailableReason::SourcePending),
+        ] {
+            let refusal = Refusal {
+                text: "RPC error: JSON-RPC error -32602: words of another form".into(),
+                data: Some(json!({
+                    "code": "ERR_INPUT_UNAVAILABLE",
+                    "outpoint": p.outpoint(),
+                    "reason": word,
+                })),
+            };
+            let err = classify_create_error(&p, &refusal);
+            assert!(
+                matches!(&err, PaymentRefundError::InputUnavailable { debug } if debug.contains("words of another form")),
+                "{err:?}"
+            );
+            assert_eq!(err.input_unavailable_reason(), Some(reason));
+            assert_eq!(reason.as_str(), word);
+            assert_eq!(err.txid(), None);
+        }
+
+        // Another output named in the data is not this payment's refusal.
+        let other = Refusal {
+            text: "words".into(),
+            data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE",
+                              "outpoint": format!("{}.9", "cd".repeat(32)),
+                              "reason": "spent"})),
+        };
+        assert!(matches!(
+            classify_create_error(&p, &other),
+            PaymentRefundError::Refund(RefundError::CreateAction(_))
+        ));
+
+        // A reason this crate does not know is no reason.
+        let new = Refusal {
+            text: "words".into(),
+            data: Some(
+                json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint(),
+                              "reason": "somethingElse"}),
+            ),
+        };
+        let err = classify_create_error(&p, &new);
+        assert!(matches!(err, PaymentRefundError::InputUnavailable { .. }));
+        assert_eq!(err.input_unavailable_reason(), None);
+
+        // An older server's words: the variant, no reason.
+        let text = format!(
+            "createAction: explicit input {} is unavailable (spent)",
+            p.outpoint()
+        );
+        let err = classify_create_error(&p, &words(&text));
+        assert!(matches!(err, PaymentRefundError::InputUnavailable { .. }));
+        assert_eq!(err.input_unavailable_reason(), None);
+        assert_eq!(
+            PaymentRefundError::ZeroAmount.input_unavailable_reason(),
+            None
+        );
+    }
+
+    /// The refusal of `namedInputsOnly` when the output does not cover the
+    /// refund and the fee is its own error, which never follows a send.
+    #[tokio::test]
+    async fn named_inputs_that_do_not_cover_are_their_own_error() {
+        let p = payment();
+        let text = "RPC error: JSON-RPC error -32602: createAction: the named inputs (1000 sats) \
+                    do not cover the outputs (1200 sats) and the fee (~23 sats); \
+                    options.namedInputsOnly adds no other input";
+        let err = classify_create_error(&p, &words(text));
+        assert!(
+            matches!(&err, PaymentRefundError::NamedInputsShort { debug } if debug == text),
+            "{err:?}"
+        );
+        assert_eq!(err.txid(), None);
+        assert_eq!(
+            err.to_string(),
+            "the payment output does not cover the refund and the fee"
+        );
+
+        let mut server = server_with_payment(1_000, Answer::Sending);
+        server.refusal = Some(words(text));
+        let err = run(&mut server, 1_000, 977).await.unwrap_err();
+        assert!(
+            matches!(err, PaymentRefundError::NamedInputsShort { .. }),
+            "{err:?}"
+        );
+        assert_eq!(server.calls, vec!["createAction"]);
+        assert!(server.processed.is_none());
+    }
+
+    /// Through the refund's steps, the server's refusal with its data.
+    #[tokio::test]
+    async fn a_held_output_is_answered_with_its_reason() {
+        let mut server = server_with_payment(1_000, Answer::Sending);
+        server.refusal = Some(Refusal {
+            text: "RPC error: JSON-RPC error -32602: createAction: explicit input is unavailable"
+                .into(),
+            data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE",
+                              "outpoint": server.payment.outpoint(),
+                              "reason": "heldByAction"})),
+        });
+        let err = run(&mut server, 1_000, 977).await.unwrap_err();
+        assert_eq!(
+            err.input_unavailable_reason(),
+            Some(InputUnavailableReason::HeldByAction)
+        );
+        assert_eq!(server.calls, vec!["createAction"]);
     }
 }
