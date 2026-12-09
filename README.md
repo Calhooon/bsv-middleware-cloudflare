@@ -445,8 +445,8 @@ output. The prefix is therefore not a nonce. Known answers:
   answers from a round whose first and third calls list the same actions at the same statuses (an action in both the
   label's listing and the failed one counts in both: at its status under the label, and as failed with its txid), or,
   after three rounds that never hold still, `PaymentRefundError::ListActions` (issue nothing, call again later). A
-  refund that changes its status twice within one round's calls can be missed by that round; no path of
-  `bsv-wallet-infra-cloudflare` 0.7.11 does that within one round. The recoveries need a storage server that lists every
+  refund that changes its status twice within one round's calls can be missed by that round; no such path of
+  `bsv-wallet-infra-cloudflare` 0.7.11 is known. The recoveries need a storage server that lists every
   `failed` action under the reference's failed-actions label and holds a refund it may still send at a status one of the
   two listings returns, as `bsv-wallet-infra-cloudflare` 0.7.11 and later does. `bsv-wallet-infra-cloudflare` 0.7.10 and
   earlier answer that label with their ordinary listing. A recovery that sees an action under it at another status
@@ -496,6 +496,8 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
         match recover_refund(key, client, &payment, Some(url)).await {
             Ok(Some(receipt)) => hand(receipt),
             // No refund of the payment stands: a refund issued again spends the same output.
+            // After issuing again, call `recover_refund` again later and hand over the receipt
+            // it then answers when its txid differs.
             Ok(None) => issue_again(),
             // The refund stands: keep the claim, call again later, issue no other.
             Err(PaymentRefundError::RefundStands { .. }) => keep_the_claim(),

@@ -81,7 +81,11 @@ struct Taken<'a> {
 }
 
 /// The receipt of the refund `wanted` describes, or `None` only when
-/// issuing it again cannot pay twice.
+/// issuing it again cannot pay twice; by derivation, that holds only
+/// against `bsv-wallet-infra-cloudflare` 0.7.11 or later. ON ANY STORAGE
+/// SERVER BUT `bsv-wallet-infra-cloudflare` 0.7.11 OR LATER, A DOOR DOES
+/// NOT ISSUE AGAIN UNDER A NEW DERIVATION ON
+/// `recover_refund_by_derivation`'S `Ok(None)`.
 ///
 /// Every action under the label whose output 0 pays the key (and, from a
 /// payment, whose transaction spends the payment when its bytes can be

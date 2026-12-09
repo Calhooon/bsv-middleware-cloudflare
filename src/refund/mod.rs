@@ -306,8 +306,8 @@ pub async fn issue_refund_with_derivation(
 /// both: at its status under the label, and as failed with its txid), or,
 /// after three rounds that never hold still,
 /// [`PaymentRefundError::ListActions`]. A refund that changes its status
-/// twice within one round's calls can be missed by that round; no path of
-/// `bsv-wallet-infra-cloudflare` 0.7.11 does that within one round.
+/// twice within one round's calls can be missed by that round; no such
+/// path of `bsv-wallet-infra-cloudflare` 0.7.11 is known.
 ///
 /// The recoveries need a storage server that lists every `failed` action
 /// under the reference's failed-actions label and holds a refund it may

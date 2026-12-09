@@ -38,13 +38,14 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`). `Ok(None)` otherwise, however many `failed` refunds stand,
   with a txid or without: a refund issued again spends the same output as any refund the server sends after all, so
   issuing again cannot pay twice; a failed one may still come back and be the one mined, so after issuing again a door
-  calls `recover_refund` again later, and hands over the receipt it then answers when its txid differs. A receipt recovered from a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
+  calls `recover_refund` again later, and hands over the receipt it then answers when its txid differs. A receipt
+  recovered from a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
 - Both recoveries read the listing until it holds still: a round is three `listActions` calls (the label alone, beside
   the reference's failed-actions label, and alone again), and a recovery answers from a round whose first and third
   calls list the same actions at the same statuses (an action in both the label's listing and the failed one counts in
   both: at its status under the label, and as failed with its txid), or, after three rounds that never hold still,
   `PaymentRefundError::ListActions`. A refund that changes its status twice within one round's calls can be missed by
-  that round; no path of `bsv-wallet-infra-cloudflare` 0.7.11 does that within one round. An action the failed-actions
+  that round; no such path of `bsv-wallet-infra-cloudflare` 0.7.11 is known. An action the failed-actions
   listing returns at a status other than `failed` is `PaymentRefundError::ListActions`: the storage server does not
   serve that label. The recoveries need a storage server that lists every `failed` action under the reference's
   failed-actions label and holds a refund it may still send at a status one of the two listings returns, as
