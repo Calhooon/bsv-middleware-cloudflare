@@ -394,7 +394,7 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 
 | Feature | Default | Pulls in |
 |---|---|---|
-| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds |
+| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it) with `refund::refund_status` (0.8.0) |
 | `d1-claims` | off | `worker/d1` - enables exact payment-prefix bindings and idempotency claims on D1 |
 
 ## Parity with Express middleware
