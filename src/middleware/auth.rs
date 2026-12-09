@@ -3023,7 +3023,7 @@ mod tests {
         )
     }
 
-    /// The certificate response a bsv-rs 0.9.3 `Peer` sends this door over
+    /// The certificate response a bsv-rs 0.9.5 `Peer` sends this door over
     /// its session, as the JSON text that reaches the door.
     async fn certificate_response_from_a_peer(
         cert: bsv_sdk::auth::certificates::VerifiableCertificate,
@@ -3069,7 +3069,7 @@ mod tests {
         judge_certificate_response(&message, &test_wallet(SERVER_KEY_HEX), &store, &options).await
     }
 
-    /// A certificate response a bsv-rs 0.9.3 `Peer` sends (the reference's
+    /// A certificate response a bsv-rs 0.9.5 `Peer` sends (the reference's
     /// JSON form, the certificate signed under the certifier's BRC-52 key,
     /// the keyring in canonical base64, the message signed over the
     /// certificates' JSON text) is taken, and so is the same with the

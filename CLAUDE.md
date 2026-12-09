@@ -16,7 +16,7 @@ Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no in
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.8.0 / core 0.5.0, both on `bsv-rs = "0.9.3"` (caret, so a later 0.9 patch resolves), Rust 1.88.
+Current release: adapter 0.8.0 / core 0.5.0, both on `bsv-rs = "0.9.5"` (caret, so a later 0.9 patch resolves), Rust 1.88.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build
@@ -220,7 +220,7 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 |---|---|
 | Express auth middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/auth-express-middleware/` |
 | Express payment middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/payment-express-middleware/` |
-| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.9.3"` |
+| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.9.5"` |
 
 ## The Durable Object session backend (0.3.3)
 
