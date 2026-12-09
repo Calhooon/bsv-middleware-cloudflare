@@ -413,8 +413,9 @@ pub(crate) enum PaymentInput {
     Absent,
     /// The payment JSON, from the header or a multipart part.
     Json(String),
-    /// A second payment source, or a multipart body that is not the form.
-    Malformed,
+    /// A second payment source, or a multipart body that is not the form:
+    /// the fault says which.
+    Malformed(crate::middleware::multipart::MultipartFault),
     /// A payment part longer than [`PAYMENT_PART_LIMIT`].
     TooLong,
 }
@@ -432,7 +433,7 @@ pub(crate) fn read_payment_input(
     header: Option<String>,
     body: Vec<u8>,
 ) -> (PaymentInput, PaymentRequestBody) {
-    use crate::middleware::multipart::{read_multipart_payment, MultipartRead};
+    use crate::middleware::multipart::{read_multipart_payment, MultipartFault, MultipartRead};
     let multipart = content_type.as_deref().is_some_and(|value| {
         value
             .split(';')
@@ -459,12 +460,15 @@ pub(crate) fn read_payment_input(
                 PaymentRequestBody { body, content_type },
             )
         }
-        (MultipartRead::Payment { .. } | MultipartRead::TooLong, Some(_)) => {
-            PaymentInput::Malformed
+        (MultipartRead::Payment { .. }, Some(_)) => {
+            PaymentInput::Malformed(MultipartFault::TwoPayments)
+        }
+        (MultipartRead::TooLong, Some(_)) => {
+            PaymentInput::Malformed(MultipartFault::PartTooLongBesideHeader)
         }
         (MultipartRead::TooLong, None) => PaymentInput::TooLong,
-        (MultipartRead::Malformed, None) => PaymentInput::Malformed,
-        (MultipartRead::NoPayment | MultipartRead::Malformed, header) => header.into(),
+        (MultipartRead::Malformed(fault), None) => PaymentInput::Malformed(fault),
+        (MultipartRead::NoPayment | MultipartRead::Malformed(_), header) => header.into(),
     };
     (input, PaymentRequestBody { body, content_type })
 }
@@ -578,9 +582,9 @@ enum PaymentDecision {
     MalformedHeader,
     /// A payment both in the header and in a multipart part, or a multipart
     /// body that is not the two-part form and no header → 400
-    /// `ERR_MALFORMED_PAYMENT`, before anything is claimed
-    /// ([`PaymentResult::Failed`]).
-    MalformedMultipart,
+    /// `ERR_MALFORMED_PAYMENT` with the fault's own sentence, before
+    /// anything is claimed ([`PaymentResult::Failed`]).
+    MalformedMultipart(crate::middleware::multipart::MultipartFault),
     /// Derivation prefix failed HMAC verification → 400
     /// `ERR_INVALID_DERIVATION_PREFIX` ([`PaymentResult::Failed`]).
     InvalidPrefix,
@@ -830,7 +834,7 @@ where
                 derivation_prefix,
             });
         }
-        PaymentInput::Malformed => return Ok(PaymentDecision::MalformedMultipart),
+        PaymentInput::Malformed(fault) => return Ok(PaymentDecision::MalformedMultipart(fault)),
         PaymentInput::TooLong => {
             return Ok(size_not_judged(
                 None,
@@ -1152,7 +1156,7 @@ fn wire_class(decision: &PaymentDecision) -> Option<(u16, &'static str)> {
         PaymentDecision::ChallengeUnavailable | PaymentDecision::PrefixStoreUnavailable { .. } => {
             (503, "ERR_PAYMENT_UNAVAILABLE")
         }
-        PaymentDecision::MalformedHeader | PaymentDecision::MalformedMultipart => {
+        PaymentDecision::MalformedHeader | PaymentDecision::MalformedMultipart(_) => {
             (400, "ERR_MALFORMED_PAYMENT")
         }
         PaymentDecision::InvalidPrefix | PaymentDecision::PrefixUsedByAnotherTransaction => {
@@ -1228,7 +1232,7 @@ fn door_reply(decision: PaymentDecision, transports: Transports) -> DoorReply {
             (body, headers)
         }
         PaymentDecision::MalformedHeader => (error(MALFORMED_HEADER), Vec::new()),
-        PaymentDecision::MalformedMultipart => (error(MALFORMED_MULTIPART), Vec::new()),
+        PaymentDecision::MalformedMultipart(fault) => (error(fault.sentence()), Vec::new()),
         PaymentDecision::InvalidPrefix => (error(INVALID_PREFIX), Vec::new()),
         PaymentDecision::ReplayedPrefix => (error(REPLAYED), Vec::new()),
         PaymentDecision::PrefixUsedByAnotherTransaction => (
@@ -1462,8 +1466,10 @@ const MALFORMED_HEADER: &str = "The X-BSV-Payment header is malformed.";
 /// `index.ts:334`).
 const REPLAYED: &str = "This payment was already used.";
 
-/// The description of a multipart payment refused as malformed.
-const MALFORMED_MULTIPART: &str = "The multipart payment is malformed: send one payment, either in the X-BSV-Payment header or as the multipart part x-bsv-payment beside the part body.";
+/// The description of a payment both in the header and in a multipart part.
+#[cfg(test)]
+const MALFORMED_MULTIPART: &str =
+    crate::middleware::multipart::MultipartFault::TwoPayments.sentence();
 
 /// [`challenge_headers`] as owned pairs — the shape [`sign_json_response`]
 /// takes (and signs: `x-bsv-payment-*` headers are in the signable set).
@@ -2906,7 +2912,9 @@ mod tests {
                     (400, "ERR_MALFORMED_PAYMENT"),
                 ), // :447-456
                 (
-                    PaymentDecision::MalformedMultipart,
+                    PaymentDecision::MalformedMultipart(
+                        crate::middleware::multipart::MultipartFault::TwoPayments,
+                    ),
                     (400, "ERR_MALFORMED_PAYMENT"),
                 ), // :245-275
                 (
@@ -4318,13 +4326,17 @@ mod tests {
             let calls = AtomicUsize::new(0);
             assert_eq!(
                 decide_input(input, &store, &calls).await,
-                PaymentDecision::MalformedMultipart
+                PaymentDecision::MalformedMultipart(
+                    crate::middleware::multipart::MultipartFault::TwoPayments
+                )
             );
             let (input, _) =
                 read_payment_input(Some(content_type), None, b"--elsewhere\r\n\r\n".to_vec());
             assert_eq!(
                 decide_input(input, &store, &calls).await,
-                PaymentDecision::MalformedMultipart
+                PaymentDecision::MalformedMultipart(
+                    crate::middleware::multipart::MultipartFault::NotOpened
+                )
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert!(!store.is_consumed(&prefix));
@@ -4356,7 +4368,9 @@ mod tests {
                 let decision = decide_input(input, &store, &calls).await;
                 assert_eq!(
                     decision,
-                    PaymentDecision::MalformedMultipart,
+                    PaymentDecision::MalformedMultipart(
+                        crate::middleware::multipart::MultipartFault::NotOpened
+                    ),
                     "{content_type}"
                 );
                 assert_eq!(
@@ -4386,6 +4400,290 @@ mod tests {
                 }
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        /// The status, code, members and sentence the door answers for
+        /// `decision`.
+        fn answer(decision: PaymentDecision) -> (u16, String, Vec<String>, String) {
+            match door_reply(decision, Transports::HeaderAndMultipart) {
+                DoorReply::Reply { status, body, .. } => {
+                    let mut members: Vec<String> =
+                        body.as_object().unwrap().keys().cloned().collect();
+                    members.sort();
+                    (
+                        status,
+                        body["code"].as_str().unwrap_or_default().to_string(),
+                        members,
+                        body["description"].as_str().unwrap_or_default().to_string(),
+                    )
+                }
+                _ => panic!("the decision has no reply"),
+            }
+        }
+
+        /// Each fault of a multipart payment body is answered with its own
+        /// sentence, 400 `ERR_MALFORMED_PAYMENT` and the members `status`,
+        /// `code` and `description`, before the prefix and the wallet.
+        #[tokio::test]
+        async fn each_multipart_fault_is_answered_with_its_own_sentence() {
+            let b = "XyZ";
+            let ct = format!("multipart/form-data; boundary={b}");
+            let prefix = issued_prefix().await;
+            let payment = header_for(&prefix).unwrap();
+            let part = |name: &str, content: &str| {
+                format!(
+                    "--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{content}\r\n"
+                )
+            };
+            let close = format!("--{b}--\r\n");
+            let form = |parts: &[String]| [parts.concat(), close.clone()].concat().into_bytes();
+            let (long_ct, long_body) =
+                reference_multipart(&"A".repeat(PAYMENT_PART_LIMIT + 1), None);
+            let (both_ct, both_body) = reference_multipart(&payment, None);
+            let cases: Vec<(String, Option<String>, Vec<u8>, &str)> = vec![
+                (
+                    "multipart/form-data".into(),
+                    None,
+                    form(&[part("x-bsv-payment", &payment)]),
+                    "The multipart body's content type names no boundary.",
+                ),
+                (
+                    "multipart/form-data; boundary=Other".into(),
+                    None,
+                    form(&[part("x-bsv-payment", &payment)]),
+                    "The multipart body does not open with the boundary its content type names.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    form(&[part("x-bsv-payment", &payment), part("body", "hi"), part("z", "1")]),
+                    "The multipart body has a third part: a payment form holds the part x-bsv-payment and at most the part body.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    form(&[part("x-bsv-payment", &payment), part("z", "1")]),
+                    "The multipart body has a part named other than x-bsv-payment and body.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    form(&[part("z", "1"), part("x-bsv-payment", &payment)]),
+                    "The multipart body has a part named other than x-bsv-payment and body.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    form(&[part("x-bsv-payment", &payment), part("x-bsv-payment", &payment)]),
+                    "The multipart body names a part twice: a payment form holds one part x-bsv-payment and at most one part body.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    format!("--{b}\r\nContent-Disposition: form-data; name=\"x-bsv-payment\"").into_bytes(),
+                    "A part of the multipart body has headers that do not end in a blank line.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    [
+                        format!("--{b}\r\nContent-Disposition: form-data; name=\"").into_bytes(),
+                        vec![0xff],
+                        format!("\"\r\n\r\n{payment}\r\n{close}").into_bytes(),
+                    ]
+                    .concat(),
+                    "A part of the multipart body has headers that are not UTF-8 text.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    form(&[format!("--{b}\r\nContent-Type: text/plain\r\n\r\nhi\r\n")]),
+                    "A part of the multipart body has no form-data name.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    format!("--{b}\r\nContent-Disposition: form-data; name=\"x-bsv-payment\"\r\n\r\n{payment}").into_bytes(),
+                    "A part of the multipart body is not closed by the boundary its content type names.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    [form(&[part("x-bsv-payment", &payment)]), b"after".to_vec()].concat(),
+                    "The multipart body has bytes after its closing boundary.",
+                ),
+                (
+                    ct.clone(),
+                    None,
+                    [
+                        format!("--{b}\r\nContent-Disposition: form-data; name=\"x-bsv-payment\"\r\n\r\n").into_bytes(),
+                        vec![0xff],
+                        format!("\r\n{close}").into_bytes(),
+                    ]
+                    .concat(),
+                    "The multipart part x-bsv-payment is not UTF-8 text.",
+                ),
+                (
+                    long_ct,
+                    Some(payment.clone()),
+                    long_body,
+                    "The multipart part x-bsv-payment is longer than this host reads, and the X-BSV-Payment header carries a payment as well: send one payment.",
+                ),
+                (
+                    both_ct,
+                    Some(payment.clone()),
+                    both_body,
+                    MALFORMED_MULTIPART,
+                ),
+            ];
+            let store = TestPrefixes::default();
+            let calls = AtomicUsize::new(0);
+            for (content_type, header, body, sentence) in cases {
+                let (input, _) = read_payment_input(Some(content_type), header, body);
+                let decision = decide_input(input, &store, &calls).await;
+                assert_eq!(
+                    answer(decision),
+                    (
+                        400,
+                        "ERR_MALFORMED_PAYMENT".to_string(),
+                        vec![
+                            "code".to_string(),
+                            "description".to_string(),
+                            "status".to_string()
+                        ],
+                        sentence.to_string()
+                    ),
+                    "{sentence}"
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!store.is_consumed(&prefix));
+        }
+
+        /// Every answer of the door keeps its status, its code and its
+        /// members.
+        #[test]
+        fn every_answer_keeps_its_status_code_and_members() {
+            let d = || "d".to_string();
+            const PLAIN: &[&str] = &["code", "description", "status"];
+            const RETRYABLE: &[&str] = &["code", "description", "retryable", "status"];
+            let rows: Vec<(PaymentDecision, u16, &str, &[&str])> = vec![
+                (
+                    PaymentDecision::Misconfigured,
+                    500,
+                    "ERR_SERVER_MISCONFIGURED",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::Challenge {
+                        price: 1,
+                        derivation_prefix: d(),
+                    },
+                    402,
+                    "ERR_PAYMENT_REQUIRED",
+                    &["code", "description", "satoshisRequired", "status"],
+                ),
+                (
+                    PaymentDecision::ChallengeUnavailable,
+                    503,
+                    "ERR_PAYMENT_UNAVAILABLE",
+                    RETRYABLE,
+                ),
+                (
+                    PaymentDecision::MalformedHeader,
+                    400,
+                    "ERR_MALFORMED_PAYMENT",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::InvalidPrefix,
+                    400,
+                    "ERR_INVALID_DERIVATION_PREFIX",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::ReplayedPrefix,
+                    409,
+                    "ERR_PAYMENT_REPLAYED",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::PrefixUsedByAnotherTransaction,
+                    400,
+                    "ERR_INVALID_DERIVATION_PREFIX",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::PrefixStoreUnavailable { detail: d() },
+                    503,
+                    "ERR_PAYMENT_UNAVAILABLE",
+                    RETRYABLE,
+                ),
+                (
+                    PaymentDecision::WalletRejected {
+                        txid: d(),
+                        derivation_prefix: d(),
+                        derivation_suffix: d(),
+                        sender_identity_key: d(),
+                    },
+                    409,
+                    "ERR_PAYMENT_REPLAYED",
+                    &[
+                        "code",
+                        "derivationPrefix",
+                        "derivationSuffix",
+                        "description",
+                        "senderIdentityKey",
+                        "status",
+                        "txid",
+                    ],
+                ),
+                (
+                    PaymentDecision::InternalizeError,
+                    400,
+                    "ERR_PAYMENT_FAILED",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::NotCovered { description: d() },
+                    400,
+                    "ERR_INVALID_PAYMENT",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::InvalidPayment { description: d() },
+                    400,
+                    "ERR_INVALID_PAYMENT",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::ServerFault { description: d() },
+                    500,
+                    "ERR_PAYMENT_INTERNAL",
+                    PLAIN,
+                ),
+                (
+                    PaymentDecision::HeaderServiceUnavailable { description: d() },
+                    503,
+                    "ERR_HEADER_SERVICE_UNAVAILABLE",
+                    RETRYABLE,
+                ),
+                (
+                    PaymentDecision::SizeNotJudged {
+                        size: None,
+                        budget: 1,
+                    },
+                    413,
+                    "ERR_PAYMENT_SIZE",
+                    &["budget", "code", "description"],
+                ),
+            ];
+            for (decision, status, code, members) in rows {
+                let label = format!("{decision:?}");
+                let (s, c, m, _) = answer(decision);
+                let members: Vec<String> = members.iter().map(|m| m.to_string()).collect();
+                assert_eq!((s, c.as_str(), m), (status, code, members), "{label}");
+            }
         }
     }
 }

@@ -400,7 +400,7 @@ Error variants and their codes (matching Express middleware):
 | `ServerMisconfigured` | 500 | `ERR_SERVER_MISCONFIGURED` | Payment |
 | `PaymentInternal(String)` | 500 | `ERR_PAYMENT_INTERNAL` | Payment |
 | `PaymentRequired { satoshis, derivation_prefix }` | 402 | `ERR_PAYMENT_REQUIRED` | Payment |
-| `MalformedPayment(String)` | 400 | `ERR_MALFORMED_PAYMENT` | Payment |
+| `MalformedPayment(String)` | 400 | `ERR_MALFORMED_PAYMENT` (description: the sentence it carries) | Payment |
 | `InvalidDerivationPrefix` | 400 | `ERR_INVALID_DERIVATION_PREFIX` | Payment |
 | `PaymentFailed(String)` | 400 | `ERR_PAYMENT_FAILED` | Payment |
 | `InvalidPayment(String)` | 400 | `ERR_INVALID_PAYMENT` | Payment |

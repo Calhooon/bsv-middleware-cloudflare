@@ -116,8 +116,98 @@ pub fn split_multipart_payment(req: &Request, body: Vec<u8>) -> Result<Multipart
     split_content_type(&content_type, body)
 }
 
-fn malformed(message: impl Into<String>) -> AuthCloudflareError {
-    AuthCloudflareError::MalformedPayment(message.into())
+/// What is wrong with a multipart payment body. Each fault is answered 400
+/// `ERR_MALFORMED_PAYMENT` with its own sentence ([`Self::sentence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MultipartFault {
+    /// The content type names no boundary.
+    NoBoundary,
+    /// The body does not open with the boundary its content type names.
+    NotOpened,
+    /// A part's headers do not end in a blank line.
+    HeadersUnended,
+    /// A part's headers are not UTF-8 text.
+    HeadersNotText,
+    /// A part has no form-data name.
+    NoName,
+    /// A part is not closed by the boundary.
+    NotClosed,
+    /// Bytes follow the closing boundary.
+    AfterClose,
+    /// A third part.
+    ThirdPart,
+    /// A part named other than `x-bsv-payment` and `body`.
+    OtherName,
+    /// A part named twice.
+    NamedTwice,
+    /// No part named `x-bsv-payment`.
+    NoPaymentPart,
+    /// The form has no part.
+    NoPart,
+    /// The payment part is not UTF-8 text.
+    PaymentNotText,
+    /// The payment part is not the payment's JSON object.
+    PaymentNotJson,
+    /// The payment part's transaction is not valid base64.
+    TransactionNotBase64,
+    /// A payment in the `x-bsv-payment` header and one in a part.
+    TwoPayments,
+    /// A payment part longer than the door reads, beside a payment in the
+    /// `x-bsv-payment` header.
+    PartTooLongBesideHeader,
+}
+
+impl MultipartFault {
+    /// The `description` of the fault's 400 `ERR_MALFORMED_PAYMENT`.
+    pub(crate) const fn sentence(self) -> &'static str {
+        match self {
+            Self::NoBoundary => "The multipart body's content type names no boundary.",
+            Self::NotOpened => {
+                "The multipart body does not open with the boundary its content type names."
+            }
+            Self::HeadersUnended => {
+                "A part of the multipart body has headers that do not end in a blank line."
+            }
+            Self::HeadersNotText => {
+                "A part of the multipart body has headers that are not UTF-8 text."
+            }
+            Self::NoName => "A part of the multipart body has no form-data name.",
+            Self::NotClosed => {
+                "A part of the multipart body is not closed by the boundary its content type names."
+            }
+            Self::AfterClose => "The multipart body has bytes after its closing boundary.",
+            Self::ThirdPart => "The multipart body has a third part: a payment form holds the part x-bsv-payment and at most the part body.",
+            Self::OtherName => {
+                "The multipart body has a part named other than x-bsv-payment and body."
+            }
+            Self::NamedTwice => "The multipart body names a part twice: a payment form holds one part x-bsv-payment and at most one part body.",
+            Self::NoPaymentPart => "The multipart body has no part named x-bsv-payment.",
+            Self::NoPart => "The multipart body has no part.",
+            Self::PaymentNotText => "The multipart part x-bsv-payment is not UTF-8 text.",
+            Self::PaymentNotJson => "The multipart part x-bsv-payment is not a JSON object of derivationPrefix, derivationSuffix and transaction.",
+            Self::TransactionNotBase64 => {
+                "The transaction of the multipart part x-bsv-payment is not valid base64."
+            }
+            Self::TwoPayments => "The multipart payment is malformed: send one payment, either in the X-BSV-Payment header or as the multipart part x-bsv-payment beside the part body.",
+            Self::PartTooLongBesideHeader => "The multipart part x-bsv-payment is longer than this host reads, and the X-BSV-Payment header carries a payment as well: send one payment.",
+        }
+    }
+
+    /// The part refused when the form has read `read` parts before it, its
+    /// name `name`: a third part, a name given twice, or another name.
+    fn of_part(read: usize, name: &str) -> Self {
+        if read >= 2 {
+            Self::ThirdPart
+        } else if name == "x-bsv-payment" || name == "body" {
+            Self::NamedTwice
+        } else {
+            Self::OtherName
+        }
+    }
+}
+
+fn malformed(fault: MultipartFault) -> AuthCloudflareError {
+    AuthCloudflareError::MalformedPayment(fault.sentence().into())
 }
 
 fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPayment> {
@@ -135,22 +225,26 @@ fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPay
     }
     let boundary = extract_boundary(content_type)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| malformed("multipart boundary missing"))?;
+        .ok_or_else(|| malformed(MultipartFault::NoBoundary))?;
     let mut payment_span = None;
     let mut body_span = None;
-    for part in multipart_parts(&bytes, &boundary)? {
-        let (name, _, span) = part?;
+    for (read, part) in multipart_parts(&bytes, &boundary)
+        .map_err(malformed)?
+        .enumerate()
+    {
+        let (name, _, span) = part.map_err(malformed)?;
         let target = match name.as_str() {
             "x-bsv-payment" => &mut payment_span,
             "body" => &mut body_span,
-            _ => return Err(malformed("unexpected multipart part")),
+            _ => return Err(malformed(MultipartFault::of_part(read, &name))),
         };
-        if target.replace(span).is_some() {
-            return Err(malformed("duplicate multipart part"));
+        if read >= 2 || target.is_some() {
+            return Err(malformed(MultipartFault::of_part(read, &name)));
         }
+        *target = Some(span);
     }
     let body = body_span.map(|s| bytes[s].to_vec()).unwrap_or_default();
-    let span = payment_span.ok_or_else(|| malformed("x-bsv-payment part missing"))?;
+    let span = payment_span.ok_or_else(|| malformed(MultipartFault::NoPaymentPart))?;
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Fields<'a> {
@@ -161,7 +255,7 @@ fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPay
     }
     // Borrowed str rejects JSON escapes in transaction instead of allocating it.
     let fields: Fields<'_> = serde_json::from_slice(&bytes[span])
-        .map_err(|e| malformed(format!("payment JSON: {e}")))?;
+        .map_err(|_| malformed(MultipartFault::PaymentNotJson))?;
     let start = fields.transaction.as_ptr() as usize - bytes.as_ptr() as usize;
     let end = start + fields.transaction.len();
     // Validate before exposing a source: malformed payment bytes remain
@@ -171,16 +265,16 @@ fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPay
     use base64::Engine;
     let encoded = fields.transaction.as_bytes();
     if !encoded.len().is_multiple_of(4) {
-        return Err(malformed("invalid transaction base64 length"));
+        return Err(malformed(MultipartFault::TransactionNotBase64));
     }
     let mut group = [0u8; BASE64_GROUP / 4 * 3];
     for (i, chunk) in encoded.chunks(BASE64_GROUP).enumerate() {
         if i * BASE64_GROUP + chunk.len() < encoded.len() && chunk.contains(&b'=') {
-            return Err(malformed("base64 padding before end"));
+            return Err(malformed(MultipartFault::TransactionNotBase64));
         }
         base64::engine::general_purpose::STANDARD
             .decode_slice(chunk, &mut group)
-            .map_err(|e| malformed(format!("transaction base64: {e}")))?;
+            .map_err(|_| malformed(MultipartFault::TransactionNotBase64))?;
     }
     let prefix = fields.derivation_prefix;
     let suffix = fields.derivation_suffix;
@@ -212,8 +306,9 @@ pub(crate) enum MultipartRead {
     /// The payment part is longer than the door reads.
     TooLong,
     /// The body is not the two-part form: a part named other than
-    /// `x-bsv-payment` or `body`, a part named twice, or broken framing.
-    Malformed,
+    /// `x-bsv-payment` or `body`, a part named twice, a third part, or
+    /// broken framing; the fault says which.
+    Malformed(MultipartFault),
 }
 
 /// Reads the two-part form (`x-bsv-payment`, then `body` when the request
@@ -226,15 +321,16 @@ pub(crate) fn read_multipart_payment(
     limit: usize,
 ) -> MultipartRead {
     let Some(boundary) = extract_boundary(content_type).filter(|b| !b.is_empty()) else {
-        return MultipartRead::Malformed;
+        return MultipartRead::Malformed(MultipartFault::NoBoundary);
     };
     // A form with no part at all carries no payment, as the reference's
     // door reads it (`multipartPayment.ts:130`).
     if body == format!("--{boundary}--\r\n").as_bytes() {
         return MultipartRead::NoPayment;
     }
-    let Ok(parts) = multipart_parts(body, &boundary) else {
-        return MultipartRead::Malformed;
+    let parts = match multipart_parts(body, &boundary) {
+        Ok(parts) => parts,
+        Err(fault) => return MultipartRead::Malformed(fault),
     };
     // Each part is judged as it is read. Once the payment part is read, the
     // first part the two-part form refuses (a third part, a name other than
@@ -243,17 +339,24 @@ pub(crate) fn read_multipart_payment(
     // payment part is the request's own.
     let mut payment = None;
     let mut payload = None;
-    let mut refused = false;
-    for part in parts {
-        let Ok((name, content_type, span)) = part else {
-            return MultipartRead::Malformed;
+    let mut refused = None;
+    for (read, part) in parts.enumerate() {
+        let (name, content_type, span) = match part {
+            Ok(part) => part,
+            Err(fault) => return MultipartRead::Malformed(fault),
         };
         match name.as_str() {
-            "x-bsv-payment" if payment.is_none() && !refused => payment = Some(span),
+            "x-bsv-payment" if payment.is_none() && refused.is_none() => payment = Some(span),
             "body" if payload.is_none() => payload = Some((content_type, span)),
-            _ if payment.is_some() => return MultipartRead::Malformed,
-            "x-bsv-payment" => return MultipartRead::Malformed,
-            _ => refused = true,
+            _ if payment.is_some() => {
+                return MultipartRead::Malformed(MultipartFault::of_part(read, &name))
+            }
+            "x-bsv-payment" => {
+                return MultipartRead::Malformed(refused.unwrap_or(MultipartFault::NamedTwice))
+            }
+            _ => {
+                refused.get_or_insert(MultipartFault::of_part(read, &name));
+            }
         }
     }
     let Some(span) = payment else {
@@ -263,7 +366,7 @@ pub(crate) fn read_multipart_payment(
         return MultipartRead::TooLong;
     }
     let Ok(json) = String::from_utf8(body[span].to_vec()) else {
-        return MultipartRead::Malformed;
+        return MultipartRead::Malformed(MultipartFault::PaymentNotText);
     };
     let (body, content_type) = match payload {
         Some((content_type, span)) => (body[span].to_vec(), content_type),
@@ -308,9 +411,14 @@ fn opening(body: &[u8], boundary: &str) -> Option<Opening> {
 
 /// The parts of a body that opens with a first part, read one at a time:
 /// a reader that refuses a part stops there and reads no part after it.
-fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Parts<'a>> {
-    let Some(Opening::Parts(pos)) = opening(body, boundary) else {
-        return Err(malformed("initial multipart boundary missing"));
+fn multipart_parts<'a>(
+    body: &'a [u8],
+    boundary: &str,
+) -> std::result::Result<Parts<'a>, MultipartFault> {
+    let pos = match opening(body, boundary) {
+        Some(Opening::Parts(pos)) => pos,
+        Some(Opening::Empty) => return Err(MultipartFault::NoPart),
+        None => return Err(MultipartFault::NotOpened),
     };
     Ok(Parts {
         body,
@@ -329,9 +437,9 @@ struct Parts<'a> {
 }
 
 impl Iterator for Parts<'_> {
-    type Item = Result<Part>;
+    type Item = std::result::Result<Part, MultipartFault>;
 
-    fn next(&mut self) -> Option<Result<Part>> {
+    fn next(&mut self) -> Option<Self::Item> {
         let pos = self.pos.take()?;
         let read = self.read_from(pos);
         if let Ok((_, Some(next))) = &read {
@@ -344,23 +452,21 @@ impl Iterator for Parts<'_> {
 impl Parts<'_> {
     /// The part whose headers start at `pos`, and where the next part's
     /// headers start (`None` after the closing delimiter).
-    fn read_from(&self, pos: usize) -> Result<(Part, Option<usize>)> {
+    fn read_from(&self, pos: usize) -> std::result::Result<(Part, Option<usize>), MultipartFault> {
         let body = self.body;
         let marker = self.marker.as_slice();
-        let header_end = find_bytes(body, b"\r\n\r\n", pos)
-            .ok_or_else(|| malformed("multipart headers truncated"))?;
+        let header_end =
+            find_bytes(body, b"\r\n\r\n", pos).ok_or(MultipartFault::HeadersUnended)?;
         let headers = std::str::from_utf8(&body[pos..header_end])
-            .map_err(|_| malformed("invalid multipart headers"))?;
-        let name =
-            extract_part_name(headers).ok_or_else(|| malformed("multipart part name missing"))?;
+            .map_err(|_| MultipartFault::HeadersNotText)?;
+        let name = extract_part_name(headers).ok_or(MultipartFault::NoName)?;
         #[cfg(test)]
         tests::PARTS_READ.with(|n| n.set(n.get() + 1));
         let content_type = extract_part_content_type(headers);
         let start = header_end + 4;
         let mut search = start;
         let next = loop {
-            let next = find_bytes(body, marker, search)
-                .ok_or_else(|| malformed("multipart closing boundary missing"))?;
+            let next = find_bytes(body, marker, search).ok_or(MultipartFault::NotClosed)?;
             let tail = next + marker.len();
             if body.get(tail..tail + 2) == Some(b"\r\n") || body.get(tail..tail + 2) == Some(b"--")
             {
@@ -372,7 +478,7 @@ impl Parts<'_> {
         let tail = next + marker.len();
         if body.get(tail..tail + 2) == Some(b"--") {
             if !matches!(&body[tail + 2..], b"" | b"\r\n") {
-                return Err(malformed("bytes after closing multipart boundary"));
+                return Err(MultipartFault::AfterClose);
             }
             return Ok((part, None));
         }
@@ -492,9 +598,10 @@ mod tests {
 
     /// Every part of `body`, through the parts' reader.
     fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<(String, MultipartPart)>> {
-        multipart_parts(body, boundary)?
+        multipart_parts(body, boundary)
+            .map_err(malformed)?
             .map(|part| {
-                part.map(|(name, content_type, span)| {
+                part.map_err(malformed).map(|(name, content_type, span)| {
                     (
                         name,
                         MultipartPart {
@@ -788,7 +895,7 @@ mod tests {
             );
             assert_eq!(
                 read_multipart_payment(changed, &bytes, usize::MAX),
-                MultipartRead::Malformed,
+                MultipartRead::Malformed(MultipartFault::NotOpened),
                 "{changed}"
             );
         }
@@ -822,7 +929,7 @@ mod tests {
             );
             assert_eq!(
                 read_multipart_payment(&refused, &bytes, usize::MAX),
-                MultipartRead::Malformed,
+                MultipartRead::Malformed(MultipartFault::NoBoundary),
                 "{refused}"
             );
         }
@@ -1187,7 +1294,7 @@ mod tests {
                 );
                 assert_eq!(
                     read_multipart_payment(&header, &bytes, usize::MAX),
-                    MultipartRead::Malformed,
+                    MultipartRead::Malformed(MultipartFault::NotOpened),
                     "{header}"
                 );
             }
@@ -1216,7 +1323,7 @@ mod tests {
         );
         assert_eq!(
             read_multipart_payment(header, b"--b--", usize::MAX),
-            MultipartRead::Malformed
+            MultipartRead::Malformed(MultipartFault::NoPart)
         );
         for empty in [&b"--b--\r\n"[..], b"--b--"] {
             assert!(split_content_type(header, empty.to_vec()).is_err());
@@ -1238,7 +1345,7 @@ mod tests {
             );
             assert_eq!(
                 read_multipart_payment(header, more, usize::MAX),
-                MultipartRead::Malformed,
+                MultipartRead::Malformed(MultipartFault::NotOpened),
                 "{shown}"
             );
         }
@@ -1285,7 +1392,7 @@ mod tests {
             );
             assert_eq!(
                 read_multipart_payment(&refused, &bytes, usize::MAX),
-                MultipartRead::Malformed,
+                MultipartRead::Malformed(MultipartFault::NoBoundary),
                 "{refused}"
             );
         }
@@ -1328,10 +1435,10 @@ mod tests {
             ));
             assert_eq!(PARTS_READ.with(|n| n.get()), refused_at, "split");
             PARTS_READ.with(|n| n.set(0));
-            assert_eq!(
+            assert!(matches!(
                 read_multipart_payment(&header, &bytes, usize::MAX),
-                MultipartRead::Malformed
-            );
+                MultipartRead::Malformed(_)
+            ));
             assert_eq!(PARTS_READ.with(|n| n.get()), refused_at, "door");
         }
         // A form with no payment part is the request's own, read to its end
@@ -1354,7 +1461,117 @@ mod tests {
         .concat();
         assert_eq!(
             read_multipart_payment(&header, late.as_bytes(), usize::MAX),
-            MultipartRead::Malformed
+            MultipartRead::Malformed(MultipartFault::OtherName)
         );
+    }
+
+    /// Each fault of a multipart payment body is answered by
+    /// `split_multipart_payment` with its own sentence, 400
+    /// `ERR_MALFORMED_PAYMENT` and the members `status`, `code` and
+    /// `description`.
+    #[test]
+    fn each_multipart_fault_has_its_own_sentence() {
+        let b = "XyZ";
+        let ct = format!("multipart/form-data; boundary={b}");
+        let part = |name: &str, content: &str| {
+            format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{content}\r\n")
+        };
+        let close = format!("--{b}--\r\n");
+        let payment =
+            r#"{"derivationPrefix":"AA==","derivationSuffix":"AA==","transaction":"AAAA"}"#;
+        let cases: Vec<(String, Vec<u8>, &str)> = vec![
+            (
+                "multipart/form-data".into(),
+                [part("x-bsv-payment", payment), close.clone()].concat().into_bytes(),
+                "The multipart body's content type names no boundary.",
+            ),
+            (
+                "multipart/form-data; boundary=Other".into(),
+                [part("x-bsv-payment", payment), close.clone()].concat().into_bytes(),
+                "The multipart body does not open with the boundary its content type names.",
+            ),
+            (
+                ct.clone(),
+                [part("x-bsv-payment", payment), part("body", "hi"), part("z", "1"), close.clone()]
+                    .concat()
+                    .into_bytes(),
+                "The multipart body has a third part: a payment form holds the part x-bsv-payment and at most the part body.",
+            ),
+            (
+                ct.clone(),
+                [part("x-bsv-payment", payment), part("z", "1"), close.clone()].concat().into_bytes(),
+                "The multipart body has a part named other than x-bsv-payment and body.",
+            ),
+            (
+                ct.clone(),
+                [part("x-bsv-payment", payment), part("x-bsv-payment", payment), close.clone()]
+                    .concat()
+                    .into_bytes(),
+                "The multipart body names a part twice: a payment form holds one part x-bsv-payment and at most one part body.",
+            ),
+            (
+                ct.clone(),
+                [part("body", "hi"), close.clone()].concat().into_bytes(),
+                "The multipart body has no part named x-bsv-payment.",
+            ),
+            (
+                ct.clone(),
+                format!("--{b}\r\nContent-Disposition: form-data; name=\"x-bsv-payment\"").into_bytes(),
+                "A part of the multipart body has headers that do not end in a blank line.",
+            ),
+            (
+                ct.clone(),
+                [
+                    format!("--{b}\r\nContent-Disposition: form-data; name=\"").into_bytes(),
+                    vec![0xff],
+                    format!("\"\r\n\r\n{payment}\r\n{close}").into_bytes(),
+                ]
+                .concat(),
+                "A part of the multipart body has headers that are not UTF-8 text.",
+            ),
+            (
+                ct.clone(),
+                [format!("--{b}\r\nContent-Type: text/plain\r\n\r\nhi\r\n"), close.clone()].concat().into_bytes(),
+                "A part of the multipart body has no form-data name.",
+            ),
+            (
+                ct.clone(),
+                format!("--{b}\r\nContent-Disposition: form-data; name=\"x-bsv-payment\"\r\n\r\n{payment}").into_bytes(),
+                "A part of the multipart body is not closed by the boundary its content type names.",
+            ),
+            (
+                ct.clone(),
+                [part("x-bsv-payment", payment), close.clone(), "after".into()].concat().into_bytes(),
+                "The multipart body has bytes after its closing boundary.",
+            ),
+            (
+                ct.clone(),
+                [part("x-bsv-payment", "{}"), close.clone()].concat().into_bytes(),
+                "The multipart part x-bsv-payment is not a JSON object of derivationPrefix, derivationSuffix and transaction.",
+            ),
+            (
+                ct.clone(),
+                [
+                    part("x-bsv-payment", &payment.replace("AAAA", "AAA")),
+                    close.clone(),
+                ]
+                .concat()
+                .into_bytes(),
+                "The transaction of the multipart part x-bsv-payment is not valid base64.",
+            ),
+        ];
+        for (content_type, body, sentence) in cases {
+            let Err(error) = split_content_type(&content_type, body) else {
+                panic!("{sentence}: no fault");
+            };
+            assert_eq!(error.to_string(), sentence);
+            assert_eq!(error.status_code(), 400, "{sentence}");
+            assert_eq!(error.error_code(), "ERR_MALFORMED_PAYMENT", "{sentence}");
+            let json: serde_json::Value = serde_json::from_str(&error.to_json()).unwrap();
+            let mut members: Vec<&String> = json.as_object().unwrap().keys().collect();
+            members.sort();
+            assert_eq!(members, ["code", "description", "status"], "{sentence}");
+            assert_eq!(json["description"], sentence);
+        }
     }
 }
