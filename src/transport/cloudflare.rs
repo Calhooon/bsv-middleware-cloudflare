@@ -214,7 +214,9 @@ impl CloudflareTransport {
     /// Extract a message and one owned body, hashing its signed frame incrementally.
     /// General messages have no payload copy; verify the returned digest.
     /// The digest is of the frame with the content type by its media type
-    /// alone ([`signable_request_headers`]); the middleware's own door
+    /// alone ([`signable_request_headers`]), a `multipart/form-data` content
+    /// type with parameters by its media type only when the body opens with
+    /// the boundary it names (whole otherwise); the middleware's own door
     /// ([`process_auth`](crate::process_auth) and its twins) also reads a
     /// `multipart/form-data` content type signed whole
     /// ([`signable_request_header_forms`]).
@@ -436,8 +438,23 @@ impl CloudflareTransport {
         K: AsRef<str>,
         V: AsRef<str>,
     {
-        let forms = signable_request_header_forms(headers)
-            .map_err(|e| AuthCloudflareError::InvalidAuthentication(e.to_string()))?;
+        let headers: Vec<(String, String)> = headers
+            .into_iter()
+            .map(|(key, value)| (key.as_ref().to_string(), value.as_ref().to_string()))
+            .collect();
+        let mut forms =
+            signable_request_header_forms(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .map_err(|e| AuthCloudflareError::InvalidAuthentication(e.to_string()))?;
+        // The second form (a multipart content type by its media type alone)
+        // is read only for a body that opens with the boundary the content
+        // type names; otherwise the request is judged by the first alone.
+        let opens_with_boundary = headers.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("content-type")
+                && crate::middleware::multipart::opens_with_boundary(value, body)
+        });
+        if !opens_with_boundary {
+            forms.truncate(1);
+        }
         Ok(forms
             .iter()
             .map(|signable| {

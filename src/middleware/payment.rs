@@ -4320,6 +4320,45 @@ mod tests {
             assert!(!store.is_consumed(&prefix));
         }
 
+        /// A multipart body is read by the boundary its content type names,
+        /// and the body must open with it: a header naming a boundary the
+        /// body does not open with is 400 `ERR_MALFORMED_PAYMENT`, before the
+        /// prefix and the wallet. The rule of a multipart request signed by
+        /// its media type alone (its body opens with its boundary) is held
+        /// here and by the auth layer
+        /// (`a_multipart_request_signed_by_its_media_type_alone_is_refused_when_the_body_does_not_open_with_its_boundary`),
+        /// each for a host that calls the other or not. Signed whole, the
+        /// changed boundary fails the signature
+        /// (`a_multipart_request_signed_whole_by_bsv_rs_auth_fetch_authenticates`).
+        #[tokio::test]
+        async fn a_multipart_body_that_does_not_open_with_the_header_boundary_is_400_before_the_wallet(
+        ) {
+            let (prefix, _, body, store) = paid_multipart(None).await;
+            for content_type in [
+                "multipart/form-data; boundary=Changed",
+                // A boundary the true one begins with.
+                "multipart/form-data; boundary=----BsvPayment",
+            ] {
+                let (input, request) =
+                    read_payment_input(Some(content_type.to_string()), None, body.clone());
+                assert_eq!(request.body, body);
+                let calls = AtomicUsize::new(0);
+                let decision = decide_input(input, &store, &calls).await;
+                assert_eq!(
+                    decision,
+                    PaymentDecision::MalformedMultipart,
+                    "{content_type}"
+                );
+                assert_eq!(
+                    wire_class(&decision),
+                    Some((400, "ERR_MALFORMED_PAYMENT")),
+                    "{content_type}"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            }
+            assert!(!store.is_consumed(&prefix));
+        }
+
         /// The payment part is read under the door's figure: a part longer
         /// than the figure's base64 and the room for its other members is
         /// not judged (413), before it is parsed, the prefix and the wallet.

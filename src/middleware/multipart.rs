@@ -396,6 +396,18 @@ pub fn prepare_multipart_payment(
 
 // ─── Multipart Parser ────────────────────────────────────────────────
 
+/// Whether `body` opens with the boundary `content_type` names: `--`, the
+/// boundary, then a line break or the closing `--`. A content type naming no
+/// boundary (or an empty one) opens no body.
+pub(crate) fn opens_with_boundary(content_type: &str, body: &[u8]) -> bool {
+    let Some(boundary) = extract_boundary(content_type).filter(|b| !b.is_empty()) else {
+        return false;
+    };
+    let delimiter = format!("--{boundary}");
+    body.strip_prefix(delimiter.as_bytes())
+        .is_some_and(|rest| rest.starts_with(b"\r\n") || rest.starts_with(b"--"))
+}
+
 /// Extract the boundary string from a multipart/form-data Content-Type.
 ///
 /// `multipart/form-data; boundary=----Bsv123` → `Some("----Bsv123")`
@@ -808,6 +820,38 @@ mod tests {
         }
         body.extend(format!("--{boundary}--\r\n").as_bytes());
         (format!("multipart/form-data; boundary={boundary}"), body)
+    }
+
+    /// The split reads a body by the boundary its content type names, and
+    /// the body must open with it: a header naming a boundary the body does
+    /// not open with is a malformed payment. The rule of a multipart request
+    /// signed by its media type alone (its body opens with its boundary) is
+    /// held here and by the auth layer, each for a host that calls the other
+    /// or not.
+    #[test]
+    fn a_body_that_does_not_open_with_the_header_boundary_is_not_split() {
+        let (content_type, bytes) = helper_body(
+            r#"{"transaction":"","derivationPrefix":"p","derivationSuffix":"s"}"#,
+            None,
+        );
+        assert!(split_content_type(&content_type, bytes.clone()).is_ok());
+        for changed in [
+            "multipart/form-data; boundary=Changed",
+            "multipart/form-data; boundary=----BsvPayment",
+        ] {
+            assert!(
+                matches!(
+                    split_content_type(changed, bytes.clone()),
+                    Err(AuthCloudflareError::MalformedPayment(_))
+                ),
+                "{changed}"
+            );
+            assert_eq!(
+                read_multipart_payment(changed, &bytes, usize::MAX),
+                MultipartRead::Malformed,
+                "{changed}"
+            );
+        }
     }
 
     #[tokio::test]

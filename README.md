@@ -298,7 +298,9 @@ read the `x-bsv-payment` header and name `header`: each 402 names only the trans
 door reads. The payment part is the one named `x-bsv-payment` (the reference's
 `multipartPayment.ts`), read under the door's figure; the part `body` is handed on intact;
 the whole content type as the reference's client signs it and the media type alone are both
-verified. A multipart request with no part named `x-bsv-payment` (a form with no part at all
+verified. Under the media type alone the signed body must open with the boundary the content type
+names: a request whose body does not is refused as a signature that does not verify (401
+`ERR_INVALID_AUTH`). A multipart request with no part named `x-bsv-payment` (a form with no part at all
 included) is no payment, as the reference's door reads it: the 402 challenge.
 
 The largest payment a payer can make through this door, by transport:

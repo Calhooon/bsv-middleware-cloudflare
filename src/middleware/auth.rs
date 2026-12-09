@@ -3329,6 +3329,140 @@ mod tests {
         );
     }
 
+    /// A general message over `body` whose client signed the content type
+    /// `multipart/form-data` by its media type alone, its payload set aside.
+    fn signed_by_media_type_alone(request_id: &[u8; 32], nonce: &str, body: &[u8]) -> AuthMessage {
+        let mut message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, nonce);
+        message.payload = Some(bsv_middleware_core::brc104::build_request_payload(
+            request_id,
+            "POST",
+            "/protected",
+            "",
+            &[(
+                "content-type".to_string(),
+                "multipart/form-data".to_string(),
+            )],
+            body,
+        ));
+        let signer_view = StoredSession {
+            session_nonce: CLIENT_HANDSHAKE_NONCE.to_string(),
+            peer_identity_key: test_key(SERVER_KEY_HEX).to_hex(),
+            peer_nonce: Some(SERVER_SESSION_NONCE.to_string()),
+            ..session_for(CLIENT_KEY_HEX, true)
+        };
+        sign_message(&test_wallet(CLIENT_KEY_HEX), &mut message, &signer_view).unwrap();
+        message.payload = None;
+        message
+    }
+
+    /// Under a signature over the media type alone the signed body must open
+    /// with the boundary the request's content type names: a request whose
+    /// header names a boundary its body does not open with is refused as a
+    /// signature that does not verify (401 `ERR_INVALID_AUTH`, unsigned),
+    /// by the auth layer itself, whether or not the host reads the parts.
+    #[tokio::test]
+    async fn a_multipart_request_signed_by_its_media_type_alone_is_refused_when_the_body_does_not_open_with_its_boundary(
+    ) {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n";
+        let request_id = [9u8; 32];
+        for changed in [
+            "multipart/form-data; boundary=c",
+            "multipart/form-data; boundary=\"\"",
+            "multipart/form-data; charset=utf-8",
+        ] {
+            let message = signed_by_media_type_alone(&request_id, "changed-boundary-nonce", body);
+            let judged = judged_at_the_door(
+                &message,
+                &request_id,
+                session_for(CLIENT_KEY_HEX, true),
+                changed,
+                body,
+            )
+            .await;
+            match judged {
+                GeneralJudgement::Refused(refusal) => {
+                    assert_eq!(
+                        refusal,
+                        AuthRefusal::InvalidSignature("Invalid message signature".into()),
+                        "{changed}"
+                    );
+                    assert_eq!(refusal.code(), "ERR_INVALID_AUTH");
+                }
+                other => panic!("{changed}: refused unsigned: {other:?}"),
+            }
+        }
+    }
+
+    /// Under a signature over the media type alone, a body that opens with
+    /// the content type's boundary (a form with parts, or with none)
+    /// verifies.
+    #[tokio::test]
+    async fn a_multipart_request_signed_by_its_media_type_alone_verifies_when_the_body_opens_with_its_boundary(
+    ) {
+        let request_id = [9u8; 32];
+        for (content_type, body) in [
+            (
+                "multipart/form-data; boundary=b",
+                &b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+            (
+                "multipart/form-data; boundary=\"b\"",
+                &b"--b\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+            ("multipart/form-data; boundary=b", &b"--b--\r\n"[..]),
+        ] {
+            let message = signed_by_media_type_alone(&request_id, "true-boundary-nonce", body);
+            let judged = judged_at_the_door(
+                &message,
+                &request_id,
+                session_for(CLIENT_KEY_HEX, true),
+                content_type,
+                body,
+            )
+            .await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{content_type}: {judged:?}"
+            );
+        }
+    }
+
+    /// The content type signed whole binds its boundary: such a request is
+    /// judged by its signature alone, whatever its body opens with.
+    #[tokio::test]
+    async fn a_multipart_request_signed_whole_is_judged_by_its_signature_alone() {
+        let content_type = "multipart/form-data; boundary=XyZb0undary";
+        for body in [
+            &b"not a form"[..],
+            &b"--Other\r\n\r\n1\r\n--Other--\r\n"[..],
+        ] {
+            let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+            let judged =
+                judged_at_the_door(&message, &request_id, session, content_type, body).await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{}: {judged:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    /// A request whose content type is not multipart is signed in one form
+    /// and judged by its signature alone, whatever its body opens with.
+    #[tokio::test]
+    async fn a_request_that_is_not_multipart_is_judged_by_its_signature_alone() {
+        for content_type in ["application/json", "text/plain; boundary=b"] {
+            let body = b"{\"a\":1}";
+            let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+            let judged =
+                judged_at_the_door(&message, &request_id, session, content_type, body).await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{content_type}: {judged:?}"
+            );
+        }
+    }
+
     // ===========================================
     // 0.7.8: the body is bounded and counted before any session or signature work
     // ===========================================

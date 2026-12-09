@@ -146,7 +146,8 @@ where
 /// multipart content type with parameters, the same headers with its media
 /// type alone, as a client that signs every content type by its media type
 /// writes them. A door verifies the message's signature against each form in
-/// turn.
+/// turn, the second only for a body that opens with the boundary the content
+/// type names.
 ///
 /// # Errors
 ///
