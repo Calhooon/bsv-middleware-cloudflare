@@ -6,7 +6,9 @@
 //! server's wallet as change, which the storage server adds to the template
 //! itself. [`largest_full_refund`] is the most such a refund can return for a
 //! payment, and [`refund_status`] reads, by `listActions`, what the server
-//! lists for the refund.
+//! lists for the refund. Every refund of a payment output pays the client
+//! under [`super::refund_derivation`] of that outpoint, and
+//! [`recover_refund`] rebuilds the receipt from the payment alone.
 //!
 //! The refund names the payment's own output as an input, an output the
 //! server received as a wallet payment. It needs a storage server that lets
@@ -16,6 +18,7 @@
 //! `createAction`, [`PaymentRefundError::Refund`] with
 //! [`RefundError::CreateAction`] and the server's words, with nothing signed.
 
+use super::recover::{list_args, recover_with, RecoverStorage, Wanted};
 use super::{signer, RefundError, RefundInfo};
 use crate::client::WorkerStorageClient;
 use bsv_middleware_core::refund::refund_locking_script;
@@ -159,7 +162,8 @@ pub enum PaymentRefundError {
     },
     /// The `processAction` call that hands the signed refund to the server
     /// failed. The server may hold the refund and send it: read it with
-    /// [`refund_status`] and this `txid`.
+    /// [`refund_status`] and this `txid`, and rebuild its receipt with
+    /// [`recover_refund`].
     ProcessAction {
         /// The signed refund's txid.
         txid: String,
@@ -168,7 +172,8 @@ pub enum PaymentRefundError {
     },
     /// The server took the signed refund and answered it `failed`. The
     /// server may still send it later: read it with [`refund_status`] and
-    /// this `txid`.
+    /// this `txid`, and rebuild its receipt with [`recover_refund`], which
+    /// answers `None` until the server lists the refund as taken.
     SendFailed {
         /// The signed refund's txid.
         txid: String,
@@ -274,7 +279,10 @@ impl From<RefundError> for PaymentRefundError {
 /// `Ok` means the calls were made and the signed refund was handed to the
 /// server. It does not say what became of it: read that with
 /// [`refund_status`] and the returned `txid`, and that answer is not final
-/// either.
+/// either. A door that holds no receipt (after
+/// [`PaymentRefundError::ProcessAction`] or
+/// [`PaymentRefundError::SendFailed`], or after a restart) rebuilds it with
+/// [`recover_refund`].
 ///
 /// A refund is retried only through this function, on the same output, never
 /// from other coins.
@@ -314,14 +322,33 @@ pub async fn issue_refund_from_payment(
         locking_script: &locking_script,
     };
     let (txid, beef_bytes) = refund_with(&mut storage, &wallet, &refund, description).await?;
-    Ok(RefundInfo {
-        transaction: to_base64(&beef_bytes),
-        derivation_prefix: refund_prefix,
-        derivation_suffix: refund_suffix,
-        sender_identity_key: server_identity,
+    Ok(receipt(
+        refund_prefix,
+        refund_suffix,
+        server_identity,
         satoshis,
         txid,
-    })
+        &beef_bytes,
+    ))
+}
+
+/// The receipt of a refund handed to the server.
+fn receipt(
+    derivation_prefix: String,
+    derivation_suffix: String,
+    sender_identity_key: String,
+    satoshis: u64,
+    txid: String,
+    beef_bytes: &[u8],
+) -> RefundInfo {
+    RefundInfo {
+        transaction: to_base64(beef_bytes),
+        derivation_prefix,
+        derivation_suffix,
+        sender_identity_key,
+        satoshis,
+        txid,
+    }
 }
 
 /// What the storage server lists for the refund `refund_txid` of `payment`,
@@ -369,6 +396,95 @@ fn payment_refund_key(
         refund_locking_script(wallet, client_identity_key, &refund_prefix, &refund_suffix)
             .map_err(|e| RefundError::KeyDerivation(e.0))?;
     Ok((refund_prefix, refund_suffix, locking_script))
+}
+
+/// The receipt of the refund of `payment`, rebuilt from what the storage
+/// server holds: exactly the [`RefundInfo`] [`issue_refund_from_payment`]
+/// returns on `Ok` for that refund.
+///
+/// A DOOR CALLS IT when it holds no receipt for a refund it asked for:
+/// after [`PaymentRefundError::ProcessAction`], after
+/// [`PaymentRefundError::SendFailed`], and on a restart with a refund whose
+/// outcome it does not know. The arguments are [`refund_status`]'s, with
+/// the client's identity key in place of the refund's txid: the derivation
+/// is [`super::refund_derivation`] of `payment`, so nothing else is needed.
+///
+/// It lists the actions labelled [`PaymentOutpoint::refund_label`]
+/// (`listActions`, outputs and their locking scripts included) and takes
+/// the one the server took from `processAction` (`sending`, `unproven` or
+/// `completed`: never `failed`, `unsigned` or `unprocessed`) whose output 0
+/// pays the client's key under the rule's derivation. It reads that
+/// transaction by `getBeefForTxid`, requires that its txid is the listed
+/// one, that it spends `payment` and that its output 0 is the listed
+/// output, then reads each unproven ancestor the same way, until a proven
+/// one, and returns the transaction as AtomicBEEF.
+///
+/// `Ok(None)`: no taken refund of `payment` stands under its label, or the
+/// one standing does not pay the rule's key (a refund made under another
+/// derivation, which this crate made before 0.8.1). No answer is final: a
+/// refund the server revives later (a `failed` one it sends after all) is
+/// found by a later call. Until the refund or the payment is proven, the
+/// AtomicBEEF holds what the server serves of the refund's ancestors; when
+/// an unproven transaction among them has an input the server does not
+/// serve, the answer is [`PaymentRefundError::Refund`] with
+/// [`RefundError::BeefConstruction`] and the refund's txid in its words:
+/// the refund stands, and a later call, once the payment is mined, answers
+/// its receipt.
+///
+/// A txid that is not 64 hex characters is
+/// [`PaymentRefundError::InvalidOutpoint`], before any call. A failed
+/// session or `listActions` call is [`PaymentRefundError::ListActions`]; a
+/// failed `getBeefForTxid` call is [`PaymentRefundError::Refund`] with
+/// [`RefundError::BeefConstruction`].
+///
+/// ```no_run
+/// use bsv_middleware_cloudflare::refund::{
+///     issue_refund_from_payment, recover_refund, PaymentOutpoint, PaymentRefundError,
+///     RefundInfo,
+/// };
+///
+/// async fn refund(
+///     key: &str,
+///     client: &str,
+///     payment: &PaymentOutpoint,
+///     paid: u64,
+///     url: &str,
+/// ) -> Result<Option<RefundInfo>, PaymentRefundError> {
+///     match issue_refund_from_payment(key, client, payment, paid, paid - 23, "refund", "door", Some(url)).await {
+///         Ok(receipt) => Ok(Some(receipt)),
+///         // The server may hold the refund: rebuild its receipt.
+///         Err(PaymentRefundError::ProcessAction { .. } | PaymentRefundError::SendFailed { .. }) => {
+///             recover_refund(key, client, payment, Some(url)).await
+///         }
+///         Err(e) => Err(e),
+///     }
+/// }
+/// ```
+pub async fn recover_refund(
+    server_key: &str,
+    client_identity_key: &str,
+    payment: &PaymentOutpoint,
+    storage_url: Option<&str>,
+) -> Result<Option<RefundInfo>, PaymentRefundError> {
+    check_outpoint(payment)?;
+    let private_key = PrivateKey::from_hex(server_key)
+        .map_err(|e| RefundError::KeyDerivation(format!("Invalid server key: {}", e)))?;
+    let wallet = ProtoWallet::new(Some(private_key.clone()));
+    let server_identity = wallet.identity_key().to_hex();
+    let (derivation_prefix, derivation_suffix, locking_script) =
+        payment_refund_key(&wallet, client_identity_key, payment)?;
+    let (client, auth) = connect(private_key, &server_identity, storage_url)
+        .await
+        .map_err(PaymentRefundError::ListActions)?;
+    let wanted = Wanted {
+        label: payment.refund_label(),
+        locking_script: &locking_script,
+        spends: Some(payment),
+        derivation_prefix,
+        derivation_suffix,
+        sender_identity_key: server_identity,
+    };
+    recover_with(&mut Remote { client, auth }, &wanted).await
 }
 
 /// The figures of one refund from a payment.
@@ -424,6 +540,25 @@ impl RefundStorage for Remote {
     async fn relinquish_output(&mut self, output: &str) {
         let args = json!({ "basket": "default", "output": output });
         let _ = self.client.relinquish_output(self.auth.clone(), args).await;
+    }
+}
+
+impl RecoverStorage for Remote {
+    async fn list_actions(&mut self, args: Value) -> Result<Value, String> {
+        self.client
+            .rpc_call("listActions", vec![self.auth.clone(), args])
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn get_beef_for_txid(&mut self, txid: &str) -> Result<Value, String> {
+        self.client
+            .rpc_call(
+                "getBeefForTxid",
+                vec![self.auth.clone(), json!({ "txid": txid })],
+            )
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -528,9 +663,7 @@ fn check_request(
     payment_satoshis: u64,
     satoshis: u64,
 ) -> Result<(), PaymentRefundError> {
-    if payment.txid.len() != 64 || !payment.txid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(PaymentRefundError::InvalidOutpoint(payment.txid.clone()));
-    }
+    check_outpoint(payment)?;
     if satoshis == 0 {
         return Err(PaymentRefundError::ZeroAmount);
     }
@@ -540,6 +673,14 @@ fn check_request(
             asked: satoshis,
             largest,
         });
+    }
+    Ok(())
+}
+
+/// The payment's txid is 64 hex characters.
+fn check_outpoint(payment: &PaymentOutpoint) -> Result<(), PaymentRefundError> {
+    if payment.txid.len() != 64 || !payment.txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PaymentRefundError::InvalidOutpoint(payment.txid.clone()));
     }
     Ok(())
 }
@@ -789,7 +930,7 @@ mod tests {
     use super::*;
     use bsv_middleware_core::brc29::expected_locking_script;
     use bsv_sdk::script::{LockingScript, UnlockingScript};
-    use bsv_sdk::transaction::{TransactionInput, TransactionOutput};
+    use bsv_sdk::transaction::{MerklePath, TransactionInput, TransactionOutput};
 
     const SERVER_KEY: &str = "2222222222222222222222222222222222222222222222222222222222222222";
     const CLIENT_KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -947,6 +1088,8 @@ mod tests {
         Failed,
         /// The call fails.
         Error,
+        /// The server takes the refund (`unproven`), and its answer is lost.
+        Dropped,
     }
 
     /// The stub's template written in the server's shape: every member of
@@ -1000,11 +1143,21 @@ mod tests {
         calls: Vec<String>,
         processed: Option<String>,
         processed_raw: Option<Vec<u8>>,
+        /// The label of the action `createAction` made.
+        label: Option<String>,
+        /// The payment's transaction, as `getBeefForTxid` serves it.
+        parent_raw: Vec<u8>,
+        /// Its merkle path (hex), when the payment is proven.
+        parent_proof: Option<String>,
+        /// The status the server lists the action under, in place of the
+        /// one its `processAction` answer implies.
+        listed_status: Option<&'static str>,
     }
 
     impl RefundStorage for FakeServer {
         async fn create_action(&mut self, args: Value) -> Result<Value, String> {
             self.calls.push("createAction".into());
+            self.label = args["labels"][0].as_str().map(str::to_string);
             let (template, _) = self.stub.create_action(&args);
             Ok(server_shape(template, Some(&self.input_beef)))
         }
@@ -1029,13 +1182,113 @@ mod tests {
                     "sendWithResults": [{"txid": txid, "status": "failed"}],
                     "notDelayedResults": null, "log": "script refused",
                 })),
-                Answer::Error => Err("RPC error: connection reset".into()),
+                Answer::Error | Answer::Dropped => Err("RPC error: connection reset".into()),
             }
         }
 
         async fn relinquish_output(&mut self, output: &str) {
             self.calls.push(format!("relinquishOutput {output}"));
         }
+    }
+
+    /// The server's reads: the action it holds under the label, as its
+    /// `listActions` lists it (no `failed` action), and the transactions
+    /// it serves by `getBeefForTxid`.
+    impl RecoverStorage for FakeServer {
+        async fn list_actions(&mut self, args: Value) -> Result<Value, String> {
+            self.calls.push("listActions".into());
+            assert_eq!(args["includeOutputs"], json!(true));
+            assert_eq!(args["includeOutputLockingScripts"], json!(true));
+            let asked = args["labels"][0].as_str().unwrap();
+            let status = match (self.listed_status, self.answer) {
+                (Some(status), _) => status,
+                (None, Answer::Failed) => "failed",
+                (None, Answer::Sending) => "sending",
+                (None, Answer::Error | Answer::Dropped) => "unproven",
+            };
+            let actions = match (&self.label, &self.processed_raw) {
+                (Some(label), Some(raw)) if label == asked && status != "failed" => {
+                    let tx = Transaction::from_binary(raw).unwrap();
+                    let outputs: Vec<Value> = tx
+                        .outputs()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, o)| {
+                            json!({
+                                "outputIndex": i, "satoshis": o.satoshis,
+                                "spendable": false, "outputDescription": "", "basket": "",
+                                "tags": [],
+                                "lockingScript": hex::encode(o.locking_script.to_binary()),
+                            })
+                        })
+                        .collect();
+                    vec![json!({
+                        "txid": tx.id(), "satoshis": -1, "status": status,
+                        "isOutgoing": true, "description": "a refund", "version": 1,
+                        "lockTime": 0, "outputs": outputs,
+                    })]
+                }
+                _ => vec![],
+            };
+            Ok(json!({"totalActions": actions.len(), "actions": actions}))
+        }
+
+        async fn get_beef_for_txid(&mut self, txid: &str) -> Result<Value, String> {
+            self.calls.push(format!("getBeefForTxid {txid}"));
+            if Some(txid) == self.processed.as_deref() {
+                let raw = self.processed_raw.clone().unwrap();
+                return Ok(json!({"txid": txid, "rawTx": hex::encode(raw),
+                                 "merklePath": null, "proven": false}));
+            }
+            if txid == self.payment.txid {
+                return Ok(json!({"txid": txid, "rawTx": hex::encode(&self.parent_raw),
+                                 "merklePath": self.parent_proof,
+                                 "proven": self.parent_proof.is_some()}));
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    /// What the door is looking for when it recovers the refund of the
+    /// server's payment.
+    fn wanted<'a>(payment: &'a PaymentOutpoint, script: &'a str) -> Wanted<'a> {
+        let (derivation_prefix, derivation_suffix) = crate::refund::refund_derivation(payment);
+        Wanted {
+            label: payment.refund_label(),
+            locking_script: script,
+            spends: Some(payment),
+            derivation_prefix,
+            derivation_suffix,
+            sender_identity_key: identity(SERVER_KEY),
+        }
+    }
+
+    /// A refund under the rule's derivation against `server`, and the
+    /// receipt `Ok` returns for it.
+    async fn issue(
+        server: &mut FakeServer,
+        satoshis: u64,
+    ) -> (Result<RefundInfo, PaymentRefundError>, String) {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
+        let client = identity(CLIENT_KEY);
+        let p = server.payment.clone();
+        let (prefix, suffix, script) = payment_refund_key(&wallet, &client, &p).unwrap();
+        let r = refund(&client, &p, 1_000, satoshis, &script);
+        let result = refund_with(server, &wallet, &r, "a refund")
+            .await
+            .map(|(txid, beef)| {
+                receipt(prefix, suffix, identity(SERVER_KEY), satoshis, txid, &beef)
+            });
+        (result, script)
+    }
+
+    fn same_receipt(a: &RefundInfo, b: &RefundInfo) {
+        assert_eq!(a.transaction, b.transaction);
+        assert_eq!(a.derivation_prefix, b.derivation_prefix);
+        assert_eq!(a.derivation_suffix, b.derivation_suffix);
+        assert_eq!(a.sender_identity_key, b.sender_identity_key);
+        assert_eq!(a.satoshis, b.satoshis);
+        assert_eq!(a.txid, b.txid);
     }
 
     /// A fake server holding a client's BRC-29 payment of `payment_satoshis`
@@ -1055,8 +1308,12 @@ mod tests {
                 LockingScript::from_hex(&script).unwrap(),
             ))
             .unwrap();
+        // The payment is mined, alone in its block.
+        let proof =
+            MerklePath::from_coinbase_txid(bsv_sdk::Txid::from_hex(&parent.id()).unwrap(), 800_000);
         let mut beef = Beef::new();
-        beef.merge_raw_tx(parent.to_binary(), None).unwrap();
+        let bump = beef.merge_bump(proof.clone());
+        beef.merge_raw_tx(parent.to_binary(), Some(bump)).unwrap();
         let payment = PaymentOutpoint {
             txid: parent.id(),
             vout: 0,
@@ -1085,6 +1342,10 @@ mod tests {
             calls: Vec::new(),
             processed: None,
             processed_raw: None,
+            label: None,
+            parent_raw: parent.to_binary(),
+            parent_proof: Some(proof.to_hex().unwrap()),
+            listed_status: None,
         }
     }
 
@@ -1619,5 +1880,150 @@ mod tests {
             scripts.push(hex::encode(tx.outputs()[0].locking_script.to_binary()));
         }
         assert_eq!(scripts[0], scripts[1]);
+    }
+
+    /// The refund's `processAction` answer is lost after the server took
+    /// it: the recovery returns the receipt an undisturbed run returns, for
+    /// a full refund and a partial one.
+    #[tokio::test]
+    async fn a_lost_answer_is_recovered_as_ok_would_have_returned_it() {
+        for satoshis in [977, 600] {
+            let mut undisturbed = server_with_payment(1_000, Answer::Sending);
+            let (ok, _) = issue(&mut undisturbed, satoshis).await;
+            let ok = ok.unwrap();
+
+            let mut server = server_with_payment(1_000, Answer::Dropped);
+            let (err, script) = issue(&mut server, satoshis).await;
+            let err = err.unwrap_err();
+            assert!(
+                matches!(err, PaymentRefundError::ProcessAction { .. }),
+                "{err:?}"
+            );
+            assert_eq!(err.txid(), Some(ok.txid.as_str()));
+
+            server.calls.clear();
+            let paid = server.payment.clone();
+            let w = wanted(&paid, &script);
+            let recovered = recover_with(&mut server, &w).await.unwrap().unwrap();
+            same_receipt(&recovered, &ok);
+            assert_eq!(
+                server.calls,
+                vec![
+                    "listActions".to_string(),
+                    format!("getBeefForTxid {}", ok.txid),
+                    format!("getBeefForTxid {}", server.payment.txid),
+                ]
+            );
+
+            // A refund the server lists as `sending` is one it took.
+            let mut sending = server_with_payment(1_000, Answer::Sending);
+            let (_, script) = issue(&mut sending, satoshis).await;
+            let paid = sending.payment.clone();
+            let w = wanted(&paid, &script);
+            let again = recover_with(&mut sending, &w).await.unwrap().unwrap();
+            same_receipt(&again, &ok);
+        }
+    }
+
+    /// The recovery asks for the refund's label with its outputs.
+    #[test]
+    fn the_recovery_lists_by_the_label_with_outputs() {
+        let p = payment();
+        assert_eq!(
+            list_args(&p.refund_label()),
+            json!({"labels": [p.refund_label()], "labelQueryMode": "any",
+                   "includeOutputs": true, "includeOutputLockingScripts": true, "limit": 100})
+        );
+    }
+
+    /// A refund paid under another derivation (as made before the rule) is
+    /// not the rule's: `None`.
+    #[tokio::test]
+    async fn a_refund_under_another_derivation_answers_none() {
+        let mut server = server_with_payment(1_000, Answer::Dropped);
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
+        let client = identity(CLIENT_KEY);
+        let p = server.payment.clone();
+        let other = refund_script();
+        let r = refund(&client, &p, 1_000, 977, &other);
+        refund_with(&mut server, &wallet, &r, "a refund")
+            .await
+            .unwrap_err();
+        let (_, _, rule) = payment_refund_key(&wallet, &client, &p).unwrap();
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &rule);
+        assert!(recover_with(&mut server, &w).await.unwrap().is_none());
+    }
+
+    /// A failed action, an unsigned or unprocessed one, or none at all,
+    /// answers `None`.
+    #[tokio::test]
+    async fn no_taken_refund_answers_none() {
+        let mut failed = server_with_payment(1_000, Answer::Failed);
+        let (_, script) = issue(&mut failed, 977).await;
+        let paid = failed.payment.clone();
+        let w = wanted(&paid, &script);
+        assert!(recover_with(&mut failed, &w).await.unwrap().is_none());
+
+        for status in ["unsigned", "unprocessed", "nosend", "failed"] {
+            let mut server = server_with_payment(1_000, Answer::Dropped);
+            let (_, script) = issue(&mut server, 977).await;
+            server.listed_status = Some(status);
+            let paid = server.payment.clone();
+            let w = wanted(&paid, &script);
+            assert!(
+                recover_with(&mut server, &w).await.unwrap().is_none(),
+                "{status}"
+            );
+        }
+
+        let mut none = server_with_payment(1_000, Answer::Sending);
+        let script = payment_refund_key(
+            &ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap())),
+            &identity(CLIENT_KEY),
+            &none.payment,
+        )
+        .unwrap()
+        .2;
+        let paid = none.payment.clone();
+        let w = wanted(&paid, &script);
+        assert!(recover_with(&mut none, &w).await.unwrap().is_none());
+        assert_eq!(none.calls, vec!["listActions"]);
+    }
+
+    /// A transaction that does not spend the payment output is not its
+    /// refund, even under its label and paying its key.
+    #[tokio::test]
+    async fn a_refund_of_another_output_answers_none() {
+        let mut server = server_with_payment(1_000, Answer::Dropped);
+        let (_, script) = issue(&mut server, 977).await;
+        let other = PaymentOutpoint {
+            txid: server.payment.txid.clone(),
+            vout: 1,
+        };
+        let paid = server.payment.clone();
+        let mut w = wanted(&paid, &script);
+        w.spends = Some(&other);
+        assert!(recover_with(&mut server, &w).await.unwrap().is_none());
+    }
+
+    /// While an unproven ancestor has an input the server does not serve,
+    /// the AtomicBEEF cannot be built: an error carrying the refund's txid,
+    /// never a receipt that does not verify.
+    #[tokio::test]
+    async fn an_unserved_ancestor_is_an_error_with_the_txid() {
+        let mut server = server_with_payment(1_000, Answer::Dropped);
+        server.parent_proof = None;
+        let (err, script) = issue(&mut server, 977).await;
+        let txid = err.unwrap_err().txid().unwrap().to_string();
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let err = recover_with(&mut server, &w).await.unwrap_err();
+        match &err {
+            PaymentRefundError::Refund(RefundError::BeefConstruction(msg)) => {
+                assert!(msg.contains(&txid), "{msg}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

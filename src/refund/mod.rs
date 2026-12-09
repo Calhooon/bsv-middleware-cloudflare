@@ -21,10 +21,11 @@ pub use bsv_middleware_core::refund::signer;
 
 mod derivation;
 mod payment;
+mod recover;
 pub use derivation::refund_derivation;
 pub use payment::{
-    issue_refund_from_payment, largest_full_refund, payment_refund_fee, refund_status,
-    PaymentOutpoint, PaymentRefundError, RefundStatus, REFUND_FEE_RATE_SATS_PER_KB,
+    issue_refund_from_payment, largest_full_refund, payment_refund_fee, recover_refund,
+    refund_status, PaymentOutpoint, PaymentRefundError, RefundStatus, REFUND_FEE_RATE_SATS_PER_KB,
     REFUND_UNLOCK_BYTES,
 };
 
