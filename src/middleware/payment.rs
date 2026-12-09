@@ -274,7 +274,9 @@ pub struct PaymentRequestBody {
 ///
 /// One payment source: a payment both in the header and in a part, or a
 /// multipart body that is not that form and carries no payment header, is
-/// refused with 400 `ERR_MALFORMED_PAYMENT` before anything is claimed; a
+/// refused with 400 `ERR_MALFORMED_PAYMENT` before anything is claimed, as
+/// is a payment part whose JSON does not parse, answered with a sentence
+/// that names the part; a
 /// payment part longer than the door reads is not judged (413
 /// `ERR_PAYMENT_SIZE`). A multipart body with no part named `x-bsv-payment`
 /// (a form with no part at all included) is the request's own, and no
@@ -413,8 +415,10 @@ const PAYMENT_PART_LIMIT: usize = crate::DEFAULT_PAYMENT_BYTES_LIMIT.div_ceil(3)
 pub(crate) enum PaymentInput {
     /// No payment: the 402 challenge.
     Absent,
-    /// The payment JSON, from the header or a multipart part.
+    /// The payment JSON, from the header.
     Json(String),
+    /// The payment JSON, from the multipart part `x-bsv-payment`.
+    PartJson(String),
     /// A second payment source, or a multipart body that is not the form:
     /// the fault says which.
     Malformed(crate::middleware::multipart::MultipartFault),
@@ -458,7 +462,7 @@ pub(crate) fn read_payment_input(
             None,
         ) => {
             return (
-                PaymentInput::Json(json),
+                PaymentInput::PartJson(json),
                 PaymentRequestBody { body, content_type },
             )
         }
@@ -822,8 +826,9 @@ where
     let wallet = ProtoWallet::new(Some(private_key));
 
     // Step 4: Check for a payment (the header, or a multipart part)
-    let payment_json = match payment_input {
-        PaymentInput::Json(json) => json,
+    let (payment_json, from_part) = match payment_input {
+        PaymentInput::Json(json) => (json, false),
+        PaymentInput::PartJson(json) => (json, true),
         PaymentInput::Absent => {
             // No payment provided - generate nonce and return 402
             // Matches Express: `const derivationPrefix = await createNonce(wallet)`
@@ -851,7 +856,13 @@ where
     // Express: `paymentData = JSON.parse(String(bsvPaymentHeader))`
     let mut payment: BsvPayment = match serde_json::from_str(&payment_json) {
         Ok(p) => p,
-        // Express catches parse error and returns ERR_MALFORMED_PAYMENT
+        // Express catches parse error and returns ERR_MALFORMED_PAYMENT;
+        // a payment carried as the multipart part is named as the part.
+        Err(_) if from_part => {
+            return Ok(PaymentDecision::MalformedMultipart(
+                crate::middleware::multipart::MultipartFault::PaymentNotJson,
+            ))
+        }
         Err(_) => return Ok(PaymentDecision::MalformedHeader),
     };
     // The reference's `parsePaymentHeader` (`index.ts:88-96`): each member
@@ -4560,6 +4571,52 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert!(!store.is_consumed(&prefix));
+        }
+
+        /// A payment carried as the multipart part x-bsv-payment whose JSON
+        /// does not parse is answered with the part's sentence, 400
+        /// `ERR_MALFORMED_PAYMENT` and the members `status`, `code` and
+        /// `description`, before the prefix and the wallet; a header whose
+        /// JSON does not parse keeps the header's sentence.
+        #[tokio::test]
+        async fn a_payment_part_whose_json_does_not_parse_names_the_part() {
+            let store = TestPrefixes::default();
+            let calls = AtomicUsize::new(0);
+            let members = || {
+                vec![
+                    "code".to_string(),
+                    "description".to_string(),
+                    "status".to_string(),
+                ]
+            };
+            for json in ["not json", "{\"derivationPrefix\": 1}", "[]"] {
+                let (content_type, body) = reference_multipart(json, None);
+                let (input, _) = read_payment_input(Some(content_type), None, body);
+                let decision = decide_input(input, &store, &calls).await;
+                assert_eq!(
+                    answer(decision),
+                    (
+                        400,
+                        "ERR_MALFORMED_PAYMENT".to_string(),
+                        members(),
+                        "The multipart part x-bsv-payment is not a JSON object of derivationPrefix, derivationSuffix and transaction.".to_string()
+                    ),
+                    "{json}"
+                );
+                let (input, _) = read_payment_input(None, Some(json.to_string()), Vec::new());
+                let decision = decide_input(input, &store, &calls).await;
+                assert_eq!(
+                    answer(decision),
+                    (
+                        400,
+                        "ERR_MALFORMED_PAYMENT".to_string(),
+                        members(),
+                        MALFORMED_HEADER.to_string()
+                    ),
+                    "{json}"
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
 
         /// Every answer of the door keeps its status, its code and its
