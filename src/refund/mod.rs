@@ -208,15 +208,34 @@ pub async fn issue_refund(
 /// answer for the refund, is [`RefundError::ProcessAction`], which means
 /// it may have been sent. AFTER [`RefundError::ProcessAction`] THE DOOR
 /// CALLS [`recover_refund_by_derivation`] with the saved derivation:
-/// `Ok(None)` means no refund under it was ever handed to the server, and
-/// the door may issue the refund again under a NEW derivation; a receipt
-/// means the refund was taken; [`PaymentRefundError::RefundStands`] means
+/// from `bsv-wallet-infra-cloudflare` 0.7.11 or later, `Ok(None)` means no
+/// refund under it was ever handed to the server, and the door may issue
+/// the refund again under a NEW derivation (on any other storage server it
+/// does not: below); a receipt means the refund was taken; [`PaymentRefundError::RefundStands`] means
 /// it stands, and the door issues no other. A refund the server answered
 /// `failed` after it was handed over stands for good on this path: the
 /// door holds its claim (an unpaid refund, never a second payment). A
 /// refund of a payment is made with [`issue_refund_from_payment`], which
 /// needs no saved derivation and whose retry is always safe: every refund
 /// of one payment spends the same output.
+///
+/// The recoveries need a storage server that lists every `failed` action
+/// under the reference's failed-actions label and holds a refund it may
+/// still send at a status one of the two listings returns, as
+/// `bsv-wallet-infra-cloudflare` 0.7.11 and later does.
+/// `bsv-wallet-infra-cloudflare` 0.7.10 and earlier answer that label with
+/// their ordinary listing. A recovery that sees an action under it at
+/// another status answers [`PaymentRefundError::ListActions`], but when
+/// every refund under the label is `failed` it cannot tell, and
+/// [`recover_refund_by_derivation`] answers `Ok(None)` for a refund the
+/// server failed after it was handed over and may still send. The
+/// reference's storage holds a failed action its wallet's owner asks to
+/// unfail (`listFailedActions` with `unfail`) at the status `unfail`,
+/// which neither listing returns. ON ANY STORAGE SERVER BUT
+/// `bsv-wallet-infra-cloudflare` 0.7.11 OR LATER, A DOOR DOES NOT ISSUE
+/// AGAIN UNDER A NEW DERIVATION ON [`recover_refund_by_derivation`]'S
+/// `Ok(None)`: it holds the claim, or refunds from the payment
+/// ([`issue_refund_from_payment`], whose retry spends the same output).
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_refund_with_derivation(
     server_key: &str,
@@ -286,19 +305,41 @@ pub async fn issue_refund_with_derivation(
 /// (an action in both the label's listing and the failed one counts in
 /// both: at its status under the label, and as failed with its txid), or,
 /// after three rounds that never hold still,
-/// [`PaymentRefundError::ListActions`]. A storage server that does not
-/// serve the reference's failed-actions label answers
-/// [`PaymentRefundError::ListActions`] to every recovery: the recoveries
-/// need that label. The statuses answer:
+/// [`PaymentRefundError::ListActions`]. A refund that changes its status
+/// twice within one round's calls can be missed by that round; no path of
+/// `bsv-wallet-infra-cloudflare` 0.7.11 does that within one round.
+///
+/// The recoveries need a storage server that lists every `failed` action
+/// under the reference's failed-actions label and holds a refund it may
+/// still send at a status one of the two listings returns, as
+/// `bsv-wallet-infra-cloudflare` 0.7.11 and later does.
+/// `bsv-wallet-infra-cloudflare` 0.7.10 and earlier answer that label with
+/// their ordinary listing. A recovery that sees an action under it at
+/// another status answers [`PaymentRefundError::ListActions`], but when
+/// every refund under the label is `failed` it cannot tell, and
+/// [`recover_refund_by_derivation`] answers `Ok(None)` for a refund the
+/// server failed after it was handed over and may still send. The
+/// reference's storage holds a failed action its wallet's owner asks to
+/// unfail (`listFailedActions` with `unfail`) at the status `unfail`,
+/// which neither listing returns. ON ANY STORAGE SERVER BUT
+/// `bsv-wallet-infra-cloudflare` 0.7.11 OR LATER, A DOOR DOES NOT ISSUE
+/// AGAIN UNDER A NEW DERIVATION ON [`recover_refund_by_derivation`]'S
+/// `Ok(None)`: it holds the claim, or refunds from the payment
+/// ([`issue_refund_from_payment`], whose retry spends the same output).
+///
+/// The statuses answer:
 ///
 /// - a `completed` refund: its receipt. Two `completed` refunds come only
-///   from one derivation used twice: the older is answered. A derivation
-///   used twice can pay twice, and no recovery undoes it.
-/// - otherwise a taken one (`sending`, `unproven`): its receipt, an
-///   `unproven` one over a `sending` one. When two stand at the best
-///   status, or a `failed` refund with a txid stands beside it,
+///   from one derivation used twice: the one whose txid is the smaller as
+///   lowercase hex text is answered, whatever the order the server lists
+///   them in. A derivation used twice can pay twice, and no recovery
+///   undoes it.
+/// - otherwise, when more than one refund under the label was handed to
+///   the server (taken: `sending`, `unproven`; or `failed` with a txid),
 ///   [`PaymentRefundError::RefundStands`] with every txid: the refunds of
 ///   this path spend other coins, so both can be mined.
+/// - otherwise a single taken refund (`sending`, `unproven`), with no
+///   other handed over beside it: its receipt.
 /// - otherwise, a `failed` refund with a txid (it was handed to the
 ///   server, which may still send it), or one not yet decided
 ///   (`unsigned`, `unprocessed`, `nosend`, `nonfinal`):
@@ -307,9 +348,11 @@ pub async fn issue_refund_with_derivation(
 ///   door holds its claim, an unpaid refund, never a second payment. The
 ///   remedy is the refund from the payment
 ///   ([`issue_refund_from_payment`]), whose retry is always safe.
-/// - `Ok(None)` only when no action under the label was ever handed to
-///   the server (none listed, or `failed` with no txid): the door may
-///   issue the refund again, under a NEW derivation.
+/// - `Ok(None)` only when no action the listings return under the label
+///   was ever handed to the server (none listed, or `failed` with no
+///   txid). From `bsv-wallet-infra-cloudflare` 0.7.11 or later the door
+///   may then issue the refund again, under a NEW derivation; on any other
+///   storage server it does not: it holds the claim (above).
 ///
 /// A receipt recovered from a `sending` or `unproven` refund can still end
 /// failed, as `Ok`'s can.

@@ -220,10 +220,11 @@ pub enum PaymentRefundError {
     /// serve the payment's own ancestors, so this is the answer until the
     /// payment is mined. It holds one txid when a taken refund's served
     /// transaction does not match its listing. It holds every candidate's
-    /// txid when more than one taken refund stands at the best status
-    /// under the label, or a `failed` one stands beside a taken one: from
-    /// a payment, which one the chain takes is not decided, and a call once
-    /// one is mined answers its receipt; by derivation, both can be mined.
+    /// txid when, with none `completed`, more than one refund under the
+    /// label was handed to the server (taken, or `failed` with a txid):
+    /// from a payment, which one the chain takes is not decided, and a call
+    /// once one is mined answers its receipt; by derivation, both can be
+    /// mined. From a payment it holds both txids of two `completed` ones.
     /// It holds the txids of the refunds not yet decided by the server
     /// (`unsigned`, `unprocessed`, `nosend`, `nonfinal`), none for an action
     /// not yet signed, and, by derivation, of a `failed` refund that was
@@ -554,24 +555,48 @@ fn payment_refund_key(
 /// actions at the same statuses (an action in both the label's listing and
 /// the failed one counts in both: at its status under the label, and as
 /// failed with its txid), or, after three rounds that never hold still,
-/// [`PaymentRefundError::ListActions`]. A storage server that does not
-/// serve the reference's failed-actions label answers
-/// [`PaymentRefundError::ListActions`] to every recovery: the recoveries
-/// need that label. It answers by the statuses:
+/// [`PaymentRefundError::ListActions`]. A refund that changes its status
+/// twice within one round's calls can be missed by that round; no path of
+/// `bsv-wallet-infra-cloudflare` 0.7.11 does that within one round.
 ///
-/// - a `completed` refund: its receipt.
-/// - otherwise a taken one: its receipt, an `unproven` one over a
-///   `sending` one: the one the chain can hold, as every refund of one
-///   output spends that output. When two stand at the best status, or a
-///   `failed` refund with a txid stands beside it,
-///   [`PaymentRefundError::RefundStands`] with every txid: which one the
-///   chain takes is not decided; call again when one is mined.
+/// The recoveries need a storage server that lists every `failed` action
+/// under the reference's failed-actions label and holds a refund it may
+/// still send at a status one of the two listings returns, as
+/// `bsv-wallet-infra-cloudflare` 0.7.11 and later does.
+/// `bsv-wallet-infra-cloudflare` 0.7.10 and earlier answer that label with
+/// their ordinary listing. A recovery that sees an action under it at
+/// another status answers [`PaymentRefundError::ListActions`], but when
+/// every refund under the label is `failed` it cannot tell, and
+/// [`super::recover_refund_by_derivation`] answers `Ok(None)` for a refund the
+/// server failed after it was handed over and may still send. The
+/// reference's storage holds a failed action its wallet's owner asks to
+/// unfail (`listFailedActions` with `unfail`) at the status `unfail`,
+/// which neither listing returns. ON ANY STORAGE SERVER BUT
+/// `bsv-wallet-infra-cloudflare` 0.7.11 OR LATER, A DOOR DOES NOT ISSUE
+/// AGAIN UNDER A NEW DERIVATION ON [`super::recover_refund_by_derivation`]'S
+/// `Ok(None)`: it holds the claim, or refunds from the payment
+/// ([`issue_refund_from_payment`], whose retry spends the same output).
+///
+/// It answers by the statuses:
+///
+/// - a `completed` refund: its receipt (two `completed` ones:
+///   [`PaymentRefundError::RefundStands`]).
+/// - otherwise, when more than one refund of `payment` was handed to the
+///   server (taken: `sending`, `unproven`; or `failed` with a txid),
+///   [`PaymentRefundError::RefundStands`] with every txid: they spend one
+///   output, so at most one is mined, and which one the chain takes is not
+///   decided; call again when one is mined.
+/// - otherwise a single taken refund (`sending`, `unproven`), with no
+///   other handed over beside it: its receipt.
 /// - otherwise, one not yet decided (`unsigned`, `unprocessed`, `nosend`,
 ///   `nonfinal`): [`PaymentRefundError::RefundStands`].
-/// - otherwise `Ok(None)`: no refund of `payment` stands but, perhaps, a
-///   `failed` one. A refund issued again spends the same output as any
+/// - otherwise `Ok(None)`: no refund of `payment` stands but, perhaps, one
+///   `failed` refund. A refund issued again spends the same output as any
 ///   refund the server sends after all, so at most one is mined: issuing
-///   again cannot pay twice.
+///   again cannot pay twice. The failed one may still come back and be the
+///   one mined: after issuing again, the door calls `recover_refund` again
+///   later, and when it answers a receipt whose txid differs from the one
+///   the door handed over, the door hands over that receipt.
 ///
 /// It then reads each unproven ancestor of the answered refund the same
 /// way, until a proven one, and returns the transaction as AtomicBEEF. No
@@ -1538,6 +1563,9 @@ mod tests {
         /// last, or each in turn again when `cycle`).
         moves: Vec<Vec<Value>>,
         cycle: bool,
+        /// The server does not serve the failed-actions label: it answers
+        /// it with the label's ordinary listing.
+        ordinary_failed: bool,
     }
 
     impl Listed {
@@ -1558,7 +1586,13 @@ mod tests {
             };
             let actions: Vec<Value> = held
                 .iter()
-                .filter(|a| served_in(&args, a))
+                .filter(|a| {
+                    if self.ordinary_failed {
+                        a["status"] != "failed"
+                    } else {
+                        served_in(&args, a)
+                    }
+                })
                 .cloned()
                 .collect();
             self.sent.push(args);
@@ -2449,17 +2483,18 @@ mod tests {
             sent: vec![],
             moves: vec![],
             cycle: false,
+            ordinary_failed: false,
             parent_txid: server.payment.txid.clone(),
             parent_raw: server.parent_raw.clone(),
             parent_proof: server.parent_proof.clone(),
         }
     }
 
-    /// Two taken refunds under one label: the recovery returns the one the
-    /// chain can hold (`completed` over `unproven` over `sending`), and
-    /// when two stand at the best status it chooses none.
+    /// Two refunds of one payment handed to the server: a `completed` one
+    /// is answered; with none completed, both stand, whatever their
+    /// statuses (`sending`, `unproven`, or `failed` with a txid).
     #[tokio::test]
-    async fn two_taken_refunds_answer_the_one_the_chain_can_hold_or_none() {
+    async fn two_refunds_of_one_payment_answer_the_completed_one_or_stand() {
         let (older, newer, server, script) = two_refunds_of_one_payment().await;
         let older_txid = signer::compute_txid(&older);
         let newer_txid = signer::compute_txid(&newer);
@@ -2467,14 +2502,6 @@ mod tests {
         let w = wanted(&paid, &script);
 
         for (actions, expected) in [
-            (
-                vec![("sending", newer.clone()), ("unproven", older.clone())],
-                &older_txid,
-            ),
-            (
-                vec![("unproven", newer.clone()), ("sending", older.clone())],
-                &newer_txid,
-            ),
             (
                 vec![("sending", newer.clone()), ("completed", older.clone())],
                 &older_txid,
@@ -2490,11 +2517,15 @@ mod tests {
 
         let mut both = vec![older_txid.clone(), newer_txid.clone()];
         both.sort();
-        for status in ["sending", "unproven", "completed"] {
-            let mut storage = listed(
-                &server,
-                vec![(status, newer.clone()), (status, older.clone())],
-            );
+        for (a, b) in [
+            ("sending", "sending"),
+            ("unproven", "unproven"),
+            ("completed", "completed"),
+            ("unproven", "sending"),
+            ("sending", "unproven"),
+            ("failed", "failed"),
+        ] {
+            let mut storage = listed(&server, vec![(a, newer.clone()), (b, older.clone())]);
             let err = recover_with(&mut storage, &w).await.unwrap_err();
             assert_eq!(err.txid(), None);
             assert!(
@@ -2502,15 +2533,15 @@ mod tests {
                     .contains("which one the chain takes is not decided"),
                 "{err}"
             );
-            assert_eq!(standing(err), both, "{status}");
+            assert_eq!(standing(err), both, "{a} {b}");
         }
     }
 
     /// The same for two refunds from the server's coins that reused one
-    /// derivation: the recovery by that derivation returns the one the
-    /// chain can hold, or none.
+    /// derivation: a `completed` one is answered; with none completed,
+    /// both stand.
     #[tokio::test]
-    async fn two_refunds_under_one_derivation_answer_the_best_or_none() {
+    async fn two_refunds_under_one_derivation_answer_the_completed_one_or_stand() {
         let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
         let client = identity(CLIENT_KEY);
         let prefix = to_base64(&[7u8; 32]);
@@ -2537,28 +2568,23 @@ mod tests {
             sender_identity_key: identity(SERVER_KEY),
         };
         let older_txid = signer::compute_txid(&older);
-        for (actions, expected) in [
-            (
-                vec![("sending", newer.clone()), ("unproven", older.clone())],
-                &older_txid,
-            ),
-            (
-                vec![("sending", newer.clone()), ("completed", older.clone())],
-                &older_txid,
-            ),
-        ] {
-            let mut storage = listed(&server, actions);
-            assert_eq!(&txid_of(recover_with(&mut storage, &w).await), expected);
-        }
         let mut storage = listed(
             &server,
-            vec![("unproven", newer.clone()), ("unproven", older)],
+            vec![("sending", newer.clone()), ("completed", older.clone())],
         );
+        assert_eq!(txid_of(recover_with(&mut storage, &w).await), older_txid);
         let mut both = vec![older_txid, signer::compute_txid(&newer)];
         both.sort();
-        let err = recover_with(&mut storage, &w).await.unwrap_err();
-        assert!(err.to_string().contains("both can be mined"), "{err}");
-        assert_eq!(standing(err), both);
+        for (a, b) in [
+            ("unproven", "unproven"),
+            ("sending", "unproven"),
+            ("unproven", "sending"),
+        ] {
+            let mut storage = listed(&server, vec![(a, newer.clone()), (b, older.clone())]);
+            let err = recover_with(&mut storage, &w).await.unwrap_err();
+            assert!(err.to_string().contains("both can be mined"), "{err}");
+            assert_eq!(standing(err), both, "{a} {b}");
+        }
     }
 
     /// Two refunds from the server's coins under one derivation the door
@@ -2664,18 +2690,18 @@ mod tests {
     }
 
     /// By derivation, two `completed` refunds (a derivation used twice):
-    /// the older is answered.
+    /// the one with the smaller txid is answered, in either listing order.
     #[tokio::test]
-    async fn by_derivation_two_completed_refunds_answer_the_older() {
+    async fn by_derivation_two_completed_refunds_answer_the_smaller_txid() {
         let (older, newer, server, w) = two_refunds_under_one_derivation().await;
-        let mut storage = listed(
-            &server,
-            vec![("completed", newer), ("completed", older.clone())],
-        );
-        assert_eq!(
-            txid_of(recover_with(&mut storage, &w).await),
-            signer::compute_txid(&older)
-        );
+        let smaller = signer::compute_txid(&older).min(signer::compute_txid(&newer));
+        for actions in [
+            vec![("completed", newer.clone()), ("completed", older.clone())],
+            vec![("completed", older.clone()), ("completed", newer.clone())],
+        ] {
+            let mut storage = listed(&server, actions);
+            assert_eq!(txid_of(recover_with(&mut storage, &w).await), smaller);
+        }
     }
 
     /// From a payment, a failed refund with its txid beside an `unproven`
@@ -2869,6 +2895,34 @@ mod tests {
             txid_of(recover_with(&mut storage, &w).await),
             signer::compute_txid(&newer)
         );
+    }
+
+    /// A storage server that answers the failed-actions label with the
+    /// label's ordinary listing lists an action that is not `failed`
+    /// under it: both recoveries answer [`PaymentRefundError::ListActions`],
+    /// never a receipt, never `RefundStands`, never `None`.
+    #[tokio::test]
+    async fn a_server_that_does_not_serve_the_failed_actions_label_answers_list_actions() {
+        let (older, _, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let from_payment = wanted(&paid, &script);
+        let (by_derivation_raw, _, _, by_derivation) = two_refunds_under_one_derivation().await;
+        for status in ["unproven", "completed", "unsigned"] {
+            for (raw, w) in [
+                (&older, &from_payment),
+                (&by_derivation_raw, &by_derivation),
+            ] {
+                let mut storage = listed(&server, vec![(status, raw.clone())]);
+                storage.ordinary_failed = true;
+                let err = recover_with(&mut storage, w).await.unwrap_err();
+                assert!(matches!(err, PaymentRefundError::ListActions(_)), "{err:?}");
+                assert!(
+                    err.to_string()
+                        .contains("does not serve the failed-actions label"),
+                    "{err}"
+                );
+            }
+        }
     }
 
     /// A listing that never holds still answers
