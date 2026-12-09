@@ -92,13 +92,16 @@ struct Taken<'a> {
 /// `bsv-wallet-infra-cloudflare` 0.7.11 or later does, and a caller that
 /// serializes issue and recovery per refund).
 ///
-/// Every action under the label (from a payment, those whose output 0
-/// pays the key, or whose output 0 or its locking script the listing
-/// leaves out or lists as the empty string, and whose transaction spends
-/// the payment when its bytes can be read; by derivation, every one) is
+/// Actions that carry one txid are one refund, at the most advanced
+/// status any of them shows ([`one_per_txid`]). This refund's actions
+/// (from a payment, those whose output 0 pays the key, or whose output 0
+/// or its locking script the listing leaves out or lists as the empty
+/// string, and whose transaction spends the payment when its bytes can be
+/// read: from a payment an action whose listed output 0 pays another key
+/// is not counted at any status; by derivation, every one) are each
 /// TAKEN (`sending`, `unproven`, `completed`, with a txid and output 0
-/// paying the key), MAY COME BACK (`failed` with a txid, whatever its
-/// outputs: it was handed to the server, which may send it after all),
+/// paying the key), MAY COME BACK (`failed` with a txid, whatever else it
+/// lists: it was handed to the server, which may send it after all),
 /// UNDECIDED (any other status, a taken one with no txid, output 0 not
 /// listed, or by derivation output 0 paying another key: the label is the
 /// derivation's alone, so that is a refund under it to another client
@@ -118,13 +121,13 @@ struct Taken<'a> {
 /// [`PaymentRefundError::RefundStands`] with its txid.
 ///
 /// The listing is read until it holds still ([`still_listing`]); an
-/// action listed both under the label and as failed is counted in both:
-/// at its status under the label, and as one that may come back.
+/// action listed both under the label and as failed is one refund, at its
+/// status under the label.
 pub(super) async fn recover_with<S: RecoverStorage>(
     storage: &mut S,
     wanted: &Wanted<'_>,
 ) -> Result<Option<RefundInfo>, PaymentRefundError> {
-    let listed = still_listing(storage, &wanted.label).await?;
+    let listed = one_per_txid(still_listing(storage, &wanted.label).await?);
 
     let mut taken: Vec<Taken<'_>> = Vec::new();
     let mut may_come_back: Vec<&str> = Vec::new();
@@ -239,7 +242,7 @@ pub(super) async fn recover_with<S: RecoverStorage>(
 /// the third list the same (txid, status) of each action, and the second
 /// and the fourth do (as multisets; actions with no txid by count and
 /// status); at most [`ROUNDS`] rounds. Then the first listing and the
-/// second, an action in both kept in both. A listing that never holds
+/// second, an action in both listed in both. A listing that never holds
 /// still is [`PaymentRefundError::ListActions`], and so is an action a
 /// failed listing lists at another status than `failed`: the storage
 /// server does not serve the failed-actions label.
@@ -286,13 +289,18 @@ async fn failed_list<S: RecoverStorage>(
 /// Every action a listing lists, page by page: `args` with `limit`
 /// [`PAGE`] and `offset` from 0, until the pages hold the server's
 /// `totalActions` or a page comes back short. A listing of more than
-/// [`MOST_ACTIONS`] actions is [`PaymentRefundError::ListActions`].
+/// [`MOST_ACTIONS`] actions is [`PaymentRefundError::ListActions`], and so
+/// is one whose paging cannot be trusted: a page whose (txid, status) of
+/// each action, in order, is an earlier page's, with a txid among them
+/// (the server does not page), more actions read than `totalActions`, or
+/// a short page before that count. A txid listed more than once is not by
+/// itself a fault: actions of one txid are one refund.
 pub(super) async fn list<S: RecoverStorage>(
     storage: &mut S,
     args: &Value,
 ) -> Result<Vec<Value>, PaymentRefundError> {
     let mut actions: Vec<Value> = Vec::new();
-    let mut txids: Vec<String> = Vec::new();
+    let mut pages: Vec<Vec<(String, String)>> = Vec::new();
     let untrusted = |why: &str| {
         PaymentRefundError::ListActions(format!(
             "the storage server's paging cannot be trusted: {why}"
@@ -311,16 +319,20 @@ pub(super) async fn list<S: RecoverStorage>(
         };
         let total = answer.get("totalActions").and_then(Value::as_u64);
         let short = page.len() < PAGE;
-        for action in page {
-            let txid = action.get("txid").and_then(Value::as_str).unwrap_or("");
-            if !txid.is_empty() {
-                let txid = txid.to_ascii_lowercase();
-                if txids.contains(&txid) {
-                    return Err(untrusted(&format!("the action {txid} is listed twice")));
-                }
-                txids.push(txid);
-            }
+        let seen: Vec<(String, String)> = page
+            .iter()
+            .map(|a| {
+                let field = |name: &str| a.get(name).and_then(Value::as_str).unwrap_or("");
+                (
+                    field("txid").to_ascii_lowercase(),
+                    field("status").to_string(),
+                )
+            })
+            .collect();
+        if seen.iter().any(|(txid, _)| !txid.is_empty()) && pages.contains(&seen) {
+            return Err(untrusted("a page of the listing repeats an earlier page"));
         }
+        pages.push(seen);
         actions.extend(page.iter().cloned());
         if actions.len() > MOST_ACTIONS || total.is_some_and(|t| t > MOST_ACTIONS as u64) {
             return Err(PaymentRefundError::ListActions(
@@ -346,6 +358,46 @@ pub(super) async fn list<S: RecoverStorage>(
         if short {
             return Ok(actions);
         }
+    }
+}
+
+/// The listed actions with one action per non-empty txid (compared as
+/// lowercase text): actions of one txid are one refund, at the most
+/// advanced status any of them shows ([`advance`]). Actions with no txid
+/// are kept each.
+fn one_per_txid(listed: Vec<Value>) -> Vec<Value> {
+    let txid = |a: &Value| {
+        a.get("txid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let status = |a: &Value| advance(a.get("status").and_then(Value::as_str).unwrap_or(""));
+    let mut out: Vec<Value> = Vec::new();
+    for action in listed {
+        let id = txid(&action);
+        if !id.is_empty() {
+            if let Some(kept) = out.iter_mut().find(|a| txid(a) == id) {
+                if status(&action) > status(kept) {
+                    *kept = action;
+                }
+                continue;
+            }
+        }
+        out.push(action);
+    }
+    out
+}
+
+/// How far a listed status has advanced: `completed` over `unproven` over
+/// `sending` over any other status over `failed`.
+pub(super) fn advance(status: &str) -> u8 {
+    match status {
+        "completed" => 4,
+        "unproven" => 3,
+        "sending" => 2,
+        "failed" => 0,
+        _ => 1,
     }
 }
 

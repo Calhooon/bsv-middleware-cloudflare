@@ -202,9 +202,10 @@ pub enum PaymentRefundError {
     },
     /// The `listActions` call failed, its answer had no `actions` list, the
     /// label lists more than 1,000 actions, the listing's paging cannot be
-    /// trusted (it lists one txid twice, reads more actions than the
-    /// server's `totalActions`, or comes back short before that count), or
-    /// the listing did not hold still. Nothing is known: issue nothing,
+    /// trusted (a page of the listing repeats an earlier page, it reads
+    /// more actions than the server's `totalActions`, or it comes back
+    /// short before that count), the listing did not hold still, or the
+    /// server does not serve the failed-actions label. Nothing is known: issue nothing,
     /// call again later.
     ListActions(String),
     /// The storage server refused the refund under `namedInputsOnly`: the
@@ -508,16 +509,18 @@ fn receipt(
 /// read from its `listActions` under the refund's label.
 ///
 /// The answer is the [`RefundStatus`] of the action whose txid is
-/// `refund_txid`; [`RefundStatus::Missing`] when there is none. No answer is
-/// final.
+/// `refund_txid` (of several actions with that txid, the most advanced
+/// status any of them shows: `completed` or `unproven` over `sending` over
+/// any other status over `failed`); [`RefundStatus::Missing`] when there
+/// is none. No answer is final.
 ///
 /// Each call makes calls to the storage server (`makeAvailable`,
 /// `findOrInsertUser`, and one `listActions` a page of 100 actions, every
 /// page read), and answers [`PaymentRefundError::ListActions`] when a call
 /// fails, when more than 1,000 actions are under the label, or when the
-/// listing's paging cannot be trusted (it lists one txid twice, reads more
-/// actions than the server's `totalActions`, or comes back short before
-/// that count). The server reads through the
+/// listing's paging cannot be trusted (a page of the listing repeats an
+/// earlier page, it reads more actions than the server's `totalActions`,
+/// or it comes back short before that count). The server reads through the
 /// wallet's live actions to answer `listActions`, so a call costs in
 /// proportion to the wallet's history. Read it when a refund's state is
 /// needed, not on a schedule.
@@ -602,27 +605,32 @@ fn payment_refund_key(
 /// (the label alone, beside the reference's failed-actions label, alone
 /// again, and beside it again), and counts only when the first and third
 /// list the same actions at the same statuses and the second and fourth
-/// do (an action in both the label's listing and the failed one counts in
-/// both: at its status under the label, and as failed with its txid);
-/// after three rounds that never count,
+/// do; after three rounds that never count,
 /// [`PaymentRefundError::ListActions`]. A round can still miss an action
 /// whose status changes and changes back between its listings. Each
 /// listing reads every page (100 actions a page, by offset, until the
 /// server's `totalActions` is reached or a page comes back short); more
 /// than 1,000 actions under the label is
 /// [`PaymentRefundError::ListActions`], and so is a listing whose paging
-/// cannot be trusted: one that lists a txid twice, reads more actions than
-/// the server's `totalActions`, or comes back short before that count. An
-/// action the failed-actions listing returns at a status other than
-/// `failed` is [`PaymentRefundError::ListActions`]: the server does not
-/// serve that label.
+/// cannot be trusted: one with a page that repeats an earlier page (each
+/// action's txid and status, in order, with a txid among them), one that
+/// reads more actions than the server's `totalActions`, or one that comes
+/// back short before that count. An action the failed-actions listing
+/// returns at a status other than `failed` is
+/// [`PaymentRefundError::ListActions`]: the server does not serve that
+/// label.
 ///
-/// An action under the label whose output 0 pays another key is not this
-/// refund and is not kept: a refund issued again spends the same output,
-/// so at most one of them is mined.
+/// Actions that carry one txid, in one listing or both, are one refund,
+/// at the most advanced status any of them shows (`completed` over
+/// `unproven` over `sending` over any other status over `failed`): a txid
+/// listed more than once is not by itself a fault.
+///
+/// An action under the label whose listed output 0 pays another key is
+/// not this refund and is NOT COUNTED AT ANY STATUS: a refund issued again
+/// spends the same output, so at most one of them is mined.
 ///
 /// Each action kept is taken (`sending`, `unproven`, `completed`, with a
-/// txid), `failed` with a txid (whatever its outputs), not yet decided
+/// txid), `failed` with a txid (whatever else it lists), not yet decided
 /// (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, any other status, a
 /// taken one with no txid, or one not `failed` whose output 0, or its
 /// locking script, the listing leaves out or lists as the empty string),
@@ -1193,17 +1201,24 @@ fn list_actions_args(payment: &PaymentOutpoint) -> Value {
     })
 }
 
-/// The status of the action `refund_txid` in a `listActions` answer.
+/// The status of the action `refund_txid` in a `listActions` answer: of
+/// several actions with that txid, the most advanced status any of them
+/// shows.
 fn status_from_list(result: &Value, refund_txid: &str) -> Result<RefundStatus, PaymentRefundError> {
     let actions = result
         .get("actions")
         .and_then(|v| v.as_array())
         .ok_or_else(|| PaymentRefundError::ListActions("no actions list".into()))?;
-    let action = actions.iter().find(|a| {
-        a.get("txid")
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| t.eq_ignore_ascii_case(refund_txid))
-    });
+    let action = actions
+        .iter()
+        .filter(|a| {
+            a.get("txid")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.eq_ignore_ascii_case(refund_txid))
+        })
+        .max_by_key(|a| {
+            super::recover::advance(a.get("status").and_then(|v| v.as_str()).unwrap_or(""))
+        });
     Ok(match action {
         None => RefundStatus::Missing,
         Some(a) => match a.get("status").and_then(|v| v.as_str()) {
@@ -2933,10 +2948,10 @@ mod tests {
     }
 
     /// An action listed both under the label and as failed in one picture
-    /// that holds still is taken and may come back: it stands, unless a
-    /// `completed` one decides.
+    /// that holds still is one refund, at its most advanced status: taken
+    /// alone, its receipt; beside a `completed` one, the completed one.
     #[tokio::test]
-    async fn an_action_in_both_listings_stands() {
+    async fn an_action_in_both_listings_is_one_refund() {
         let (older, newer, server, script) = two_refunds_of_one_payment().await;
         let txid = signer::compute_txid(&older);
         let paid = server.payment.clone();
@@ -2947,8 +2962,7 @@ mod tests {
             vec![at(&older, "sending"), at(&older, "failed")],
         );
         storage.cycle = true;
-        let err = recover_with(&mut storage, &w).await.unwrap_err();
-        assert_eq!(standing(err), vec![txid.clone()]);
+        assert_eq!(txid_of(recover_with(&mut storage, &w).await), txid);
         assert_eq!(storage.sent.len(), 4);
 
         let mut completed = at(&newer, "completed");
@@ -4249,8 +4263,8 @@ mod tests {
         }
     }
 
-    /// A `failed` action is classed by its txid alone, whatever its
-    /// outputs: with a txid and no outputs listed, from a payment alone it
+    /// Among the actions that are this refund's, a `failed` action is
+    /// classed by its txid alone: with a txid and no outputs listed, from a payment alone it
     /// answers `None`, beside an `unproven` one both stand; by derivation
     /// alone it stands.
     #[tokio::test]
@@ -4279,5 +4293,197 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(standing(err), vec![signer::compute_txid(&d_older)]);
+    }
+
+    // ---- one txid is one refund; a page that repeats an earlier page ----
+
+    /// The same full refund issued twice against one server, at `first`
+    /// and then `second`: its transaction, the server, the rule's locking
+    /// script, and the second issue's answer. A full refund has no change
+    /// output and its signature is deterministic, so both issues give one
+    /// txid.
+    async fn one_full_refund_issued_twice(
+        first: Answer,
+        second: Answer,
+    ) -> (
+        Vec<u8>,
+        FakeServer,
+        String,
+        Result<RefundInfo, PaymentRefundError>,
+    ) {
+        let mut server = server_with_payment(1_000, first);
+        let (_, script) = issue(&mut server, 977).await;
+        let raw = server.processed_raw.clone().unwrap();
+        server.answer = second;
+        let (again, _) = issue(&mut server, 977).await;
+        assert_eq!(server.processed_raw.as_deref(), Some(raw.as_slice()));
+        (raw, server, script, again)
+    }
+
+    /// Two `failed` rows of one txid are one failed refund: from a
+    /// payment, alone, `None`, and the refund issued again is served and
+    /// its receipt answered; by derivation it stands.
+    #[tokio::test]
+    async fn two_failed_rows_of_one_txid_are_one_failed_refund() {
+        let (raw, mut server, script, _) =
+            one_full_refund_issued_twice(Answer::Failed, Answer::Failed).await;
+        let txid = signer::compute_txid(&raw);
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let twice = vec![("failed", raw.clone()), ("failed", raw.clone())];
+        let mut storage = listed(&server, twice.clone());
+        let found = recover_with(&mut storage, &w).await;
+        assert!(
+            matches!(found, Ok(None)),
+            "{:?}",
+            found.map(|r| r.map(|r| r.txid))
+        );
+
+        server.answer = Answer::Sending;
+        let third = issue(&mut server, 977).await.0.unwrap();
+        assert_eq!(third.txid, txid);
+        let mut thrice = vec![("sending", raw.clone())];
+        thrice.extend(twice);
+        let mut storage = listed(&server, thrice);
+        same_receipt(
+            &recover_with(&mut storage, &w).await.unwrap().unwrap(),
+            &third,
+        );
+
+        let (d_raw, _, _, by_derivation) = two_refunds_under_one_derivation().await;
+        let mut storage = listed(
+            &server,
+            vec![("failed", d_raw.clone()), ("failed", d_raw.clone())],
+        );
+        let err = recover_with(&mut storage, &by_derivation)
+            .await
+            .unwrap_err();
+        assert_eq!(standing(err), vec![signer::compute_txid(&d_raw)]);
+    }
+
+    /// Two `completed` rows of one txid are one completed refund: its
+    /// receipt, on both paths, and [`refund_status`] reads it `Taken` (a
+    /// txid's most advanced status, in either order). From a payment, two
+    /// `completed` refunds of different txids stand.
+    #[tokio::test]
+    async fn two_completed_rows_of_one_txid_are_one_completed_refund() {
+        let (raw, server, script, second) =
+            one_full_refund_issued_twice(Answer::Failed, Answer::Dropped).await;
+        let txid = signer::compute_txid(&raw);
+        assert_eq!(second.unwrap_err().txid(), Some(txid.as_str()));
+        let mut undisturbed = server_with_payment(1_000, Answer::Sending);
+        let ok = issue(&mut undisturbed, 977).await.0.unwrap();
+        assert_eq!(ok.txid, txid);
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let mut storage = listed(
+            &server,
+            vec![("completed", raw.clone()), ("completed", raw.clone())],
+        );
+        same_receipt(&recover_with(&mut storage, &w).await.unwrap().unwrap(), &ok);
+
+        for rows in [
+            ["completed", "completed"],
+            ["sending", "completed"],
+            ["completed", "sending"],
+        ] {
+            let mut storage = listed(&server, rows.iter().map(|s| (*s, raw.clone())).collect());
+            assert_eq!(
+                status_with(&mut storage, &paid, &txid).await.unwrap(),
+                RefundStatus::Taken,
+                "{rows:?}"
+            );
+        }
+
+        let (d_raw, _, _, by_derivation) = two_refunds_under_one_derivation().await;
+        let mut storage = listed(
+            &server,
+            vec![("completed", d_raw.clone()), ("completed", d_raw.clone())],
+        );
+        assert_eq!(
+            txid_of(recover_with(&mut storage, &by_derivation).await),
+            signer::compute_txid(&d_raw)
+        );
+
+        let (older, newer, _, _) = two_refunds_of_one_payment().await;
+        let mut storage = listed(
+            &server,
+            vec![
+                ("completed", newer.clone()),
+                ("completed", older.clone()),
+                ("completed", older.clone()),
+            ],
+        );
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert_eq!(standing(err), sorted_txids(&[&older, &newer]));
+    }
+
+    /// A `failed` row beside a `sending` row of one txid is one taken
+    /// refund, alone: its receipt, in either listing.
+    #[tokio::test]
+    async fn a_failed_row_beside_a_sending_row_of_one_txid_is_one_taken_refund() {
+        let (raw, server, script, second) =
+            one_full_refund_issued_twice(Answer::Failed, Answer::Sending).await;
+        let second = second.unwrap();
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        for rows in [
+            vec![("sending", raw.clone()), ("failed", raw.clone())],
+            vec![("failed", raw.clone()), ("sending", raw.clone())],
+        ] {
+            let mut storage = listed(&server, rows);
+            same_receipt(
+                &recover_with(&mut storage, &w).await.unwrap().unwrap(),
+                &second,
+            );
+        }
+    }
+
+    /// A txid that repeats is not by itself a fault of the listing: on one
+    /// page or on two, the listing is read and the refund found.
+    #[tokio::test]
+    async fn a_txid_that_repeats_is_an_ordinary_listing() {
+        let (older, _, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        for repeated_after in [1, 100] {
+            let mut storage = listed(&server, vec![]);
+            for i in 0..repeated_after {
+                storage = storage.with(another_action(i + 1));
+            }
+            storage = storage
+                .with(another_action(1))
+                .with(listed_action(&older, "unproven"));
+            storage.raws.push(older.clone());
+            assert_eq!(
+                txid_of(recover_with(&mut storage, &w).await),
+                signer::compute_txid(&older),
+                "{repeated_after}"
+            );
+        }
+    }
+
+    /// A page whose (txid, status) of each action, in order, is an
+    /// earlier page's, with a txid among them, is
+    /// [`PaymentRefundError::ListActions`]: the server does not page.
+    #[tokio::test]
+    async fn a_page_that_repeats_an_earlier_page_is_list_actions() {
+        let (older, _, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let mut inner = listed(&server, vec![]);
+        for i in 0..149 {
+            inner = inner.with(another_action(i + 1));
+        }
+        inner = inner.with(listed_action(&older, "unproven"));
+        inner.raws.push(older.clone());
+        let mut storage = OffsetBlind { inner };
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert!(matches!(err, PaymentRefundError::ListActions(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("a page of the listing repeats an earlier page"),
+            "{err}"
+        );
     }
 }
