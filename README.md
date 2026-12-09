@@ -427,8 +427,8 @@ output. The prefix is therefore not a nonce. Known answers:
 - `refund::recover_refund(server_key, client_identity_key, &payment, storage_url)`: after
   `PaymentRefundError::ProcessAction`, after `PaymentRefundError::SendFailed`, and on a restart with a refund whose
   outcome is unknown. It lists every action under the refund's label (`refund <txid>.<vout>`), the failed ones too
-  (the label alone, then beside the reference's failed-actions label), keeps those whose output 0 pays the rule's key
-  and whose transaction, when its bytes can be read, spends the payment, and answers by their statuses: a `completed`
+  (the label alone, beside the reference's failed-actions label, and alone again), keeps those whose output 0 pays
+  the rule's key and whose transaction, when its bytes can be read, spends the payment, and answers by their statuses: a `completed`
   refund; otherwise the taken one the chain can hold, `unproven` over `sending`; `RefundStands` with every txid when
   two stand at the best status or a `failed` refund with a txid stands beside the taken one (which one the chain takes
   is not decided: call again when one is mined); with none taken, `RefundStands` for one not yet decided (`unsigned`,
@@ -437,6 +437,12 @@ output. The prefix is therefore not a nonce. Known answers:
   cannot pay twice. The receipt is the same refund `Ok` returns (txid, derivation, amount, sender); its AtomicBEEF may
   differ from `Ok`'s bytes (once the refund is mined it carries the refund's own proof). A receipt recovered from a
   `sending` or `unproven` refund can still end failed, as `Ok`'s can.
+- Both recoveries read the listing until it holds still: a round is those three `listActions` calls, and a recovery
+  answers from a round whose first and third calls list the same actions at the same statuses (an action in both the
+  label's listing and the failed one counts in both: at its status under the label, and as failed with its txid), or,
+  after three rounds that never hold still, `PaymentRefundError::ListActions` (issue nothing, call again later). A
+  storage server that does not serve the reference's failed-actions label answers `ListActions` to every recovery: the
+  recoveries need that label.
 - `refund::issue_refund_with_derivation(..., derivation_prefix, derivation_suffix)`: the older path (a refund from the
   server's own coins) under a derivation the door chose and SAVED BEFORE THE CALL (two standard base64 strings of 1 to
   64 bytes each); `refund::recover_refund_by_derivation` rebuilds its receipt from that derivation. It lists every

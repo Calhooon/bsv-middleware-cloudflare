@@ -28,8 +28,8 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   locking script; only one can be mined.
 - `refund::recover_refund(server_key, client_identity_key, &PaymentOutpoint, storage_url) -> Result<Option<RefundInfo>,
   PaymentRefundError>`: lists every action under the refund's label with its outputs, the failed ones too (the label
-  alone, then beside the reference's failed-actions label), keeps those whose output 0 pays the rule's key and whose
-  transaction, when `getBeefForTxid` serves it, spends the payment, and returns the same refund `Ok` returns (txid,
+  alone, beside the reference's failed-actions label, and alone again), keeps those whose output 0 pays the rule's
+  key and whose transaction, when `getBeefForTxid` serves it, spends the payment, and returns the same refund `Ok` returns (txid,
   derivation, amount, sender; its unproven ancestors read the same way, down to proven ones). Its AtomicBEEF may differ
   from `Ok`'s bytes: once the refund is mined it carries the refund's own proof. It answers a `completed` refund;
   otherwise the taken one the chain can hold, `unproven` over `sending`, or `RefundStands` with every txid when two
@@ -37,6 +37,12 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   not yet decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`). `Ok(None)` otherwise: a refund issued again spends
   the same output as any refund the server sends after all, so issuing again cannot pay twice. A receipt recovered from
   a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
+- Both recoveries read the listing until it holds still: a round is three `listActions` calls (the label alone, beside
+  the reference's failed-actions label, and alone again), and a recovery answers from a round whose first and third
+  calls list the same actions at the same statuses (an action in both the label's listing and the failed one counts in
+  both: at its status under the label, and as failed with its txid), or, after three rounds that never hold still,
+  `PaymentRefundError::ListActions`. A storage server that does not serve the reference's failed-actions label answers
+  `ListActions` to every recovery: the recoveries need that label.
 - New variant `PaymentRefundError::RefundStands { txids: Vec<String>, debug: String }`, answered by `recover_refund`
   and `recover_refund_by_derivation` alone. IT FOLLOWS A SEND: THE REFUND STANDS ON THE SERVER AND ITS RECEIPT CANNOT BE
   ASSEMBLED NOW. A DOOR MUST NOT ISSUE ANOTHER REFUND ON IT: it calls the recovery again later. It is the answer when a

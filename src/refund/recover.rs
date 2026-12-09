@@ -21,6 +21,10 @@ const MAX_TRANSACTIONS: usize = 64;
 /// a broadcaster, a `sending` one not yet.
 const TAKEN: [&str; 3] = ["sending", "unproven", "completed"];
 
+/// The most rounds of three `listActions` calls a recovery reads before
+/// it answers that the listing does not hold still.
+const ROUNDS: usize = 3;
+
 /// The rank of `completed` in [`TAKEN`].
 const COMPLETED: usize = 2;
 
@@ -51,9 +55,10 @@ pub(super) struct Wanted<'a> {
     pub(super) sender_identity_key: String,
 }
 
-/// The two `listActions` calls of a recovery, with the outputs and their
-/// locking scripts: the label alone (every action but a failed one), and
-/// the label beside [`FAILED_ACTIONS_LABEL_ID`] (the failed ones).
+/// The two `listActions` requests of a recovery, with the outputs and
+/// their locking scripts: the label alone (every action but a failed one),
+/// and the label beside [`FAILED_ACTIONS_LABEL_ID`] (the failed ones). A
+/// round sends the first, the second, and the first again.
 pub(super) fn list_args(label: &str) -> [Value; 2] {
     let each = |labels: Value| {
         json!({
@@ -98,42 +103,21 @@ struct Taken<'a> {
 /// payment it does not, as a refund issued again spends the same output.
 /// A refund answered whose receipt cannot be assembled now is
 /// [`PaymentRefundError::RefundStands`] with its txid.
+///
+/// The listing is read until it holds still ([`still_listing`]); an
+/// action listed both under the label and as failed is counted in both:
+/// at its status under the label, and as one that may come back.
 pub(super) async fn recover_with<S: RecoverStorage>(
     storage: &mut S,
     wanted: &Wanted<'_>,
 ) -> Result<Option<RefundInfo>, PaymentRefundError> {
-    let mut listed = Vec::new();
-    for args in list_args(&wanted.label) {
-        let list = storage
-            .list_actions(args)
-            .await
-            .map_err(PaymentRefundError::ListActions)?;
-        let actions = list
-            .get("actions")
-            .and_then(Value::as_array)
-            .ok_or_else(|| PaymentRefundError::ListActions("no actions list".into()))?;
-        listed.extend(actions.iter().cloned());
-    }
-    // A txid listed by both calls (its status moved between them) is read
-    // as the later call lists it.
-    let listed: Vec<&Value> = listed
-        .iter()
-        .enumerate()
-        .filter(|(i, action)| {
-            txid_of(action).is_none_or(|txid| {
-                !listed[i + 1..]
-                    .iter()
-                    .any(|later| txid_of(later) == Some(txid))
-            })
-        })
-        .map(|(_, action)| action)
-        .collect();
+    let listed = still_listing(storage, &wanted.label).await?;
 
     let mut taken: Vec<Taken<'_>> = Vec::new();
     let mut may_come_back: Vec<&str> = Vec::new();
     let mut undecided: Vec<&str> = Vec::new();
     let mut undecided_count = 0;
-    for action in listed {
+    for action in &listed {
         let Some(satoshis) = pays_key(action, wanted.locking_script) else {
             continue;
         };
@@ -216,6 +200,60 @@ pub(super) async fn recover_with<S: RecoverStorage>(
         satoshis,
         txid: txid.to_ascii_lowercase(),
     }))
+}
+
+/// The actions under `label` as one picture that holds still: the label's
+/// listing, the failed listing, and the label's listing again, read in
+/// rounds until the first and the third list the same (txid, status) of
+/// each action, at most [`ROUNDS`] rounds; then the first listing and the
+/// failed one, an action in both kept in both. A listing that never holds
+/// still is [`PaymentRefundError::ListActions`].
+async fn still_listing<S: RecoverStorage>(
+    storage: &mut S,
+    label: &str,
+) -> Result<Vec<Value>, PaymentRefundError> {
+    let [under_label, failed] = list_args(label);
+    for _ in 0..ROUNDS {
+        let first = list(storage, under_label.clone()).await?;
+        let failed = list(storage, failed.clone()).await?;
+        let third = list(storage, under_label.clone()).await?;
+        if picture(&first) == picture(&third) {
+            let mut listed = first;
+            listed.extend(failed);
+            return Ok(listed);
+        }
+    }
+    Err(PaymentRefundError::ListActions(format!(
+        "the listing under the label changed while it was read, {ROUNDS} times: call again"
+    )))
+}
+
+/// The actions one `listActions` call lists.
+async fn list<S: RecoverStorage>(
+    storage: &mut S,
+    args: Value,
+) -> Result<Vec<Value>, PaymentRefundError> {
+    let list = storage
+        .list_actions(args)
+        .await
+        .map_err(PaymentRefundError::ListActions)?;
+    match list.get("actions") {
+        Some(Value::Array(actions)) => Ok(actions.clone()),
+        _ => Err(PaymentRefundError::ListActions("no actions list".into())),
+    }
+}
+
+/// The (txid, status) of each listed action, as a set.
+fn picture(actions: &[Value]) -> std::collections::BTreeSet<(&str, &str)> {
+    actions
+        .iter()
+        .map(|a| {
+            (
+                a.get("txid").and_then(Value::as_str).unwrap_or(""),
+                a.get("status").and_then(Value::as_str).unwrap_or(""),
+            )
+        })
+        .collect()
 }
 
 /// [`PaymentRefundError::RefundStands`] for several refunds that stand:

@@ -277,7 +277,19 @@ pub async fn issue_refund_with_derivation(
 /// with a refund whose outcome it does not know. It lists every action
 /// under the derivation's label, the failed ones too, keeps those whose
 /// output 0 pays the client's key under that derivation, and answers by
-/// their statuses:
+/// their statuses.
+///
+/// It reads the listing until it holds still: a round is three
+/// `listActions` calls (the label alone, beside the reference's
+/// failed-actions label, and alone again), and it answers from a round
+/// whose first and third calls list the same actions at the same statuses
+/// (an action in both the label's listing and the failed one counts in
+/// both: at its status under the label, and as failed with its txid), or,
+/// after three rounds that never hold still,
+/// [`PaymentRefundError::ListActions`]. A storage server that does not
+/// serve the reference's failed-actions label answers
+/// [`PaymentRefundError::ListActions`] to every recovery: the recoveries
+/// need that label. The statuses answer:
 ///
 /// - a `completed` refund: its receipt. Two `completed` refunds come only
 ///   from one derivation used twice: the older is answered. A derivation

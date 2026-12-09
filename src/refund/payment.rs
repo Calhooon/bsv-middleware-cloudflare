@@ -542,12 +542,22 @@ fn payment_refund_key(
 ///
 /// It lists every action labelled [`PaymentOutpoint::refund_label`], the
 /// failed ones too (`listActions`, outputs and their locking scripts
-/// included: the label alone, then beside the reference's failed-actions
-/// label), and keeps those whose output 0 pays the client's key under the
-/// rule's derivation and whose transaction, when its bytes can be read by
+/// included: the label alone, beside the reference's failed-actions label,
+/// and alone again), and keeps those whose output 0 pays the client's key
+/// under the rule's derivation and whose transaction, when its bytes can be read by
 /// `getBeefForTxid`, spends `payment`. A taken refund (`sending`,
 /// `unproven`, `completed`) must be served, with its txid the listed one
-/// and its output 0 the listed output. It answers by their statuses:
+/// and its output 0 the listed output.
+///
+/// It reads the listing until it holds still: a round is the three calls,
+/// and it answers from a round whose first and third calls list the same
+/// actions at the same statuses (an action in both the label's listing and
+/// the failed one counts in both: at its status under the label, and as
+/// failed with its txid), or, after three rounds that never hold still,
+/// [`PaymentRefundError::ListActions`]. A storage server that does not
+/// serve the reference's failed-actions label answers
+/// [`PaymentRefundError::ListActions`] to every recovery: the recoveries
+/// need that label. It answers by the statuses:
 ///
 /// - a `completed` refund: its receipt.
 /// - otherwise a taken one: its receipt, an `unproven` one over a
@@ -1523,6 +1533,11 @@ mod tests {
         parent_proof: Option<String>,
         /// The `listActions` arguments, as sent.
         sent: Vec<Value>,
+        /// When not empty, what the server holds at each `listActions`
+        /// call in turn, in place of `actions` (the last held after the
+        /// last, or each in turn again when `cycle`).
+        moves: Vec<Vec<Value>>,
+        cycle: bool,
     }
 
     impl Listed {
@@ -1535,8 +1550,13 @@ mod tests {
 
     impl RecoverStorage for Listed {
         async fn list_actions(&mut self, args: Value) -> Result<Value, String> {
-            let actions: Vec<Value> = self
-                .actions
+            let n = self.sent.len();
+            let held = match self.moves.len() {
+                0 => &self.actions,
+                len if self.cycle => &self.moves[n % len],
+                len => &self.moves[n.min(len - 1)],
+            };
+            let actions: Vec<Value> = held
                 .iter()
                 .filter(|a| served_in(&args, a))
                 .cloned()
@@ -2243,6 +2263,7 @@ mod tests {
                 vec![
                     "listActions".to_string(),
                     "listActions".to_string(),
+                    "listActions".to_string(),
                     format!("getBeefForTxid {}", ok.txid),
                     format!("getBeefForTxid {}", server.payment.txid),
                 ]
@@ -2258,9 +2279,10 @@ mod tests {
         }
     }
 
-    /// The recovery lists the refund's label twice, with the outputs and
-    /// their locking scripts: alone (every action but a failed one) and
-    /// beside the failed-actions label (the failed ones).
+    /// The recovery lists the refund's label three times, with the outputs
+    /// and their locking scripts: alone (every action but a failed one),
+    /// beside the failed-actions label (the failed ones), and alone again;
+    /// a listing that holds still costs exactly these three calls.
     #[tokio::test]
     async fn the_recovery_lists_every_action_under_the_label() {
         let server = server_with_payment(1_000, Answer::Sending);
@@ -2278,6 +2300,7 @@ mod tests {
             vec![
                 each(json!([p.refund_label()])),
                 each(json!([FAILED_ACTIONS_LABEL_ID, p.refund_label()])),
+                each(json!([p.refund_label()])),
             ]
         );
     }
@@ -2341,7 +2364,10 @@ mod tests {
         let paid = none.payment.clone();
         let w = wanted(&paid, &script);
         assert!(recover_with(&mut none, &w).await.unwrap().is_none());
-        assert_eq!(none.calls, vec!["listActions", "listActions"]);
+        assert_eq!(
+            none.calls,
+            vec!["listActions", "listActions", "listActions"]
+        );
     }
 
     /// A transaction that does not spend the payment output is not its
@@ -2421,6 +2447,8 @@ mod tests {
                 .collect(),
             raws: actions.into_iter().map(|(_, raw)| raw).collect(),
             sent: vec![],
+            moves: vec![],
+            cycle: false,
             parent_txid: server.payment.txid.clone(),
             parent_raw: server.parent_raw.clone(),
             parent_proof: server.parent_proof.clone(),
@@ -2724,6 +2752,148 @@ mod tests {
         storage.raws.push(older);
         let err = recover_with(&mut storage, &w).await.unwrap_err();
         assert_eq!(standing(err), vec![txid]);
+    }
+
+    /// `storage` holding `moves` at its `listActions` calls in turn.
+    fn moving(mut storage: Listed, moves: Vec<Vec<Value>>) -> Listed {
+        storage.moves = moves;
+        storage
+    }
+
+    /// An action that changes its status while the recovery lists the
+    /// label: the recovery reads the listing again until the label's
+    /// listing is the same before and after the failed-actions listing,
+    /// and answers from that picture, never `None` from a moving one.
+    #[tokio::test]
+    async fn a_listing_that_moves_is_read_again() {
+        let (older, _, server, script) = two_refunds_of_one_payment().await;
+        let txid = signer::compute_txid(&older);
+        let paid = server.payment.clone();
+        let from_payment = wanted(&paid, &script);
+        let (by_derivation_raw, _, _, by_derivation) = two_refunds_under_one_derivation().await;
+        let by_derivation_txid = signer::compute_txid(&by_derivation_raw);
+        let at = |raw: &[u8], status: &str| vec![listed_action(raw, status)];
+
+        // failed, then taken, between the first and the second call.
+        for (raw, w, txid) in [
+            (&older, &from_payment, &txid),
+            (&by_derivation_raw, &by_derivation, &by_derivation_txid),
+        ] {
+            let mut storage = moving(
+                listed(&server, vec![("sending", raw.clone())]),
+                vec![at(raw, "failed"), at(raw, "sending")],
+            );
+            assert_eq!(&txid_of(recover_with(&mut storage, w).await), txid);
+            assert_eq!(storage.sent.len(), 6);
+        }
+
+        // taken, then failed, between the first and the second call.
+        let mut storage = moving(
+            listed(&server, vec![("failed", by_derivation_raw.clone())]),
+            vec![
+                at(&by_derivation_raw, "sending"),
+                at(&by_derivation_raw, "failed"),
+            ],
+        );
+        let err = recover_with(&mut storage, &by_derivation)
+            .await
+            .unwrap_err();
+        assert_eq!(standing(err), vec![by_derivation_txid.clone()]);
+        assert_eq!(storage.sent.len(), 6);
+
+        // failed, then taken, between the second and the third call.
+        let mut storage = moving(
+            listed(&server, vec![("sending", older.clone())]),
+            vec![
+                at(&older, "failed"),
+                at(&older, "failed"),
+                at(&older, "sending"),
+            ],
+        );
+        assert_eq!(
+            txid_of(recover_with(&mut storage, &from_payment).await),
+            txid
+        );
+        assert_eq!(storage.sent.len(), 6);
+
+        // taken, then failed, between the second and the third call.
+        let mut storage = moving(
+            listed(&server, vec![("failed", by_derivation_raw.clone())]),
+            vec![
+                at(&by_derivation_raw, "sending"),
+                at(&by_derivation_raw, "sending"),
+                at(&by_derivation_raw, "failed"),
+            ],
+        );
+        let err = recover_with(&mut storage, &by_derivation)
+            .await
+            .unwrap_err();
+        assert_eq!(standing(err), vec![by_derivation_txid.clone()]);
+        assert_eq!(storage.sent.len(), 6);
+    }
+
+    /// An action listed both under the label and as failed in one picture
+    /// that holds still is taken and may come back: it stands, unless a
+    /// `completed` one decides.
+    #[tokio::test]
+    async fn an_action_in_both_listings_stands() {
+        let (older, newer, server, script) = two_refunds_of_one_payment().await;
+        let txid = signer::compute_txid(&older);
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let at = |raw: &[u8], status: &str| vec![listed_action(raw, status)];
+        let mut storage = moving(
+            listed(&server, vec![("sending", older.clone())]),
+            vec![
+                at(&older, "sending"),
+                at(&older, "failed"),
+                at(&older, "sending"),
+            ],
+        );
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert_eq!(standing(err), vec![txid.clone()]);
+        assert_eq!(storage.sent.len(), 3);
+
+        let mut completed = at(&newer, "completed");
+        completed.extend(at(&older, "sending"));
+        let mut failed = at(&newer, "completed");
+        failed.extend(at(&older, "failed"));
+        let mut storage = moving(
+            listed(
+                &server,
+                vec![("completed", newer.clone()), ("sending", older)],
+            ),
+            vec![completed.clone(), failed, completed],
+        );
+        assert_eq!(
+            txid_of(recover_with(&mut storage, &w).await),
+            signer::compute_txid(&newer)
+        );
+    }
+
+    /// A listing that never holds still answers
+    /// [`PaymentRefundError::ListActions`] after three rounds.
+    #[tokio::test]
+    async fn a_listing_that_never_holds_still_answers_list_actions() {
+        let (older, _, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let mut storage = moving(
+            listed(&server, vec![("sending", older.clone())]),
+            vec![
+                vec![listed_action(&older, "sending")],
+                vec![],
+                vec![listed_action(&older, "unproven")],
+            ],
+        );
+        storage.cycle = true;
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert!(matches!(err, PaymentRefundError::ListActions(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("changed while it was read"),
+            "{err}"
+        );
+        assert_eq!(storage.sent.len(), 9);
     }
 
     /// The older path builds the AtomicBEEF before it hands the refund to
