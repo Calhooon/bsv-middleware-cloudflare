@@ -42,8 +42,10 @@
 //! Every authentication refusal `process_auth*` decides is an
 //! `Ok(AuthResult::Response(..))`: status 401, the body
 //! `{"status":"error","code":..,"description":..}` (the reference's `message`
-//! field for `UNAUTHORIZED`), the CORS headers, unsigned (there is no session
-//! to sign with). The codes: `UNAUTHORIZED` (no auth headers),
+//! field for `UNAUTHORIZED`), the CORS headers, unsigned where there is no
+//! session to sign with; a signature that is missing or does not verify over
+//! a live session of the identity the message names is answered signed for
+//! that session, so the client reads the refusal. The codes: `UNAUTHORIZED` (no auth headers),
 //! `ERR_SESSION_NOT_FOUND` (no session for the nonce or identity named),
 //! `ERR_INVALID_AUTH` (the header's identity is not the session's; the
 //! signature is missing or wrong; the session never completed its handshake;
@@ -325,6 +327,11 @@ enum GeneralJudgement {
     Accepted(StoredSession),
     /// Refused: the door answers 401 and serves nothing.
     Refused(AuthRefusal),
+    /// Refused over a live session of the identity the message names (its
+    /// signature missing or not verifying): the door answers 401 signed
+    /// for that session, so a client that reads signed answers alone reads
+    /// it, and serves nothing.
+    RefusedInSession(AuthRefusal, StoredSession),
 }
 
 /// The 0.4.1 rule at the door: a refusal raised below it as an `Err` of the
@@ -340,8 +347,9 @@ fn settle(outcome: Result<AuthResult>) -> Result<AuthResult> {
 }
 
 /// Render a refusal as the middleware's own answer: 401, the wire body, the
-/// CORS headers, unsigned (there is no session to sign with, as the 0.3 401s
-/// already were). The ONE place a refusal becomes a `Response`.
+/// CORS headers, unsigned (there is no session to sign with). The one place
+/// an unsigned refusal becomes a `Response`; a refusal over a live session
+/// is [`signed_refusal_response`]'s.
 fn refusal_response(refusal: &AuthRefusal) -> Result<Response> {
     let response = match refusal {
         // TS Express middleware wire format:
@@ -359,6 +367,19 @@ fn refusal_response(refusal: &AuthRefusal) -> Result<Response> {
     .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
     .with_status(AuthRefusal::STATUS);
     Ok(add_cors_headers(response))
+}
+
+/// Render a refusal over a live session as [`refusal_response`] renders
+/// it (401, the same body, the CORS headers), signed for that session
+/// ([`sign_json_response`]): the answer a client that reads signed answers
+/// alone (the reference's `AuthFetch`, bsv-rs's) reads as the server's.
+fn signed_refusal_response(refusal: &AuthRefusal, session: &AuthSession) -> Result<Response> {
+    sign_json_response(
+        &ErrorResponse::new(refusal.code(), refusal.description()),
+        AuthRefusal::STATUS,
+        &[],
+        session,
+    )
 }
 
 /// Render a body the layer did not read (or stopped reading): 413
@@ -562,6 +583,19 @@ async fn authenticate<S: SessionStorage + ?Sized>(
         GeneralJudgement::Refused(refusal) => {
             return Ok(AuthResult::Response(refusal_response(&refusal)?));
         }
+        GeneralJudgement::RefusedInSession(refusal, session) => {
+            let in_session = AuthSession {
+                server_private_key: options.server_private_key.clone(),
+                session_nonce: session.session_nonce,
+                peer_nonce: session.peer_nonce,
+                peer_identity_key: session.peer_identity_key,
+                request_id,
+            };
+            return Ok(AuthResult::Response(signed_refusal_response(
+                &refusal,
+                &in_session,
+            )?));
+        }
     };
 
     // Build session info for response signing.
@@ -675,12 +709,16 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
     match signature_valid {
         Ok(true) => {}
         Ok(false) => {
-            return Ok(Refused(AuthRefusal::InvalidSignature(
-                "Invalid message signature".into(),
-            )))
+            return Ok(GeneralJudgement::RefusedInSession(
+                AuthRefusal::InvalidSignature("Invalid message signature".into()),
+                session,
+            ))
         }
         Err(AuthCloudflareError::InvalidAuthentication(reason)) => {
-            return Ok(Refused(AuthRefusal::InvalidSignature(reason)))
+            return Ok(GeneralJudgement::RefusedInSession(
+                AuthRefusal::InvalidSignature(reason),
+                session,
+            ))
         }
         Err(fault) => return Err(fault),
     }
@@ -832,15 +870,16 @@ pub fn sign_response(response: Response, session: &AuthSession) -> Result<Respon
 ///
 /// This is the recommended way to sign responses for authenticated clients.
 ///
-/// # Header filtering rules (matching SimplifiedFetchTransport)
+/// # Header filtering rules (bsv-rs's `signed_response_headers`)
 ///
 /// Only headers matching these rules are included in the signed payload:
-/// - Headers starting with `x-bsv-` (but NOT `x-bsv-auth-*`)
+/// - Headers starting with `x-bsv-` (but NOT `x-bsv-auth*`)
 /// - The `authorization` header
-/// - Sorted alphabetically by lowercase key
+/// - Names lower-cased, ordered as the reference's `localeCompare` orders them
 ///
 /// All `extra_headers` are included in the HTTP response regardless of
-/// whether they are signed.
+/// whether they are signed. A signed name given twice (in any case) is an
+/// `Err`: the response would carry one of them, and no client reads it.
 ///
 /// # Arguments
 /// * `data` - The response body to serialize as JSON
@@ -861,7 +900,7 @@ pub fn sign_json_response<T: Serialize>(
         .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()))?;
 
     // Step 2: Filter extra_headers to signable ones
-    let signable_headers = filter_signable_headers(extra_headers);
+    let signable_headers = filter_signable_headers(extra_headers)?;
 
     // Step 3: Build response payload with actual body bytes
     let response_data = HttpResponseData {
@@ -908,15 +947,12 @@ pub fn sign_json_response<T: Serialize>(
     Ok(add_cors_headers(response))
 }
 
-/// Filters headers to only those that are signed in the response payload.
-///
-/// Rules (matching SimplifiedFetchTransport):
-/// - Include: headers starting with `x-bsv-` (but NOT `x-bsv-auth-*`)
-/// - Include: `authorization` header
-/// - Exclude: all `x-bsv-auth-*` headers
-/// - Sort: alphabetically by lowercase key
-fn filter_signable_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    signable_response_headers(headers)
+/// Filters headers to only those that are signed in the response payload:
+/// bsv-rs's list (`signable_response_headers`), every `x-bsv-*` header but
+/// `x-bsv-auth*`, and `authorization`, ordered by name as the reference
+/// orders them; a signed name given twice is an `Err`.
+fn filter_signable_headers(headers: &[(String, String)]) -> Result<Vec<(String, String)>> {
+    Ok(signable_response_headers(headers)?)
 }
 
 /// Handle a handshake request to /.well-known/auth
@@ -2080,7 +2116,7 @@ mod tests {
                 "nonce123".to_string(),
             ),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 3);
         // Should be sorted alphabetically
         assert_eq!(result[0].0, "x-bsv-payment-derivation-prefix");
@@ -2095,7 +2131,7 @@ mod tests {
             ("x-bsv-auth-identity-key".to_string(), "02abc".to_string()),
             ("x-bsv-payment-version".to_string(), "1.0".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "x-bsv-payment-version");
     }
@@ -2106,7 +2142,7 @@ mod tests {
             ("Authorization".to_string(), "Bearer token".to_string()),
             ("content-type".to_string(), "application/json".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "authorization");
         assert_eq!(result[0].1, "Bearer token");
@@ -2115,7 +2151,7 @@ mod tests {
     #[test]
     fn test_filter_signable_headers_lowercases_keys() {
         let headers = vec![("X-BSV-Payment-Version".to_string(), "1.0".to_string())];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "x-bsv-payment-version");
     }
@@ -2127,7 +2163,7 @@ mod tests {
             ("x-bsv-a-header".to_string(), "a".to_string()),
             ("x-bsv-m-header".to_string(), "m".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].0, "x-bsv-a-header");
         assert_eq!(result[1].0, "x-bsv-m-header");
@@ -2141,7 +2177,7 @@ mod tests {
             ("cache-control".to_string(), "no-cache".to_string()),
             ("x-custom-header".to_string(), "value".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 0);
     }
 
@@ -2395,7 +2431,8 @@ mod tests {
 
     fn refused(judgement: Result<GeneralJudgement>) -> AuthRefusal {
         match judgement {
-            Ok(GeneralJudgement::Refused(refusal)) => refusal,
+            Ok(GeneralJudgement::Refused(refusal))
+            | Ok(GeneralJudgement::RefusedInSession(refusal, _)) => refusal,
             Ok(GeneralJudgement::Accepted(s)) => panic!("served {s:?}, expected a refusal"),
             Err(e) => panic!("an Err ({e:?}), expected a refusal"),
         }
@@ -2409,7 +2446,9 @@ mod tests {
             GeneralJudgement::Accepted(session) => {
                 assert_eq!(session.peer_identity_key, test_key(CLIENT_KEY_HEX).to_hex());
             }
-            GeneralJudgement::Refused(r) => panic!("refused: {r:?}"),
+            GeneralJudgement::Refused(r) | GeneralJudgement::RefusedInSession(r, _) => {
+                panic!("refused: {r:?}")
+            }
         }
         assert!(store.is_consumed(SERVER_SESSION_NONCE, "nonce-1"));
         // The liveness touch (past the half-TTL mark) wrote the caller's clock.
@@ -2818,6 +2857,14 @@ mod tests {
         content_type: &str,
         body: &[u8],
     ) -> (AuthMessage, [u8; 32], StoredSession) {
+        signed_by_auth_fetch_with(&[("Content-Type", content_type)], body).await
+    }
+
+    /// As [`signed_by_auth_fetch`], the request carrying `headers`.
+    async fn signed_by_auth_fetch_with(
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (AuthMessage, [u8; 32], StoredSession) {
         let door = DoorTransport::default();
         let factory = door.clone();
         let client = bsv_sdk::auth::AuthFetch::with_transport_factory(
@@ -2829,7 +2876,11 @@ mod tests {
         .with_response_timeout_ms(300);
         let options = bsv_sdk::auth::AuthFetchOptions::default()
             .with_method(Some("POST".into()))
-            .with_headers([("Content-Type".to_string(), content_type.to_string())])
+            .with_headers(
+                headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string())),
+            )
             .with_body(Some(body.to_vec()));
         // No general answer is sent: the client gives up after its timeout.
         let _ = client.fetch("https://door.test/protected", options).await;
@@ -2853,14 +2904,34 @@ mod tests {
         content_type: &str,
         body: &[u8],
     ) -> GeneralJudgement {
+        judged_at_the_door_with(
+            message,
+            request_id,
+            session,
+            &[("Content-Type", content_type)],
+            body,
+        )
+        .await
+    }
+
+    /// As [`judged_at_the_door`], the request the door receives carrying
+    /// `headers`.
+    async fn judged_at_the_door_with(
+        message: &AuthMessage,
+        request_id: &[u8; 32],
+        session: StoredSession,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> GeneralJudgement {
         let digests = CloudflareTransport::request_digests(
             request_id,
             "POST",
             "/protected",
             "",
-            [("Content-Type", content_type)],
+            headers.iter().copied(),
             body,
-        );
+        )
+        .unwrap();
         let store = store_with(session).await;
         judge_general_message_digest(
             &test_wallet(SERVER_KEY_HEX),
@@ -2904,9 +2975,76 @@ mod tests {
         .await;
         assert!(
             matches!(
-                judged,
-                GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
+                &judged,
+                GeneralJudgement::RefusedInSession(AuthRefusal::InvalidSignature(_), session)
+                    if session.peer_identity_key == test_key(CLIENT_KEY_HEX).to_hex()
             ),
+            "{judged:?}"
+        );
+    }
+
+    /// A signature that does not verify over a live session of the identity
+    /// the message names is refused in that session, so the door answers it
+    /// signed for that session: a multipart request whose boundary changed
+    /// after signing (the content type signed whole), and a request whose
+    /// signature is missing. The refusal is the 401 `ERR_INVALID_AUTH` of
+    /// every signature refusal.
+    #[tokio::test]
+    async fn a_signature_that_fails_over_a_live_session_is_refused_in_that_session() {
+        let body = b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n";
+        let signed = "multipart/form-data; boundary=XyZb0undary";
+        let (message, request_id, session) = signed_by_auth_fetch(signed, body).await;
+        let judged = judged_at_the_door(
+            &message,
+            &request_id,
+            session.clone(),
+            "multipart/form-data; boundary=Changed",
+            body,
+        )
+        .await;
+        match judged {
+            GeneralJudgement::RefusedInSession(refusal, refused_in) => {
+                assert_eq!(
+                    refusal,
+                    AuthRefusal::InvalidSignature("Invalid message signature".into())
+                );
+                assert_eq!(refusal.code(), "ERR_INVALID_AUTH");
+                assert_eq!(refused_in.session_nonce, session.session_nonce);
+                assert_eq!(refused_in.peer_identity_key, session.peer_identity_key);
+                assert_eq!(refused_in.peer_nonce, session.peer_nonce);
+            }
+            other => panic!("refused in its session: {other:?}"),
+        }
+        let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
+        let mut unsigned = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "unsigned-nonce");
+        unsigned.signature = None;
+        assert!(
+            matches!(
+                judge(&store, &unsigned).await,
+                Ok(GeneralJudgement::RefusedInSession(
+                    AuthRefusal::InvalidSignature(_),
+                    _
+                ))
+            ),
+            "a missing signature is refused in the session"
+        );
+    }
+
+    /// The door reads a request's signed headers as bsv-rs's `AuthFetch`
+    /// lists them (bsv-rs's `signed_request_headers`): names whose order
+    /// under the reference's `localeCompare` is not their byte order.
+    #[tokio::test]
+    async fn a_request_signed_by_bsv_rs_auth_fetch_with_names_in_its_order_authenticates() {
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("x-bsv-a-b", "1"),
+            ("x-bsv-a_b", "2"),
+            ("x-bsv-a.b", "3"),
+        ];
+        let (message, request_id, session) = signed_by_auth_fetch_with(&headers, b"{}").await;
+        let judged = judged_at_the_door_with(&message, &request_id, session, &headers, b"{}").await;
+        assert!(
+            matches!(judged, GeneralJudgement::Accepted(_)),
             "{judged:?}"
         );
     }

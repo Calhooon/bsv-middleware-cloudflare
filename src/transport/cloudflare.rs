@@ -356,11 +356,6 @@ impl CloudflareTransport {
                 .map(|q| format!("?{}", q))
                 .unwrap_or_default();
 
-            // Extract signable headers from the request.
-            // Must match SimplifiedFetchTransport rules: include x-bsv-* (excluding
-            // x-bsv-auth-*) and authorization, sorted alphabetically by key.
-            let signable_headers = signable_request_headers(req.headers());
-
             // Build payload with HTTP metadata
             if digest_only {
                 digests = Self::request_digests(
@@ -370,8 +365,13 @@ impl CloudflareTransport {
                     &search,
                     req.headers(),
                     body.bytes(),
-                );
+                )?;
             } else {
+                // The headers the request signs: bsv-rs's list
+                // (`signable_request_headers`), a signed name given twice
+                // refused as the request reader refuses it.
+                let signable_headers = signable_request_headers(req.headers())
+                    .map_err(|e| AuthCloudflareError::InvalidAuthentication(e.to_string()))?;
                 let payload = build_request_payload(
                     &request_id,
                     &method,
@@ -420,7 +420,9 @@ impl CloudflareTransport {
 
     /// The digests of the signed frame a general request may carry, from
     /// the request's own method, path, query, headers and body: each a form
-    /// the door verifies the message's signature against, in order.
+    /// the door verifies the message's signature against, in order. A
+    /// signed header name given twice is `InvalidAuthentication`, in the
+    /// words of bsv-rs's request reader.
     pub(crate) fn request_digests<I, K, V>(
         request_id: &[u8; 32],
         method: &str,
@@ -428,18 +430,20 @@ impl CloudflareTransport {
         search: &str,
         headers: I,
         body: &[u8],
-    ) -> Vec<[u8; 32]>
+    ) -> Result<Vec<[u8; 32]>>
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<str>,
         V: AsRef<str>,
     {
-        signable_request_header_forms(headers)
+        let forms = signable_request_header_forms(headers)
+            .map_err(|e| AuthCloudflareError::InvalidAuthentication(e.to_string()))?;
+        Ok(forms
             .iter()
             .map(|signable| {
                 request_payload_digest(request_id, method, path, search, signable, body)
             })
-            .collect()
+            .collect())
     }
 
     /// Builds response headers from an AuthMessage

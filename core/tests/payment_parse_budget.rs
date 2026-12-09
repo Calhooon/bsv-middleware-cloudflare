@@ -156,13 +156,26 @@ fn the_widest_payments_within_the_figure_are_read_under_the_parse_budget() {
 }
 
 /// The multiple carries headroom above the worst shape bsv-rs's reader
-/// accepts, and a parse of a payment at the door's figure under it holds
+/// accepts (68, bsv-rs 0.9.5's stated figure on any target), and a parse of a payment at the door's figure under it holds
 /// under half of a Worker isolate's memory (128 MB, "Memory per isolate",
 /// https://developers.cloudflare.com/workers/platform/limits/):
 /// 614,400 × 96 = 58,982,400 bytes, under 64,000,000.
 #[test]
 fn the_multiple_carries_headroom_and_holds_under_half_an_isolate() {
     assert_eq!(PAYMENT_PARSE_OVERHEAD_MULTIPLE, 96);
+    // bsv-rs 0.9.5's stated figure: the least multiple that admits every
+    // element its reader admits, on any target (its rustdoc of
+    // `BeefParseBudget::per_element_overhead_multiple`).
+    const BSV_RS_ANY_TARGET: u64 = 68;
+    const _: () = assert!(PAYMENT_PARSE_OVERHEAD_MULTIPLE >= BSV_RS_ANY_TARGET);
+    let source = include_str!("../src/brc29.rs");
+    let doc = &source[..source
+        .find("pub const PAYMENT_PARSE_OVERHEAD_MULTIPLE")
+        .unwrap()];
+    let doc = &doc[doc.rfind("\n\n").unwrap()..];
+    for stated in ["bsv-rs 0.9.5", "68", "every element"] {
+        assert!(doc.contains(stated), "the constant's doc states {stated}");
+    }
     let held = DEFAULT_PAYMENT_BYTES_LIMIT as u64 * PAYMENT_PARSE_OVERHEAD_MULTIPLE;
     assert_eq!(held, 58_982_400);
     assert!(held < 128_000_000 / 2);

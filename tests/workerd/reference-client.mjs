@@ -321,6 +321,52 @@ try {
     assert.equal(wallet.payments, 0)
   })
 
+  // The 402 of a door that reads both forms names both: the reference's
+  // sentence (index.ts:208), then the multipart form and its two parts.
+  await check('the 402 names the header and the multipart form', async () => {
+    const response = await challenge(new CoinlessWallet())
+    assert.equal(response.status, 402)
+    const { description } = await json(response)
+    assert.match(description, /^A BSV payment is required\. Provide the X-BSV-Payment header/)
+    for (const named of ['multipart/form-data', 'x-bsv-payment', 'body']) {
+      assert.ok(description.includes(named), `${description} names ${named}`)
+    }
+  })
+
+  // A multipart request whose boundary is changed on the way, after the
+  // client signed its content type whole: the door refuses the signature,
+  // 401 ERR_INVALID_AUTH, signed in the client's session, so the client
+  // reads the refusal as the server's answer and sends the request once.
+  await check('a multipart boundary changed after signing: 401 ERR_INVALID_AUTH, signed, sent once', async () => {
+    const wallet = new CoinlessWallet()
+    let general = 0
+    let signature = null
+    const changing = async (url, init = {}) => {
+      const headers = new Headers(init.headers ?? {})
+      const type = headers.get('content-type') ?? ''
+      if (type.startsWith('multipart/form-data')) {
+        general++
+        headers.set('content-type', type.replace('boundary=b0undary', 'boundary=Changed'))
+        const answer = await mf.dispatchFetch(String(url), { ...init, headers })
+        signature = answer.headers.get('x-bsv-auth-signature')
+        return answer
+      }
+      return await mf.dispatchFetch(String(url), init)
+    }
+    const changed = new AuthFetch(wallet, undefined, undefined, undefined, {}, changing)
+    const response = await changed.fetch(`${DOOR}/paid`, {
+      method: 'POST',
+      headers: { 'content-type': 'multipart/form-data; boundary=b0undary' },
+      body: '--b0undary\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b0undary--\r\n',
+      allowPayments: false
+    })
+    assert.equal(response.status, 401)
+    assert.equal((await json(response)).code, 'ERR_INVALID_AUTH')
+    assert.ok(signature, 'the refusal is signed')
+    assert.equal(general, 1)
+    assert.equal(wallet.payments, 0)
+  })
+
   // The wallet does not take the payment as new: the reference's 409
   // ERR_PAYMENT_REPLAYED (index.ts:306-308), never a fresh 402; the body names
   // the txid and the prefix. One payment.

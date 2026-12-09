@@ -248,12 +248,13 @@ fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReas
 /// `BeefParseBudget::per_element_overhead_multiple`) the output check reads
 /// a payment under: each element of the BEEF (a BUMP, a transaction entry)
 /// may hold at most 96 times its own wire bytes in the reader's structures.
-/// 96 is above the widest shapes this crate's tests read near the door's
-/// figure (`tests/payment_parse_budget.rs`). A
-/// parse of a payment at the figure holds at most 614,400 × 96 = 58,982,400
-/// bytes, under half of a Worker isolate's 128 MB ("Memory per isolate",
-/// <https://developers.cloudflare.com/workers/platform/limits/>). When bsv-rs
-/// publishes a constant for its reader's worst shape, the door takes it.
+/// 96 is above 68, the multiple bsv-rs 0.9.5 states (in the rustdoc of
+/// `per_element_overhead_multiple`) as the least that admits every element
+/// its reader admits on any target, so the budget refuses no element the
+/// reader admits. A parse of a payment at the figure holds at most
+/// 614,400 × 96 = 58,982,400 bytes, under half of a Worker isolate's 128 MB
+/// ("Memory per isolate",
+/// <https://developers.cloudflare.com/workers/platform/limits/>).
 pub const PAYMENT_PARSE_OVERHEAD_MULTIPLE: u64 = 96;
 
 /// The size decline of a slice longer than the door's figure, with its length.

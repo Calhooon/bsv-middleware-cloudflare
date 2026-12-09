@@ -3,6 +3,7 @@
 //! Pure bytes; a host reads its own request type into these and writes them
 //! back out.
 
+use bsv_sdk::auth::transports::{signed_request_headers, signed_response_headers};
 use bsv_sdk::auth::types::AuthMessage;
 
 /// BRC-104 header names for authenticated requests.
@@ -114,41 +115,30 @@ impl HttpResponseData {
 }
 
 /// The request headers a BRC-104 general message signs, from the request's
-/// own headers (any order, any case), matching the reference
-/// `SimplifiedFetchTransport` rules:
+/// own headers (any order, any case): bsv-rs's
+/// [`signed_request_headers`],
+/// the list bsv-rs's `AuthFetch` signs. Every `x-bsv-*` header but
+/// `x-bsv-auth*`, `authorization`, and the content type (a
+/// `multipart/form-data` value whole, any other value its media type);
+/// names lower-cased, values as given, ordered by name as the reference's
+/// `localeCompare` orders them.
 ///
-///   - headers starting with `x-bsv-` (but NOT `x-bsv-auth-*`)
-///   - the `authorization` header
-///   - the `content-type` header (value stripped to media type, no params)
+/// # Errors
 ///
-/// Keys lowercased; sorted alphabetically by key.
-pub fn signable_request_headers<I, K, V>(headers: I) -> Vec<(String, String)>
+/// A signed name given twice (after lower-casing), in the words of bsv-rs's
+/// request reader: `Authenticated request contains duplicate header: <name>`.
+pub fn signable_request_headers<I, K, V>(headers: I) -> bsv_sdk::Result<Vec<(String, String)>>
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    let mut signable: Vec<(String, String)> = Vec::new();
-    for (key, value) in headers {
-        let key_lower = key.as_ref().to_lowercase();
-        let value = value.as_ref();
-        if key_lower == "authorization"
-            || (key_lower.starts_with("x-bsv-") && !key_lower.starts_with("x-bsv-auth-"))
-        {
-            signable.push((key_lower, value.to_string()));
-        } else if key_lower == "content-type" {
-            // Match TS SDK: include content-type but strip parameters (e.g. "; charset=utf-8")
-            let media_type = value.split(';').next().unwrap_or(value).trim().to_string();
-            signable.push((key_lower, media_type));
-        }
-    }
-    signable.sort_by(|a, b| a.0.cmp(&b.0));
-    signable
+    signed_request_headers(headers)
 }
 
 /// The forms in which a client may have signed this request's headers, each
-/// keyed, filtered and sorted as [`signable_request_headers`]: first the
-/// reference's (bsv-blockchain/ts-stack `authenticatedContentType`,
+/// a list of [`signable_request_headers`]: first the reference's
+/// (bsv-blockchain/ts-stack `authenticatedContentType`,
 /// `packages/sdk/src/auth/utils/paymentTransport.ts:84-90`, which bsv-rs 0.9's
 /// `AuthFetch` and the reference's express middleware also sign and read): a
 /// `multipart/form-data` content type whole, its boundary and parameters
@@ -159,7 +149,13 @@ where
 /// turn. Reading both opens nothing: each form is a function of this
 /// request's own header, and only the holder of the signing key makes a
 /// signature that verifies against either.
-pub fn signable_request_header_forms<I, K, V>(headers: I) -> Vec<Vec<(String, String)>>
+///
+/// # Errors
+///
+/// As [`signable_request_headers`]: a signed name given twice.
+pub fn signable_request_header_forms<I, K, V>(
+    headers: I,
+) -> bsv_sdk::Result<Vec<Vec<(String, String)>>>
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
@@ -169,54 +165,47 @@ where
         .into_iter()
         .map(|(key, value)| (key.as_ref().to_string(), value.as_ref().to_string()))
         .collect();
-    let media_type_alone =
-        signable_request_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    let multipart_whole = headers.iter().find_map(|(key, value)| {
+    let reference = signed_request_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
+    let multipart_with_parameters = |key: &str, value: &str| {
         let media_type = value.split(';').next().unwrap_or(value).trim();
-        (key.eq_ignore_ascii_case("content-type")
+        key.eq_ignore_ascii_case("content-type")
             && media_type.eq_ignore_ascii_case("multipart/form-data")
-            && media_type != value)
-            .then(|| value.clone())
-    });
-    match multipart_whole {
-        None => vec![media_type_alone],
-        Some(whole) => {
-            let reference = media_type_alone
-                .iter()
-                .map(|(key, value)| match key.as_str() {
-                    "content-type" => (key.clone(), whole.clone()),
-                    _ => (key.clone(), value.clone()),
-                })
-                .collect();
-            vec![reference, media_type_alone]
-        }
+            && media_type != value
+    };
+    if !headers
+        .iter()
+        .any(|(key, value)| multipart_with_parameters(key, value))
+    {
+        return Ok(vec![reference]);
     }
+    let media_type_alone = signed_request_headers(headers.iter().map(|(key, value)| {
+        if multipart_with_parameters(key, value) {
+            (
+                key.as_str(),
+                value.split(';').next().unwrap_or(value).trim(),
+            )
+        } else {
+            (key.as_str(), value.as_str())
+        }
+    }))?;
+    Ok(vec![reference, media_type_alone])
 }
 
 /// The response headers a BRC-104 general message signs, from the headers a
-/// host means to send, matching the reference `SimplifiedFetchTransport`:
+/// host means to send: bsv-rs's
+/// [`signed_response_headers`],
+/// the list bsv-rs's `AuthFetch` reads. Every `x-bsv-*` header but
+/// `x-bsv-auth*`, and `authorization`; no content type; names lower-cased,
+/// values as given, ordered by name as the reference's `localeCompare`
+/// orders them.
 ///
-///   - include headers starting with `x-bsv-` (but NOT `x-bsv-auth-*`)
-///   - include the `authorization` header
-///   - exclude everything else
+/// # Errors
 ///
-/// Keys lowercased; sorted alphabetically by key.
-pub fn signable_response_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    let mut signable: Vec<(String, String)> = headers
-        .iter()
-        .filter_map(|(key, value)| {
-            let lower = key.to_lowercase();
-            if lower.starts_with("x-bsv-auth-") {
-                None
-            } else if lower.starts_with("x-bsv-") || lower == "authorization" {
-                Some((lower, value.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    signable.sort_by(|a, b| a.0.cmp(&b.0));
-    signable
+/// A signed name given twice (after lower-casing).
+pub fn signable_response_headers(
+    headers: &[(String, String)],
+) -> bsv_sdk::Result<Vec<(String, String)>> {
+    signed_response_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
 /// The BRC-104 header pairs an [`AuthMessage`] is sent as: version,
@@ -596,14 +585,14 @@ mod tests {
             ]
         };
         assert_eq!(
-            signable_request_header_forms(headers("multipart/form-data; boundary=XyZ")),
+            signable_request_header_forms(headers("multipart/form-data; boundary=XyZ")).unwrap(),
             vec![
                 form("multipart/form-data; boundary=XyZ"),
                 form("multipart/form-data")
             ]
         );
         assert_eq!(
-            signable_request_header_forms(headers("Multipart/Form-Data ;boundary=\"q\"")),
+            signable_request_header_forms(headers("Multipart/Form-Data ;boundary=\"q\"")).unwrap(),
             vec![
                 form("Multipart/Form-Data ;boundary=\"q\""),
                 form("Multipart/Form-Data")
@@ -615,15 +604,78 @@ mod tests {
             "text/plain",
         ] {
             assert_eq!(
-                signable_request_header_forms(headers(one)),
-                vec![signable_request_headers(headers(one))],
+                signable_request_header_forms(headers(one)).unwrap(),
+                vec![signable_request_headers(headers(one)).unwrap()],
                 "{one}"
             );
         }
         assert_eq!(
-            signable_request_header_forms([("x-bsv-a", "1")]),
+            signable_request_header_forms([("x-bsv-a", "1")]).unwrap(),
             vec![vec![("x-bsv-a".to_string(), "1".to_string())]]
         );
+    }
+
+    /// The signed header lists are bsv-rs's (`signed_request_headers`,
+    /// `signed_response_headers`): the names a message signs, their values
+    /// and their order, and a signed name given twice refused in the words
+    /// of bsv-rs's request reader.
+    #[test]
+    fn the_signed_header_lists_are_bsv_rs_s() {
+        use bsv_sdk::auth::transports::{signed_request_headers, signed_response_headers};
+        let sets: [&[(&str, &str)]; 4] = [
+            &[
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("x-bsv-a-b", "1"),
+                ("x-bsv-a_b", "2"),
+                ("x-bsv-a.b", "3"),
+                ("Authorization", "Bearer t"),
+            ],
+            &[
+                ("x-bsv-authority", "x"),
+                ("x-bsv-auth-nonce", "n"),
+                ("x-bsv-z", "z"),
+            ],
+            &[
+                ("content-type", "multipart/form-data; boundary=b"),
+                ("x-bsv-payment", "{}"),
+            ],
+            &[("accept", "*/*"), ("x-bsv-9", "9"), ("x-bsv-a", "a")],
+        ];
+        for set in sets {
+            let owned: Vec<(String, String)> = set
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            assert_eq!(
+                signable_request_headers(set.iter().copied()).unwrap(),
+                signed_request_headers(set.iter().copied()).unwrap(),
+                "{set:?}"
+            );
+            assert_eq!(
+                signable_response_headers(&owned).unwrap(),
+                signed_response_headers(set.iter().copied()).unwrap(),
+                "{set:?}"
+            );
+            assert_eq!(
+                signable_request_header_forms(set.iter().copied()).unwrap()[0],
+                signed_request_headers(set.iter().copied()).unwrap(),
+                "{set:?}: the reference's form first"
+            );
+        }
+        let twice = [("X-Bsv-A", "1"), ("x-bsv-a", "2")];
+        let words = "Authenticated request contains duplicate header: x-bsv-a";
+        let refused = |result: bsv_sdk::Result<Vec<(String, String)>>| {
+            result.unwrap_err().to_string().contains(words)
+        };
+        assert!(refused(signable_request_headers(twice)));
+        assert!(refused(signable_response_headers(&[
+            ("X-Bsv-A".to_string(), "1".to_string()),
+            ("x-bsv-a".to_string(), "2".to_string()),
+        ])));
+        assert!(signable_request_header_forms(twice)
+            .unwrap_err()
+            .to_string()
+            .contains(words));
     }
 
     #[test]
@@ -637,7 +689,7 @@ mod tests {
             ("x-bsv-a", "1"),
         ];
         assert_eq!(
-            signable_request_headers(raw),
+            signable_request_headers(raw).unwrap(),
             vec![
                 ("authorization".to_string(), "Bearer t".to_string()),
                 ("content-type".to_string(), "application/json".to_string()),
@@ -657,7 +709,7 @@ mod tests {
             ("x-bsv-a".to_string(), "1".to_string()),
         ];
         assert_eq!(
-            signable_response_headers(&raw),
+            signable_response_headers(&raw).unwrap(),
             vec![
                 ("authorization".to_string(), "y".to_string()),
                 ("x-bsv-a".to_string(), "1".to_string()),

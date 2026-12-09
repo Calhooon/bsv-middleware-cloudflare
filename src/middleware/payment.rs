@@ -383,6 +383,20 @@ impl Transports {
             Transports::HeaderAndMultipart => "header,multipart",
         }
     }
+
+    /// The 402's description: how to pay, by each form the answer offers.
+    /// The header alone: the reference's sentence (`ts-stack@57c5f130`
+    /// `payment-express-middleware/src/index.ts:208`); with multipart, that
+    /// sentence and the multipart form, which the reference's 402 does not
+    /// describe.
+    fn how_to_pay(self) -> &'static str {
+        match self {
+            Transports::Header => "A BSV payment is required. Provide the X-BSV-Payment header.",
+            Transports::HeaderAndMultipart => {
+                "A BSV payment is required. Provide the X-BSV-Payment header, or send a multipart/form-data body with the payment as its part named x-bsv-payment and the request's body as its part named body."
+            }
+        }
+    }
 }
 
 /// The most of a multipart payment part the door reads: the base64 of
@@ -1196,7 +1210,7 @@ fn door_reply(decision: PaymentDecision, transports: Transports) -> DoorReply {
                 "status": "error",
                 "code": code,
                 "satoshisRequired": price,
-                "description": "A BSV payment is required to complete this request. Provide the X-BSV-Payment header."
+                "description": transports.how_to_pay()
             }),
             challenge_header_pairs(price, &derivation_prefix, transports),
         ),
@@ -3180,6 +3194,77 @@ mod tests {
             assert_eq!(calls.get(), 2);
         }
 
+        /// The prefix is released after every wallet error, a re-take's
+        /// among them: a payment whose wallet call fails, and fails again on
+        /// its re-take, reaches the wallet on its third presentation and is
+        /// served; once served, the prefix is spent for good and a fourth
+        /// presentation is 409 before the wallet.
+        #[tokio::test]
+        async fn a_retake_whose_wallet_call_fails_again_is_released_again() {
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let header = header_for(&prefix);
+            let calls = std::cell::Cell::new(0);
+            for attempt in 1..=2 {
+                let failed = decide_payment(
+                    &auth(),
+                    || PRICE,
+                    header.clone(),
+                    TEST_KEY_HEX,
+                    &store,
+                    |p, s, t| {
+                        calls.set(calls.get() + 1);
+                        wallet_errors(p, s, t)
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(failed, PaymentDecision::InternalizeError),
+                    "attempt {attempt}: {failed:?}"
+                );
+                assert_eq!(calls.get(), attempt, "attempt {attempt} reached the wallet");
+            }
+            let served = decide_payment(
+                &auth(),
+                || PRICE,
+                header.clone(),
+                TEST_KEY_HEX,
+                &store,
+                |p, s, t| {
+                    calls.set(calls.get() + 1);
+                    wallet_merges(p, s, t)
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(served, PaymentDecision::Verified { satoshis_paid, .. } if satoshis_paid == PRICE),
+                "{served:?}"
+            );
+            assert_eq!(calls.get(), 3);
+            assert!(store.is_consumed(&prefix));
+            let again = decide_payment(
+                &auth(),
+                || PRICE,
+                header,
+                TEST_KEY_HEX,
+                &store,
+                |p, s, t| {
+                    calls.set(calls.get() + 1);
+                    wallet_merges(p, s, t)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(again, PaymentDecision::ReplayedPrefix);
+            assert_eq!(
+                calls.get(),
+                3,
+                "a served re-take never reaches the wallet again"
+            );
+        }
+
         /// On a store with no compare-and-set two presentations of one
         /// payment at once can both claim it; the wallet takes one as new
         /// and answers the other `isMerge: true`: one is served, the other
@@ -4003,6 +4088,39 @@ mod tests {
                 let text = function_text(name);
                 assert!(text.contains("read_payment_input("), "{name}");
                 assert!(text.contains("Transports::HeaderAndMultipart"), "{name}");
+            }
+        }
+
+        /// The 402's description tells the payer each form the answer
+        /// offers: a header-only 402 says the reference's sentence word for
+        /// word (`ts-stack@57c5f130`
+        /// `payment-express-middleware/src/index.ts:208`); a 402 that also
+        /// reads a multipart payment says that sentence and names the
+        /// multipart form, its `x-bsv-payment` and `body` parts.
+        #[test]
+        fn the_402_names_each_form_it_offers() {
+            let description = |transports| {
+                let challenge = PaymentDecision::Challenge {
+                    price: PRICE,
+                    derivation_prefix: "p".into(),
+                };
+                match door_reply(challenge, transports) {
+                    DoorReply::Reply { status, body, .. } => {
+                        assert_eq!(status, 402);
+                        body["description"].as_str().unwrap().to_string()
+                    }
+                    _ => panic!("a 402"),
+                }
+            };
+            let reference = "A BSV payment is required. Provide the X-BSV-Payment header.";
+            assert_eq!(description(Transports::Header), reference);
+            let both = description(Transports::HeaderAndMultipart);
+            assert!(
+                both.starts_with("A BSV payment is required. Provide the X-BSV-Payment header"),
+                "{both}"
+            );
+            for named in ["multipart/form-data", "x-bsv-payment", "body"] {
+                assert!(both.contains(named), "{both} names {named}");
             }
         }
 
