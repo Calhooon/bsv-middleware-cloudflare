@@ -184,7 +184,8 @@ pub enum PaymentRefundError {
     /// The server took the signed refund and answered it `failed`. The
     /// server may still send it later: read it with [`refund_status`] and
     /// this `txid`, and rebuild its receipt with [`recover_refund`], which
-    /// answers `None` until the server lists the refund as taken.
+    /// answers `None` while the failed refund stands alone (a refund issued
+    /// again spends the same output, so at most one is mined).
     SendFailed {
         /// The signed refund's txid.
         txid: String,
@@ -217,12 +218,19 @@ pub enum PaymentRefundError {
     /// While the payment is unproven, a storage server that serves one
     /// transaction a call (`bsv-wallet-infra-cloudflare`) usually cannot
     /// serve the payment's own ancestors, so this is the answer until the
-    /// payment is mined. It holds every candidate's txid when more than one
-    /// taken refund stands at the best status under the label: which one
-    /// the chain takes is not yet decided, and a later call, once one is
-    /// mined, answers its receipt.
+    /// payment is mined. It holds one txid when a taken refund's served
+    /// transaction does not match its listing. It holds every candidate's
+    /// txid when more than one taken refund stands at the best status
+    /// under the label, or a `failed` one stands beside a taken one: from
+    /// a payment, which one the chain takes is not decided, and a call once
+    /// one is mined answers its receipt; by derivation, both can be mined.
+    /// It holds the txids of the refunds not yet decided by the server
+    /// (`unsigned`, `unprocessed`, `nosend`, `nonfinal`), none for an action
+    /// not yet signed, and, by derivation, of a `failed` refund that was
+    /// handed to the server.
     RefundStands {
-        /// The txids of the refunds that stand.
+        /// The txids of the refunds that stand; empty when the one standing
+        /// has no txid yet.
         txids: Vec<String>,
         /// Why the receipt cannot be assembled now, for logs only.
         debug: String,
@@ -324,6 +332,12 @@ impl std::fmt::Display for PaymentRefundError {
                 f.write_str("the payment output does not cover the refund and the fee")
             }
             Self::Refund(e) => e.fmt(f),
+            Self::RefundStands { txids, debug } if txids.is_empty() => {
+                write!(
+                    f,
+                    "a refund stands; no receipt can be assembled now: {debug}"
+                )
+            }
             Self::RefundStands { txids, debug } => write!(
                 f,
                 "refund {} stands; its receipt cannot be assembled now: {debug}",
@@ -526,34 +540,42 @@ fn payment_refund_key(
 /// the client's identity key in place of the refund's txid: the derivation
 /// is [`super::refund_derivation`] of `payment`, so nothing else is needed.
 ///
-/// It lists the actions labelled [`PaymentOutpoint::refund_label`]
-/// (`listActions`, outputs and their locking scripts included) and keeps
-/// those the server took from `processAction` (`sending`, `unproven` or
-/// `completed`: never `failed`, `unsigned` or `unprocessed`) whose output 0
-/// pays the client's key under the rule's derivation. It reads each one's
-/// transaction by `getBeefForTxid`, and requires that its txid is the
-/// listed one, that it spends `payment` and that its output 0 is the
-/// listed output. Of those, it takes the `completed` one over an
-/// `unproven` one, an `unproven` one over a `sending` one: the one the
-/// chain can hold, as two refunds of one output pay one script and spend
-/// one output. It then reads each unproven ancestor the same way, until a
-/// proven one, and returns the transaction as AtomicBEEF.
+/// It lists every action labelled [`PaymentOutpoint::refund_label`], the
+/// failed ones too (`listActions`, outputs and their locking scripts
+/// included: the label alone, then beside the reference's failed-actions
+/// label), and keeps those whose output 0 pays the client's key under the
+/// rule's derivation and whose transaction, when its bytes can be read by
+/// `getBeefForTxid`, spends `payment`. A taken refund (`sending`,
+/// `unproven`, `completed`) must be served, with its txid the listed one
+/// and its output 0 the listed output. It answers by their statuses:
 ///
-/// `Ok(None)`: no taken refund of `payment` stands under its label, or the
-/// one standing does not pay the rule's key (a refund made under another
-/// derivation). No answer is final: a refund the server revives later (a
-/// `failed` one it sends after all) is found by a later call, and a
-/// receipt recovered from a `sending` or `unproven` refund can still end
-/// failed, as `Ok`'s can.
+/// - a `completed` refund: its receipt.
+/// - otherwise a taken one: its receipt, an `unproven` one over a
+///   `sending` one: the one the chain can hold, as every refund of one
+///   output spends that output. When two stand at the best status, or a
+///   `failed` refund with a txid stands beside it,
+///   [`PaymentRefundError::RefundStands`] with every txid: which one the
+///   chain takes is not decided; call again when one is mined.
+/// - otherwise, one not yet decided (`unsigned`, `unprocessed`, `nosend`,
+///   `nonfinal`): [`PaymentRefundError::RefundStands`].
+/// - otherwise `Ok(None)`: no refund of `payment` stands but, perhaps, a
+///   `failed` one. A refund issued again spends the same output as any
+///   refund the server sends after all, so at most one is mined: issuing
+///   again cannot pay twice.
+///
+/// It then reads each unproven ancestor of the answered refund the same
+/// way, until a proven one, and returns the transaction as AtomicBEEF. No
+/// answer is final: a refund the server sends after all is found by a
+/// later call, and a receipt recovered from a `sending` or `unproven`
+/// refund can still end failed, as `Ok`'s can.
 ///
 /// [`PaymentRefundError::RefundStands`] FOLLOWS A SEND: THE REFUND STANDS
 /// ON THE SERVER AND ITS RECEIPT CANNOT BE ASSEMBLED NOW. A DOOR MUST NOT
 /// ISSUE ANOTHER REFUND ON IT: it keeps what it owes and calls again
 /// later. It is the answer when a `getBeefForTxid` call fails, when the
-/// server does not serve the refund or an unproven ancestor of it, and,
-/// with every candidate's txid, when two or more refunds stand at the
-/// best status (which one the chain takes is not yet decided; a call once
-/// one is mined answers its receipt). While the payment is unproven, a
+/// server does not serve the refund or an unproven ancestor of it, when
+/// the transaction served does not match its listing, and for the refunds
+/// above. While the payment is unproven, a
 /// storage server that serves one transaction a call
 /// (`bsv-wallet-infra-cloudflare`) usually cannot serve the payment's own
 /// ancestors, so the answer is [`PaymentRefundError::RefundStands`] until
@@ -880,8 +902,12 @@ fn classify_create_error(payment: &PaymentOutpoint, refusal: &Refusal) -> Paymen
     let member = |name: &str| data.and_then(|d| d.get(name)).and_then(Value::as_str);
     let this_output =
         member("outpoint").is_none_or(|o| o.eq_ignore_ascii_case(&payment.outpoint()));
-    // The mark is written here alone: the server's words never carry it.
-    let unmarked = text.replace(REASON_MARK, " [reason ");
+    // The mark is written here alone: the server's words never carry it,
+    // rewritten until none is left.
+    let mut unmarked = text.to_string();
+    while unmarked.contains(REASON_MARK) {
+        unmarked = unmarked.replace(REASON_MARK, " [reason ");
+    }
     if member("code") == Some(INPUT_UNAVAILABLE_CODE) && this_output {
         let debug = match member("reason") {
             Some(word) => match InputUnavailableReason::of_word(word) {
@@ -1107,7 +1133,6 @@ fn status_from_list(result: &Value, refund_txid: &str) -> Result<RefundStatus, P
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::refund::recover::list_args;
     use bsv_middleware_core::brc29::expected_locking_script;
     use bsv_sdk::script::{LockingScript, UnlockingScript};
     use bsv_sdk::transaction::{MerklePath, TransactionInput, TransactionOutput};
@@ -1380,15 +1405,45 @@ mod tests {
         }
     }
 
+    /// The failed-actions label of the reference (`specOpFailedActions`),
+    /// as `bsv-wallet-infra-cloudflare` serves it.
+    const FAILED_ACTIONS_LABEL_ID: &str =
+        "97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153";
+
+    /// Whether the server lists `action` for `args`, as
+    /// `bsv-wallet-infra-cloudflare` 0.7.11 does: a `failed` action only
+    /// when the failed-actions label is named, any other only when it is
+    /// not.
+    fn served_in(args: &Value, action: &Value) -> bool {
+        let failed_only = args["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == FAILED_ACTIONS_LABEL_ID);
+        (action["status"] == "failed") == failed_only
+    }
+
+    /// An action as the server lists it before it was signed: no txid.
+    fn no_txid(mut action: Value) -> Value {
+        action["txid"] = json!("");
+        action
+    }
+
     /// The server's reads: the action it holds under the label, as its
-    /// `listActions` lists it (no `failed` action), and the transactions
-    /// it serves by `getBeefForTxid`.
+    /// `listActions` lists it, and the transactions it serves by
+    /// `getBeefForTxid`.
     impl RecoverStorage for FakeServer {
         async fn list_actions(&mut self, args: Value) -> Result<Value, String> {
             self.calls.push("listActions".into());
             assert_eq!(args["includeOutputs"], json!(true));
             assert_eq!(args["includeOutputLockingScripts"], json!(true));
-            let asked = args["labels"][0].as_str().unwrap();
+            let asked = args["labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|l| *l != FAILED_ACTIONS_LABEL_ID)
+                .unwrap();
             let status = match (self.listed_status, self.answer) {
                 (Some(status), _) => status,
                 (None, Answer::Failed) => "failed",
@@ -1396,11 +1451,15 @@ mod tests {
                 (None, Answer::Error | Answer::Dropped) => "unproven",
             };
             let actions = match (&self.label, &self.processed_raw) {
-                (Some(label), Some(raw)) if label == asked && status != "failed" => {
+                (Some(label), Some(raw)) if label == asked => {
                     vec![listed_action(raw, status)]
                 }
                 _ => vec![],
             };
+            let actions: Vec<Value> = actions
+                .into_iter()
+                .filter(|a| served_in(&args, a))
+                .collect();
             Ok(json!({"totalActions": actions.len(), "actions": actions}))
         }
 
@@ -1451,31 +1510,46 @@ mod tests {
     }
 
     /// A server holding several actions under one label, listed newest
-    /// first as the server lists them, each served by `getBeefForTxid`,
-    /// and the proven payment they spend.
+    /// first as the server lists them (a `failed` one only under the
+    /// failed-actions label), each served by `getBeefForTxid`, and the
+    /// proven payment they spend.
     struct Listed {
-        /// `(status, raw transaction)`, newest first.
-        actions: Vec<(&'static str, Vec<u8>)>,
+        /// The actions as `listActions` lists them, newest first.
+        actions: Vec<Value>,
+        /// The transactions `getBeefForTxid` serves.
+        raws: Vec<Vec<u8>>,
         parent_txid: String,
         parent_raw: Vec<u8>,
         parent_proof: Option<String>,
+        /// The `listActions` arguments, as sent.
+        sent: Vec<Value>,
+    }
+
+    impl Listed {
+        /// With `action` listed after the others (older).
+        fn with(mut self, action: Value) -> Self {
+            self.actions.push(action);
+            self
+        }
     }
 
     impl RecoverStorage for Listed {
-        async fn list_actions(&mut self, _args: Value) -> Result<Value, String> {
+        async fn list_actions(&mut self, args: Value) -> Result<Value, String> {
             let actions: Vec<Value> = self
                 .actions
                 .iter()
-                .map(|(status, raw)| listed_action(raw, status))
+                .filter(|a| served_in(&args, a))
+                .cloned()
                 .collect();
+            self.sent.push(args);
             Ok(json!({"totalActions": actions.len(), "actions": actions}))
         }
 
         async fn get_beef_for_txid(&mut self, txid: &str) -> Result<Value, String> {
-            if let Some((_, raw)) = self
-                .actions
+            if let Some(raw) = self
+                .raws
                 .iter()
-                .find(|(_, raw)| signer::compute_txid(raw) == txid)
+                .find(|raw| signer::compute_txid(raw) == txid)
             {
                 return Ok(json!({"txid": txid, "rawTx": hex::encode(raw),
                                  "merklePath": null, "proven": false}));
@@ -2168,6 +2242,7 @@ mod tests {
                 server.calls,
                 vec![
                     "listActions".to_string(),
+                    "listActions".to_string(),
                     format!("getBeefForTxid {}", ok.txid),
                     format!("getBeefForTxid {}", server.payment.txid),
                 ]
@@ -2183,14 +2258,27 @@ mod tests {
         }
     }
 
-    /// The recovery asks for the refund's label with its outputs.
-    #[test]
-    fn the_recovery_lists_by_the_label_with_outputs() {
-        let p = payment();
-        assert_eq!(
-            list_args(&p.refund_label()),
-            json!({"labels": [p.refund_label()], "labelQueryMode": "any",
+    /// The recovery lists the refund's label twice, with the outputs and
+    /// their locking scripts: alone (every action but a failed one) and
+    /// beside the failed-actions label (the failed ones).
+    #[tokio::test]
+    async fn the_recovery_lists_every_action_under_the_label() {
+        let server = server_with_payment(1_000, Answer::Sending);
+        let p = server.payment.clone();
+        let script = refund_script();
+        let w = wanted(&p, &script);
+        let mut storage = listed(&server, vec![]);
+        assert!(recover_with(&mut storage, &w).await.unwrap().is_none());
+        let each = |labels: Value| {
+            json!({"labels": labels, "labelQueryMode": "any",
                    "includeOutputs": true, "includeOutputLockingScripts": true, "limit": 100})
+        };
+        assert_eq!(
+            storage.sent,
+            vec![
+                each(json!([p.refund_label()])),
+                each(json!([FAILED_ACTIONS_LABEL_ID, p.refund_label()])),
+            ]
         );
     }
 
@@ -2212,26 +2300,34 @@ mod tests {
         assert!(recover_with(&mut server, &w).await.unwrap().is_none());
     }
 
-    /// A failed action, an unsigned or unprocessed one, or none at all,
-    /// answers `None`.
+    /// From a payment, a failed refund alone, or none at all, answers
+    /// `None`: a refund issued again spends the same output, so at most one
+    /// is mined. An action not yet decided (`unsigned`, `unprocessed`,
+    /// `nosend`, `nonfinal`) stands.
     #[tokio::test]
-    async fn no_taken_refund_answers_none() {
+    async fn from_a_payment_a_failed_refund_alone_answers_none() {
         let mut failed = server_with_payment(1_000, Answer::Failed);
         let (_, script) = issue(&mut failed, 977).await;
         let paid = failed.payment.clone();
         let w = wanted(&paid, &script);
         assert!(recover_with(&mut failed, &w).await.unwrap().is_none());
 
-        for status in ["unsigned", "unprocessed", "nosend", "failed"] {
+        let mut server = server_with_payment(1_000, Answer::Dropped);
+        let (_, script) = issue(&mut server, 977).await;
+        server.listed_status = Some("failed");
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        assert!(recover_with(&mut server, &w).await.unwrap().is_none());
+
+        for status in ["unsigned", "unprocessed", "nosend", "nonfinal"] {
             let mut server = server_with_payment(1_000, Answer::Dropped);
-            let (_, script) = issue(&mut server, 977).await;
+            let (err, script) = issue(&mut server, 977).await;
+            let txid = err.unwrap_err().txid().unwrap().to_string();
             server.listed_status = Some(status);
             let paid = server.payment.clone();
             let w = wanted(&paid, &script);
-            assert!(
-                recover_with(&mut server, &w).await.unwrap().is_none(),
-                "{status}"
-            );
+            let err = recover_with(&mut server, &w).await.unwrap_err();
+            assert_eq!(standing(err), vec![txid], "{status}");
         }
 
         let mut none = server_with_payment(1_000, Answer::Sending);
@@ -2245,7 +2341,7 @@ mod tests {
         let paid = none.payment.clone();
         let w = wanted(&paid, &script);
         assert!(recover_with(&mut none, &w).await.unwrap().is_none());
-        assert_eq!(none.calls, vec!["listActions"]);
+        assert_eq!(none.calls, vec!["listActions", "listActions"]);
     }
 
     /// A transaction that does not spend the payment output is not its
@@ -2319,7 +2415,12 @@ mod tests {
 
     fn listed(server: &FakeServer, actions: Vec<(&'static str, Vec<u8>)>) -> Listed {
         Listed {
-            actions,
+            actions: actions
+                .iter()
+                .map(|(status, raw)| listed_action(raw, status))
+                .collect(),
+            raws: actions.into_iter().map(|(_, raw)| raw).collect(),
+            sent: vec![],
             parent_txid: server.payment.txid.clone(),
             parent_raw: server.parent_raw.clone(),
             parent_proof: server.parent_proof.clone(),
@@ -2368,6 +2469,11 @@ mod tests {
             );
             let err = recover_with(&mut storage, &w).await.unwrap_err();
             assert_eq!(err.txid(), None);
+            assert!(
+                err.to_string()
+                    .contains("which one the chain takes is not decided"),
+                "{err}"
+            );
             assert_eq!(standing(err), both, "{status}");
         }
     }
@@ -2422,10 +2528,202 @@ mod tests {
         );
         let mut both = vec![older_txid, signer::compute_txid(&newer)];
         both.sort();
-        assert_eq!(
-            standing(recover_with(&mut storage, &w).await.unwrap_err()),
-            both
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert!(err.to_string().contains("both can be mined"), "{err}");
+        assert_eq!(standing(err), both);
+    }
+
+    /// Two refunds from the server's coins under one derivation the door
+    /// chose, at 600 and 500 satoshis, each signed against its own server:
+    /// the older, the newer, a server holding the proven payment, and what
+    /// the recovery by that derivation looks for.
+    async fn two_refunds_under_one_derivation() -> (Vec<u8>, Vec<u8>, FakeServer, Wanted<'static>) {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
+        let client = identity(CLIENT_KEY);
+        let prefix = to_base64(&[7u8; 32]);
+        let suffix = to_base64(&[9u8; 32]);
+        let label = crate::refund::derivation::derivation_label(&prefix, &suffix).unwrap();
+        let script: &'static str = Box::leak(
+            refund_locking_script(&wallet, &client, &prefix, &suffix)
+                .unwrap()
+                .into_boxed_str(),
         );
+        let labels = [label.clone()];
+        let mut raws = Vec::new();
+        for satoshis in [600, 500] {
+            let mut server = server_with_payment(1_000, Answer::Sending);
+            crate::refund::refund_from_coins(&mut server, &wallet, script, satoshis, "r", &labels)
+                .await
+                .unwrap();
+            raws.push(server.processed_raw.clone().unwrap());
+        }
+        let w = Wanted {
+            label,
+            locking_script: script,
+            spends: None,
+            derivation_prefix: prefix,
+            derivation_suffix: suffix,
+            sender_identity_key: identity(SERVER_KEY),
+        };
+        (
+            raws[0].clone(),
+            raws[1].clone(),
+            server_with_payment(1_000, Answer::Sending),
+            w,
+        )
+    }
+
+    /// By derivation, a refund handed to the server stands until the
+    /// server takes it: `sending` answers its receipt, and once it is
+    /// `failed` with its txid it stands, never `None` (the server may send
+    /// it after all, and a refund issued again spends other coins).
+    #[tokio::test]
+    async fn by_derivation_a_failed_refund_with_its_txid_stands() {
+        let (older, _, server, w) = two_refunds_under_one_derivation().await;
+        let txid = signer::compute_txid(&older);
+        let mut storage = listed(&server, vec![("sending", older.clone())]);
+        assert_eq!(txid_of(recover_with(&mut storage, &w).await), txid);
+        let mut storage = listed(&server, vec![("failed", older)]);
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert_eq!(err.txid(), Some(txid.as_str()));
+        assert_eq!(standing(err), vec![txid]);
+    }
+
+    /// By derivation, an action not yet decided stands, with no txid as
+    /// with one; a failed action with no txid was never handed over, and
+    /// alone answers `None`.
+    #[tokio::test]
+    async fn by_derivation_an_undecided_refund_stands() {
+        let (older, _, server, w) = two_refunds_under_one_derivation().await;
+        let txid = signer::compute_txid(&older);
+        for status in ["unsigned", "unprocessed", "nosend", "nonfinal"] {
+            let mut storage = listed(&server, vec![(status, older.clone())]);
+            let err = recover_with(&mut storage, &w).await.unwrap_err();
+            assert_eq!(standing(err), vec![txid.clone()], "{status}");
+
+            let mut storage = listed(&server, vec![]).with(no_txid(listed_action(&older, status)));
+            let err = recover_with(&mut storage, &w).await.unwrap_err();
+            assert!(standing(err).is_empty(), "{status}");
+        }
+        let mut storage = listed(&server, vec![]).with(no_txid(listed_action(&older, "failed")));
+        assert!(recover_with(&mut storage, &w).await.unwrap().is_none());
+    }
+
+    /// By derivation, a failed refund with its txid beside an `unproven`
+    /// one stands with both (both can be mined); beside a `completed` one,
+    /// the completed one is answered.
+    #[tokio::test]
+    async fn by_derivation_a_failed_refund_beside_a_taken_one() {
+        let (older, newer, server, w) = two_refunds_under_one_derivation().await;
+        let mut both = vec![signer::compute_txid(&older), signer::compute_txid(&newer)];
+        both.sort();
+        let mut storage = listed(
+            &server,
+            vec![("unproven", newer.clone()), ("failed", older.clone())],
+        );
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert!(err.to_string().contains("both can be mined"), "{err}");
+        assert_eq!(standing(err), both);
+
+        let mut storage = listed(
+            &server,
+            vec![("completed", newer.clone()), ("failed", older)],
+        );
+        assert_eq!(
+            txid_of(recover_with(&mut storage, &w).await),
+            signer::compute_txid(&newer)
+        );
+    }
+
+    /// By derivation, two `completed` refunds (a derivation used twice):
+    /// the older is answered.
+    #[tokio::test]
+    async fn by_derivation_two_completed_refunds_answer_the_older() {
+        let (older, newer, server, w) = two_refunds_under_one_derivation().await;
+        let mut storage = listed(
+            &server,
+            vec![("completed", newer), ("completed", older.clone())],
+        );
+        assert_eq!(
+            txid_of(recover_with(&mut storage, &w).await),
+            signer::compute_txid(&older)
+        );
+    }
+
+    /// From a payment, a failed refund with its txid beside an `unproven`
+    /// one stands with both (which one the chain takes is not decided);
+    /// beside a `completed` one, the completed one. An action not yet
+    /// decided stands, with no txid as with one; one whose bytes spend
+    /// another output is not the payment's refund.
+    #[tokio::test]
+    async fn from_a_payment_a_failed_refund_beside_a_taken_one() {
+        let (older, newer, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let mut both = vec![signer::compute_txid(&older), signer::compute_txid(&newer)];
+        both.sort();
+        let mut storage = listed(
+            &server,
+            vec![("unproven", newer.clone()), ("failed", older.clone())],
+        );
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which one the chain takes is not decided"),
+            "{err}"
+        );
+        assert_eq!(standing(err), both);
+
+        let mut storage = listed(
+            &server,
+            vec![("completed", newer.clone()), ("failed", older.clone())],
+        );
+        assert_eq!(
+            txid_of(recover_with(&mut storage, &w).await),
+            signer::compute_txid(&newer)
+        );
+
+        let mut storage = listed(&server, vec![]).with(no_txid(listed_action(&older, "unsigned")));
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert!(standing(err).is_empty());
+
+        let other = PaymentOutpoint {
+            txid: paid.txid.clone(),
+            vout: 1,
+        };
+        let mut elsewhere = wanted(&paid, &script);
+        elsewhere.spends = Some(&other);
+        let mut storage = listed(&server, vec![("unsigned", older)]);
+        assert!(recover_with(&mut storage, &elsewhere)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A taken refund whose served transaction does not match its listing
+    /// stands, with its txid, on both paths.
+    #[tokio::test]
+    async fn a_taken_refund_whose_bytes_do_not_check_stands() {
+        let (older, _, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let txid = signer::compute_txid(&older);
+        let mut action = listed_action(&older, "unproven");
+        action["outputs"][0]["satoshis"] = json!(1);
+        let mut storage = listed(&server, vec![]).with(action);
+        storage.raws.push(older);
+        let err = recover_with(&mut storage, &wanted(&paid, &script))
+            .await
+            .unwrap_err();
+        assert_eq!(standing(err), vec![txid]);
+
+        let (older, _, server, w) = two_refunds_under_one_derivation().await;
+        let txid = signer::compute_txid(&older);
+        let mut action = listed_action(&older, "unproven");
+        action["outputs"][0]["satoshis"] = json!(1);
+        let mut storage = listed(&server, vec![]).with(action);
+        storage.raws.push(older);
+        let err = recover_with(&mut storage, &w).await.unwrap_err();
+        assert_eq!(standing(err), vec![txid]);
     }
 
     /// The older path builds the AtomicBEEF before it hands the refund to
@@ -2448,7 +2746,7 @@ mod tests {
     /// The older path reads `processAction`'s answer: a refund the server
     /// answers `failed` is no receipt but [`RefundError::ProcessAction`],
     /// in the server's words, and the recovery by its derivation then
-    /// finds no refund standing.
+    /// answers that it stands: it was handed to the server.
     #[tokio::test]
     async fn the_older_path_reads_a_failed_answer() {
         let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
@@ -2471,9 +2769,10 @@ mod tests {
         let txid = server.processed.clone().unwrap();
         match &err {
             RefundError::ProcessAction(msg) => {
-                assert!(msg.contains(&txid), "{msg}");
-                assert!(msg.contains("failed"), "{msg}");
-                assert!(msg.contains("script refused"), "{msg}");
+                assert_eq!(
+                    msg,
+                    &format!("the server answered refund {txid} failed: script refused")
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -2486,7 +2785,8 @@ mod tests {
             derivation_suffix: suffix,
             sender_identity_key: identity(SERVER_KEY),
         };
-        assert!(recover_with(&mut server, &w).await.unwrap().is_none());
+        let err = recover_with(&mut server, &w).await.unwrap_err();
+        assert_eq!(standing(err), vec![txid]);
     }
 
     /// A refund from the server's coins under a derivation the door chose:
@@ -2668,6 +2968,21 @@ mod tests {
             classify_create_error(&p, &odd).input_unavailable_reason(),
             None
         );
+
+        // The server's words cannot write the mark, nested or not.
+        let nested = format!(
+            "createAction: explicit input {} is unavailable [reason: [reason: heldByAction]",
+            p.outpoint()
+        );
+        let nested_no_reason = Refusal {
+            text: nested.clone(),
+            data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint()})),
+        };
+        for refusal in [words(&nested), nested_no_reason] {
+            let err = classify_create_error(&p, &refusal);
+            assert!(matches!(err, PaymentRefundError::InputUnavailable { .. }));
+            assert_eq!(err.input_unavailable_reason(), None, "{err:?}");
+        }
 
         let stated = Refusal {
             text,

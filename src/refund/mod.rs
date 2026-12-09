@@ -76,6 +76,9 @@ pub enum RefundError {
     Signing(String),
     /// processAction call to storage server failed, or the server answered
     /// the refund `failed`. The server may hold the refund and send it.
+    /// `bsv-wallet-infra-cloudflare` answers `failed` for a refund its own
+    /// check refused before any broadcast, and does not broadcast it; this
+    /// crate reads the server's answer, not what the server did.
     ProcessAction(String),
     /// BEEF envelope construction failed. Answered by [`issue_refund`] and
     /// [`issue_refund_with_derivation`] alone, before `processAction`: the
@@ -205,11 +208,15 @@ pub async fn issue_refund(
 /// answer for the refund, is [`RefundError::ProcessAction`], which means
 /// it may have been sent. AFTER [`RefundError::ProcessAction`] THE DOOR
 /// CALLS [`recover_refund_by_derivation`] with the saved derivation:
-/// `Ok(None)` means no refund stands under it, and the door may issue the
-/// refund again under a NEW derivation; a receipt means the refund was
-/// taken; [`PaymentRefundError::RefundStands`] means it stands, and the
-/// door issues no other. A refund of a payment is made with
-/// [`issue_refund_from_payment`], which needs no saved derivation.
+/// `Ok(None)` means no refund under it was ever handed to the server, and
+/// the door may issue the refund again under a NEW derivation; a receipt
+/// means the refund was taken; [`PaymentRefundError::RefundStands`] means
+/// it stands, and the door issues no other. A refund the server answered
+/// `failed` after it was handed over stands for good on this path: the
+/// door holds its claim (an unpaid refund, never a second payment). A
+/// refund of a payment is made with [`issue_refund_from_payment`], which
+/// needs no saved derivation and whose retry is always safe: every refund
+/// of one payment spends the same output.
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_refund_with_derivation(
     server_key: &str,
@@ -267,19 +274,33 @@ pub async fn issue_refund_with_derivation(
 ///
 /// A DOOR CALLS IT with the derivation it saved before the call, when it
 /// holds no receipt: after [`RefundError::ProcessAction`], and on a restart
-/// with a refund whose outcome it does not know. It finds the action by
-/// the derivation's label and answers as [`recover_refund`] does, with
-/// the same checks (the action taken, output 0 paying the client's key
-/// under that derivation) save the outpoint, which this path has none of.
-/// Of two or more taken refunds under the label (a derivation used
-/// twice), it returns the `completed` one over an `unproven` one, an
-/// `unproven` one over a `sending` one, and none when two or more stand
-/// at the best status.
+/// with a refund whose outcome it does not know. It lists every action
+/// under the derivation's label, the failed ones too, keeps those whose
+/// output 0 pays the client's key under that derivation, and answers by
+/// their statuses:
 ///
-/// `Ok(None)`: no taken refund stands under that label; the door may issue
-/// the refund again, under a NEW derivation. No answer is final. A receipt
-/// recovered from a `sending` or `unproven` refund can still end failed,
-/// as `Ok`'s can.
+/// - a `completed` refund: its receipt. Two `completed` refunds come only
+///   from one derivation used twice: the older is answered. A derivation
+///   used twice can pay twice, and no recovery undoes it.
+/// - otherwise a taken one (`sending`, `unproven`): its receipt, an
+///   `unproven` one over a `sending` one. When two stand at the best
+///   status, or a `failed` refund with a txid stands beside it,
+///   [`PaymentRefundError::RefundStands`] with every txid: the refunds of
+///   this path spend other coins, so both can be mined.
+/// - otherwise, a `failed` refund with a txid (it was handed to the
+///   server, which may still send it), or one not yet decided
+///   (`unsigned`, `unprocessed`, `nosend`, `nonfinal`):
+///   [`PaymentRefundError::RefundStands`]. A refund the server answered
+///   `failed` after it was handed over STANDS FOR GOOD on this path: the
+///   door holds its claim, an unpaid refund, never a second payment. The
+///   remedy is the refund from the payment
+///   ([`issue_refund_from_payment`]), whose retry is always safe.
+/// - `Ok(None)` only when no action under the label was ever handed to
+///   the server (none listed, or `failed` with no txid): the door may
+///   issue the refund again, under a NEW derivation.
+///
+/// A receipt recovered from a `sending` or `unproven` refund can still end
+/// failed, as `Ok`'s can.
 ///
 /// [`PaymentRefundError::RefundStands`] FOLLOWS A SEND: THE REFUND STANDS
 /// ON THE SERVER AND ITS RECEIPT CANNOT BE ASSEMBLED NOW. A DOOR MUST NOT
@@ -288,8 +309,9 @@ pub async fn issue_refund_with_derivation(
 /// server does not serve the refund or an unproven ancestor of it (while
 /// the refund's inputs are unproven, a storage server that serves one
 /// transaction a call, as `bsv-wallet-infra-cloudflare` does, usually
-/// cannot serve their ancestors), and when two refunds stand at the best
-/// status. A failed session or `listActions` call is
+/// cannot serve their ancestors), when the transaction served does not
+/// match its listing, and for the refunds above. A failed session or
+/// `listActions` call is
 /// [`PaymentRefundError::ListActions`]. A derivation that is not one
 /// [`issue_refund_with_derivation`] takes is
 /// [`PaymentRefundError::Refund`] with [`RefundError::KeyDerivation`],
@@ -399,7 +421,7 @@ async fn refund_from_coins<S: payment::RefundStorage>(
         .map_err(RefundError::ProcessAction)?;
     if let Some(log) = payment::failed_in_answer(&answer, &txid) {
         return Err(RefundError::ProcessAction(format!(
-            "the server answered refund {txid} failed and did not broadcast it: {log}"
+            "the server answered refund {txid} failed: {log}"
         )));
     }
 

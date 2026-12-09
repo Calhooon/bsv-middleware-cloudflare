@@ -27,33 +27,44 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   payment: the refund's prefix is no longer a nonce, and `originator` is not used. Two refunds of one output pay one
   locking script; only one can be mined.
 - `refund::recover_refund(server_key, client_identity_key, &PaymentOutpoint, storage_url) -> Result<Option<RefundInfo>,
-  PaymentRefundError>`: lists the refund's action by its label with its outputs, takes the one the server took
-  (`sending`, `unproven`, `completed`) whose output 0 pays the rule's key, reads its transaction by `getBeefForTxid`,
-  checks that it spends the payment, and returns the same refund `Ok` returns (txid, derivation, amount, sender; its
-  unproven ancestors read the same way, down to proven ones). Its AtomicBEEF may differ from `Ok`'s bytes: once the
-  refund is mined it carries the refund's own proof. Of two or more taken refunds under the label it returns the one the
-  chain can hold, `completed` over `unproven`, `unproven` over `sending`. `Ok(None)` when no such refund stands; no
-  answer is final, and a receipt recovered from a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
+  PaymentRefundError>`: lists every action under the refund's label with its outputs, the failed ones too (the label
+  alone, then beside the reference's failed-actions label), keeps those whose output 0 pays the rule's key and whose
+  transaction, when `getBeefForTxid` serves it, spends the payment, and returns the same refund `Ok` returns (txid,
+  derivation, amount, sender; its unproven ancestors read the same way, down to proven ones). Its AtomicBEEF may differ
+  from `Ok`'s bytes: once the refund is mined it carries the refund's own proof. It answers a `completed` refund;
+  otherwise the taken one the chain can hold, `unproven` over `sending`, or `RefundStands` with every txid when two
+  stand at the best status or a `failed` refund with a txid stands beside it; with none taken, `RefundStands` for one
+  not yet decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`). `Ok(None)` otherwise: a refund issued again spends
+  the same output as any refund the server sends after all, so issuing again cannot pay twice. A receipt recovered from
+  a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
 - New variant `PaymentRefundError::RefundStands { txids: Vec<String>, debug: String }`, answered by `recover_refund`
   and `recover_refund_by_derivation` alone. IT FOLLOWS A SEND: THE REFUND STANDS ON THE SERVER AND ITS RECEIPT CANNOT BE
   ASSEMBLED NOW. A DOOR MUST NOT ISSUE ANOTHER REFUND ON IT: it calls the recovery again later. It is the answer when a
-  `getBeefForTxid` call fails, when the server does not serve the refund or an unproven ancestor of it, and, with every
-  candidate's txid, when two or more taken refunds stand at the best status (which one the chain takes is not yet
-  decided). While the payment is unproven, a storage server that serves one transaction a call
+  `getBeefForTxid` call fails, when the server does not serve the refund or an unproven ancestor of it, when the
+  transaction served does not match its listing, and for the refunds each recovery's rule names, with every
+  candidate's txid (none for an action not yet signed): from a payment, which one the chain takes is not decided; by
+  derivation, both can be mined. While the payment is unproven, a storage server that serves one transaction a call
   (`bsv-wallet-infra-cloudflare`) usually cannot serve the payment's own ancestors, so a recovery answers it until the
   payment is mined: the usual case for a refund made soon after its payment. `PaymentRefundError::txid()` gives its
   txid when it names one. No recovery answers `RefundError::BeefConstruction`.
 - The older path: `refund::issue_refund` builds its AtomicBEEF before `processAction`, and reads `processAction`'s
-  answer: a refund the server answers `failed` returns no receipt but `RefundError::ProcessAction`, in the server's words.
-  `refund::issue_refund_with_derivation(…, derivation_prefix, derivation_suffix)` takes a derivation the door chose and
-  saved before the call; its action carries the label `refund derivation <prefix hex> <suffix hex>`, and
-  `refund::recover_refund_by_derivation` rebuilds its receipt, as `recover_refund` does. `issue_refund` is documented as
-  superseded.
+  answer: a refund the server answers `failed` returns no receipt but `RefundError::ProcessAction`, carrying the
+  server's answer (`bsv-wallet-infra-cloudflare` answers `failed` for a refund its own check refused before any
+  broadcast, and does not broadcast it). `refund::issue_refund_with_derivation(…, derivation_prefix,
+  derivation_suffix)` takes a derivation the door chose and saved before the call; its action carries the label
+  `refund derivation <prefix hex> <suffix hex>`, and `refund::recover_refund_by_derivation` rebuilds its receipt. It
+  lists every action under the label, the failed ones too, and answers a `completed` refund (of two, from a derivation
+  used twice, the older: a derivation used twice can pay twice, and no recovery undoes it), otherwise a taken one as
+  `recover_refund` does, otherwise `RefundStands` for a `failed` refund with a txid or one not yet decided. `Ok(None)`
+  ONLY WHEN NO ACTION UNDER THE LABEL WAS EVER HANDED TO THE SERVER: the refunds of this path spend other coins, so a
+  refund the server answered `failed` after it was handed over stands for good here, and the door holds its claim.
+  `issue_refund` is documented as superseded.
 - The storage server's refusals are read by their `data` first: a refund's failed `createAction` is classified by
   `data.code` and `data.reason` (`ERR_INPUT_UNAVAILABLE`), and by its words for a server that answers in words alone.
   `PaymentRefundError::input_unavailable_reason()` returns `Option<refund::InputUnavailableReason>` (`HeldByAction`,
   `Spent`, `Unknown`, `SourceFailed`, `SourcePending`), read from the server's `data.reason` alone and for those reasons
-  alone. New variant `PaymentRefundError::NamedInputsShort { debug }`:
+  alone; the server's words never write the mark it is read from. New variant
+  `PaymentRefundError::NamedInputsShort { debug }`:
   under `namedInputsOnly`, the payment's output does not cover the refund and the fee. IT NEVER FOLLOWS A SEND.
   `InputUnavailable`'s docs state the wait for a held output: `bsv-wallet-infra-cloudflare` releases it after 30
   minutes, its monitor running every 5, so a door answers "wait" with a `Retry-After` of at least 35 minutes.
@@ -73,8 +84,11 @@ the refund's outcome unknown), call `refund::recover_refund`. A door on the olde
 `recover_refund_by_derivation`. THE OLDER PATH'S ORDER: FROM `issue_refund` AND `issue_refund_with_derivation`,
 `RefundError::BeefConstruction` NOW MEANS NOT SENT; `RefundError::ProcessAction` (A FAILED CALL, OR THE SERVER'S
 `failed` ANSWER FOR THE REFUND) MEANS IT MAY HAVE BEEN SENT. After it a door on the saved-derivation path calls
-`recover_refund_by_derivation`: `None` means no refund stands, and it may issue again under a NEW derivation; a receipt
-means it was taken; `PaymentRefundError::RefundStands` means it stands. After `ProcessAction` from plain
+`recover_refund_by_derivation`: `None` means no refund under the derivation was ever handed to the server, and it may
+issue again under a NEW derivation; a receipt means it was taken; `PaymentRefundError::RefundStands` means it stands,
+and a refund the server answered `failed` after it was handed over stands for good on that path: the door holds its
+claim, and the remedy is the refund from the payment, whose retry is always safe. After `recover_refund`, `None` means
+the door may issue again from the payment: the refund spends the same output. After `ProcessAction` from plain
 `issue_refund`, which has no recovery, a door holds the claim. `PaymentRefundError::RefundStands` FOLLOWS A SEND: A
 DOOR MUST NOT ISSUE ANOTHER REFUND ON IT; it calls the recovery again later. A host that matches
 `PaymentRefundError` exhaustively already has a wildcard arm (the enum is `non_exhaustive`). THE NEW VARIANT
