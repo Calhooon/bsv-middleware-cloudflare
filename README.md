@@ -426,22 +426,43 @@ output. The prefix is therefore not a nonce. Known answers:
 
 - `refund::recover_refund(server_key, client_identity_key, &payment, storage_url)`: after
   `PaymentRefundError::ProcessAction`, after `PaymentRefundError::SendFailed`, and on a restart with a refund whose
-  outcome is unknown. It lists the refund's action by its label (`refund <txid>.<vout>`), takes the one the server took
-  whose output 0 pays the rule's key and whose transaction spends the payment, and returns exactly what `Ok` returns.
-  `Ok(None)`: no such refund stands (or the one standing was made under another derivation). No answer is final: a
-  refund the server revives later is found by a later call.
+  outcome is unknown. It lists the refund's action by its label (`refund <txid>.<vout>`), keeps those the server took
+  whose output 0 pays the rule's key and whose transaction spends the payment, and returns the one the chain can hold:
+  `completed` over `unproven`, `unproven` over `sending`. The receipt is the same refund `Ok` returns (txid,
+  derivation, amount, sender); its AtomicBEEF may differ from `Ok`'s bytes (once the refund is mined it carries the
+  refund's own proof). `Ok(None)`: no such refund stands (or the one standing was made under another derivation). No
+  answer is final: a refund the server revives later is found by a later call, and a receipt recovered from a
+  `sending` or `unproven` refund can still end failed, as `Ok`'s can.
 - `refund::issue_refund_with_derivation(..., derivation_prefix, derivation_suffix)`: the older path (a refund from the
   server's own coins) under a derivation the door chose and SAVED BEFORE THE CALL (two standard base64 strings of 1 to
-  64 bytes each); `refund::recover_refund_by_derivation` rebuilds its receipt from that derivation. `refund::issue_refund`
-  is superseded. On the older path `RefundError::BeefConstruction` MEANS NOT SENT; `RefundError::ProcessAction` MEANS IT
-  MAY HAVE BEEN SENT.
+  64 bytes each); `refund::recover_refund_by_derivation` rebuilds its receipt from that derivation, as `recover_refund`
+  does (two refunds under one derivation: the one the chain can hold, or none). `refund::issue_refund` is superseded.
+  From `issue_refund` and `issue_refund_with_derivation`, `RefundError::BeefConstruction` MEANS NOT SENT;
+  `RefundError::ProcessAction` (a failed call, or the server's `failed` answer for the refund) MEANS IT MAY HAVE BEEN
+  SENT. After it a door on the saved-derivation path calls `recover_refund_by_derivation`: `None` means no refund
+  stands, and it may issue again under a NEW derivation; a receipt means the refund was taken;
+  `PaymentRefundError::RefundStands` means it stands. After `ProcessAction` from plain `issue_refund`, which has no
+  recovery, a door holds the claim.
+
+**`PaymentRefundError::RefundStands { txids, debug }`** is answered by a recovery alone. IT FOLLOWS A SEND: THE REFUND
+STANDS ON THE SERVER AND ITS RECEIPT CANNOT BE ASSEMBLED NOW. A DOOR MUST NOT ISSUE ANOTHER REFUND ON IT: it keeps what
+it owes and calls the recovery again later. It is the answer when a `getBeefForTxid` call fails, when the server does
+not serve the refund or an unproven ancestor of it, and, with every candidate's txid, when two or more refunds stand at
+the best status (which one the chain takes is not yet decided; a call once one is mined answers its receipt). While the
+payment is unproven, a storage server that serves one transaction a call (`bsv-wallet-infra-cloudflare`) usually cannot
+serve the payment's own ancestors, so a recovery answers `RefundStands` until the payment is mined: the usual case for
+a refund made soon after its payment. No recovery answers `RefundError::BeefConstruction`.
 
 ```rust,ignore
 match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "door", Some(url)).await {
     Ok(receipt) => hand(receipt),
     Err(PaymentRefundError::ProcessAction { .. } | PaymentRefundError::SendFailed { .. }) => {
-        if let Some(receipt) = recover_refund(key, client, &payment, Some(url)).await? {
-            hand(receipt)
+        match recover_refund(key, client, &payment, Some(url)).await {
+            Ok(Some(receipt)) => hand(receipt),
+            Ok(None) => keep_the_claim(),
+            // The refund stands: keep the claim, call again later, issue no other.
+            Err(PaymentRefundError::RefundStands { .. }) => keep_the_claim(),
+            Err(e) => return Err(e),
         }
     }
     Err(e) => return Err(e),

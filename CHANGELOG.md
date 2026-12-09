@@ -29,16 +29,31 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
 - `refund::recover_refund(server_key, client_identity_key, &PaymentOutpoint, storage_url) -> Result<Option<RefundInfo>,
   PaymentRefundError>`: lists the refund's action by its label with its outputs, takes the one the server took
   (`sending`, `unproven`, `completed`) whose output 0 pays the rule's key, reads its transaction by `getBeefForTxid`,
-  checks that it spends the payment, and returns exactly the `RefundInfo` `Ok` returns (its unproven ancestors read the
-  same way, down to proven ones). `Ok(None)` when no such refund stands; no answer is final.
-- The older path: `refund::issue_refund` builds its AtomicBEEF before `processAction`.
+  checks that it spends the payment, and returns the same refund `Ok` returns (txid, derivation, amount, sender; its
+  unproven ancestors read the same way, down to proven ones). Its AtomicBEEF may differ from `Ok`'s bytes: once the
+  refund is mined it carries the refund's own proof. Of two or more taken refunds under the label it returns the one the
+  chain can hold, `completed` over `unproven`, `unproven` over `sending`. `Ok(None)` when no such refund stands; no
+  answer is final, and a receipt recovered from a `sending` or `unproven` refund can still end failed, as `Ok`'s can.
+- New variant `PaymentRefundError::RefundStands { txids: Vec<String>, debug: String }`, answered by `recover_refund`
+  and `recover_refund_by_derivation` alone. IT FOLLOWS A SEND: THE REFUND STANDS ON THE SERVER AND ITS RECEIPT CANNOT BE
+  ASSEMBLED NOW. A DOOR MUST NOT ISSUE ANOTHER REFUND ON IT: it calls the recovery again later. It is the answer when a
+  `getBeefForTxid` call fails, when the server does not serve the refund or an unproven ancestor of it, and, with every
+  candidate's txid, when two or more taken refunds stand at the best status (which one the chain takes is not yet
+  decided). While the payment is unproven, a storage server that serves one transaction a call
+  (`bsv-wallet-infra-cloudflare`) usually cannot serve the payment's own ancestors, so a recovery answers it until the
+  payment is mined: the usual case for a refund made soon after its payment. `PaymentRefundError::txid()` gives its
+  txid when it names one. No recovery answers `RefundError::BeefConstruction`.
+- The older path: `refund::issue_refund` builds its AtomicBEEF before `processAction`, and reads `processAction`'s
+  answer: a refund the server answers `failed` returns no receipt but `RefundError::ProcessAction`, in the server's words.
   `refund::issue_refund_with_derivation(…, derivation_prefix, derivation_suffix)` takes a derivation the door chose and
   saved before the call; its action carries the label `refund derivation <prefix hex> <suffix hex>`, and
-  `refund::recover_refund_by_derivation` rebuilds its receipt. `issue_refund` is documented as superseded.
+  `refund::recover_refund_by_derivation` rebuilds its receipt, as `recover_refund` does. `issue_refund` is documented as
+  superseded.
 - The storage server's refusals are read by their `data` first: a refund's failed `createAction` is classified by
   `data.code` and `data.reason` (`ERR_INPUT_UNAVAILABLE`), and by its words for a server that answers in words alone.
   `PaymentRefundError::input_unavailable_reason()` returns `Option<refund::InputUnavailableReason>` (`HeldByAction`,
-  `Spent`, `Unknown`, `SourceFailed`, `SourcePending`). New variant `PaymentRefundError::NamedInputsShort { debug }`:
+  `Spent`, `Unknown`, `SourceFailed`, `SourcePending`), read from the server's `data.reason` alone and for those reasons
+  alone. New variant `PaymentRefundError::NamedInputsShort { debug }`:
   under `namedInputsOnly`, the payment's output does not cover the refund and the fee. IT NEVER FOLLOWS A SEND.
   `InputUnavailable`'s docs state the wait for a held output: `bsv-wallet-infra-cloudflare` releases it after 30
   minutes, its monitor running every 5, so a door answers "wait" with a `Retry-After` of at least 35 minutes.
@@ -55,8 +70,14 @@ both modules names it by its path. What a door should now do: when it holds no r
 from a payment (after `PaymentRefundError::ProcessAction`, after `PaymentRefundError::SendFailed`, or on a restart with
 the refund's outcome unknown), call `refund::recover_refund`. A door on the older path moves to
 `issue_refund_with_derivation`, saving the derivation before the call, and recovers with
-`recover_refund_by_derivation`. THE OLDER PATH'S ORDER: `RefundError::BeefConstruction` NOW MEANS NOT SENT;
-`RefundError::ProcessAction` STILL MEANS IT MAY HAVE BEEN SENT. THE NEW VARIANT
+`recover_refund_by_derivation`. THE OLDER PATH'S ORDER: FROM `issue_refund` AND `issue_refund_with_derivation`,
+`RefundError::BeefConstruction` NOW MEANS NOT SENT; `RefundError::ProcessAction` (A FAILED CALL, OR THE SERVER'S
+`failed` ANSWER FOR THE REFUND) MEANS IT MAY HAVE BEEN SENT. After it a door on the saved-derivation path calls
+`recover_refund_by_derivation`: `None` means no refund stands, and it may issue again under a NEW derivation; a receipt
+means it was taken; `PaymentRefundError::RefundStands` means it stands. After `ProcessAction` from plain
+`issue_refund`, which has no recovery, a door holds the claim. `PaymentRefundError::RefundStands` FOLLOWS A SEND: A
+DOOR MUST NOT ISSUE ANOTHER REFUND ON IT; it calls the recovery again later. A host that matches
+`PaymentRefundError` exhaustively already has a wildcard arm (the enum is `non_exhaustive`). THE NEW VARIANT
 `PaymentRefundError::NamedInputsShort` NEVER FOLLOWS A SEND; a door matches that refusal there, not as
 `PaymentRefundError::Refund(RefundError::CreateAction(_))`. A door answers `InputUnavailable` with
 reason `HeldByAction` as "wait", `Retry-After` at least 35 minutes.
