@@ -3369,6 +3369,9 @@ mod tests {
             "multipart/form-data; boundary=c",
             "multipart/form-data; boundary=\"\"",
             "multipart/form-data; charset=utf-8",
+            "multipart/form-data; Boundary=c; boundary=b",
+            "multipart/form-data; boundary=b; boundary=b",
+            "multipart/form-data; boundary=\"b;c\"",
         ] {
             let message = signed_by_media_type_alone(&request_id, "changed-boundary-nonce", body);
             let judged = judged_at_the_door(
@@ -3410,6 +3413,14 @@ mod tests {
                 &b"--b\r\n\r\n1\r\n--b--\r\n"[..],
             ),
             ("multipart/form-data; boundary=b", &b"--b--\r\n"[..]),
+            (
+                "multipart/form-data; Boundary=b",
+                &b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+            (
+                "multipart/form-data; charset=utf-8; boundary=\"b\"; x=y",
+                &b"--b\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
         ] {
             let message = signed_by_media_type_alone(&request_id, "true-boundary-nonce", body);
             let judged = judged_at_the_door(

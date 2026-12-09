@@ -411,14 +411,30 @@ pub(crate) fn opens_with_boundary(content_type: &str, body: &[u8]) -> bool {
 /// Extract the boundary string from a multipart/form-data Content-Type.
 ///
 /// `multipart/form-data; boundary=----Bsv123` → `Some("----Bsv123")`
+///
+/// The parameter's name is read in any letter case. A content type that
+/// gives the boundary parameter twice, or whose quoted value holds `;`,
+/// `"` or `\`, names no boundary.
 fn extract_boundary(content_type: &str) -> Option<String> {
+    let mut boundary = None;
     for segment in content_type.split(';') {
-        let trimmed = segment.trim();
-        if let Some(value) = trimmed.strip_prefix("boundary=") {
-            return Some(value.trim_matches('"').to_string());
+        let Some((name, value)) = segment.trim().split_once('=') else {
+            continue;
+        };
+        if let Some(quoted) = value.strip_prefix('"') {
+            let inner = quoted.strip_suffix('"')?;
+            if inner.contains(['"', '\\']) {
+                return None;
+            }
+        }
+        if name.eq_ignore_ascii_case("boundary") {
+            if boundary.is_some() {
+                return None;
+            }
+            boundary = Some(value.trim_matches('"').to_string());
         }
     }
-    None
+    boundary
 }
 
 /// Parse a multipart/form-data body into named parts.
@@ -850,6 +866,56 @@ mod tests {
                 read_multipart_payment(changed, &bytes, usize::MAX),
                 MultipartRead::Malformed,
                 "{changed}"
+            );
+        }
+    }
+
+    /// The boundary parameter is read by its name in any letter case; a
+    /// content type that gives it twice, or whose quoted value holds `;`,
+    /// `"` or `\`, names no boundary, and its body is not read.
+    #[test]
+    fn a_boundary_given_twice_or_quoted_with_a_separator_names_none() {
+        let (content_type, bytes) = helper_body(
+            r#"{"transaction":"","derivationPrefix":"p","derivationSuffix":"s"}"#,
+            Some(b"payload"),
+        );
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        for refused in [
+            format!("multipart/form-data; Boundary=c; boundary={boundary}"),
+            format!("multipart/form-data; boundary={boundary}; BOUNDARY={boundary}"),
+            format!("multipart/form-data; boundary=\"{boundary};c\""),
+            format!("multipart/form-data; boundary=\"{boundary}\\c\""),
+        ] {
+            assert_eq!(extract_boundary(&refused), None, "{refused}");
+            assert!(
+                matches!(
+                    split_content_type(&refused, bytes.clone()),
+                    Err(AuthCloudflareError::MalformedPayment(_))
+                ),
+                "{refused}"
+            );
+            assert_eq!(
+                read_multipart_payment(&refused, &bytes, usize::MAX),
+                MultipartRead::Malformed,
+                "{refused}"
+            );
+        }
+        for read in [
+            format!("multipart/form-data; Boundary={boundary}"),
+            format!("multipart/form-data; charset=utf-8; boundary=\"{boundary}\"; x=y"),
+        ] {
+            assert_eq!(extract_boundary(&read).as_deref(), Some(boundary), "{read}");
+            let split = split_content_type(&read, bytes.clone()).unwrap();
+            assert_eq!(split.body, b"payload", "{read}");
+            assert!(split.payment.is_some(), "{read}");
+            assert!(
+                matches!(
+                    read_multipart_payment(&read, &bytes, usize::MAX),
+                    MultipartRead::Payment { .. }
+                ),
+                "{read}"
             );
         }
     }
