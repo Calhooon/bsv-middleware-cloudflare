@@ -3,7 +3,7 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## 0.5.0 (adapter 0.8.0) - unreleased
+## 0.5.0 (adapter 0.8.0) - 2026-12-09
 
 - Builds on bsv-rs 0.9: the requirement is `bsv-rs = "0.9.5"` (caret, 0.9.5 or a later 0.9 patch), feature lists and Rust 1.88 unchanged. The public items that carry bsv-rs types (`ChainTip`, the wallet and key types the auth and refund rules take) are bsv-rs 0.9's, so a host moves to bsv-rs 0.9 with this release.
 - A host's own `HeaderService::mining_tip` builds its `ChainTip` through bsv-rs 0.9's constructor: `ChainTip::new(height, median_time_past).with_genesis_height(..).with_csv_height(..)`.
