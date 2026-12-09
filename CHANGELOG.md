@@ -43,11 +43,13 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
   transaction, when `getBeefForTxid` serves it, spends
   the payment, and returns the same refund `Ok` returns (txid, derivation, amount, sender; its unproven ancestors read
   the same way, down to proven ones). Its AtomicBEEF may differ from `Ok`'s bytes: once the refund is mined it carries
-  the refund's own proof. Each action is taken (`sending`, `unproven`, `completed`, with a txid), `failed` with a txid
-  (whatever its outputs), not yet decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, a taken one with no txid,
+  the refund's own proof. Actions that carry one txid, in one listing or both, are one refund, at the most advanced
+  status any of them shows (`completed` over `unproven` over `sending` over any other status over `failed`). Each
+  action is taken (`sending`, `unproven`, `completed`, with a txid), `failed` with a txid (whatever else it lists),
+  not yet decided (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, a taken one with no txid,
   or one not `failed` whose output 0, or its locking script, the listing leaves out or lists as the empty string), or
-  not counted (`failed` with no txid, whatever its outputs; one whose output 0 pays another key, which is not this
-  refund: a refund issued again spends the same output, so at most one is mined). It answers
+  not counted (`failed` with no txid, whatever its outputs; at any status, one whose listed output 0 pays another
+  key, which is not this refund: a refund issued again spends the same output, so at most one is mined). It answers
   a `completed` refund (two `completed` ones: `RefundStands`); otherwise a receipt ONLY WHEN EXACTLY ONE REFUND IS
   TAKEN AND NOTHING ELSE LIVE STANDS UNDER THE LABEL; anything live beside a taken one, `RefundStands` with every txid
   known; with none taken, `RefundStands` for one not yet decided. `Ok(None)` otherwise, however many `failed` refunds
@@ -58,13 +60,15 @@ type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
 - Both recoveries read the listing until it holds still: a round is four listings (the label alone, beside the
   reference's failed-actions label, alone again, and beside it again), and counts only when the first and third list
   the same actions at the same statuses and the second and fourth do (an action in both the label's listing and the
-  failed one counts in both: at its status under the label, and as failed with its txid); after three rounds that never
+  failed one is one refund, at its status under the label); after three rounds that never
   count, `PaymentRefundError::ListActions`. A round can still miss an action whose status changes and changes back
   between its listings. Each listing, and `refund_status`'s, reads every page (100 actions a page, by offset, until the
   server's `totalActions` is reached or a page comes back short); more than 1,000 actions under one refund's label is
   `PaymentRefundError::ListActions` (from `refund_status` too), and so is a listing whose paging cannot be trusted: one
-  that lists an action's txid twice, reads more actions than the server's `totalActions`, or comes back short before
-  that count is read. An action the failed-actions listing returns at a status other than `failed` is
+  with a page that repeats an earlier page (each action's txid and status, in order, with a txid among them), one
+  that reads more actions than the server's `totalActions`, or one that comes back short before that count is read. A
+  txid listed more than once is not by itself a fault: `refund_status` reads the most advanced status any action of
+  the refund's txid shows. An action the failed-actions listing returns at a status other than `failed` is
   `PaymentRefundError::ListActions`: the storage server does not serve that label.
 - New variant `PaymentRefundError::RefundStands { txids: Vec<String>, debug: String }`, answered by `recover_refund`
   and `recover_refund_by_derivation` alone. IT FOLLOWS A SEND: THE REFUND STANDS ON THE SERVER AND ITS RECEIPT CANNOT BE

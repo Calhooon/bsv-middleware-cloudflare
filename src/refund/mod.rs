@@ -299,17 +299,21 @@ pub async fn issue_refund_with_derivation(
 /// (the label alone, beside the reference's failed-actions label, alone
 /// again, and beside it again), and counts only when the first and third
 /// list the same actions at the same statuses and the second and fourth
-/// do (an action in both the label's listing and the failed one counts in
-/// both: at its status under the label, and as failed with its txid);
-/// after three rounds that never count,
+/// do; after three rounds that never count,
 /// [`PaymentRefundError::ListActions`]. A round can still miss an action
 /// whose status changes and changes back between its listings. Each
 /// listing reads every page (100 actions a page, by offset, until the
 /// server's `totalActions` is reached or a page comes back short); more
 /// than 1,000 actions under the label is
 /// [`PaymentRefundError::ListActions`], and so is a listing whose paging
-/// cannot be trusted: one that lists a txid twice, reads more actions than
-/// the server's `totalActions`, or comes back short before that count.
+/// cannot be trusted: one with a page that repeats an earlier page (each
+/// action's txid and status, in order, with a txid among them), one that
+/// reads more actions than the server's `totalActions`, or one that comes
+/// back short before that count. Actions that carry one txid, in one
+/// listing or both, are one refund, at the most advanced status any of
+/// them shows (`completed` over `unproven` over `sending` over any other
+/// status over `failed`): a txid listed more than once is not by itself a
+/// fault.
 ///
 /// THE DOOR'S CONTRACT (stated in the README's Refunds section, "The
 /// door's contract"): every recovery's answer holds under two conditions.

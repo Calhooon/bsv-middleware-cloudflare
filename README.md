@@ -443,14 +443,17 @@ is for recovering a receipt.
 
 **How a recovery reads an action.** Each action under the label is TAKEN (`sending`, `unproven`, `completed`, with a
 txid, its output 0 paying the client's key), `failed` WITH A TXID (handed to the server, which may still send it,
-whatever its outputs), NOT YET DECIDED (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, any other status, a taken one
+whatever else it lists), NOT YET DECIDED (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, any other status, a taken one
 with no txid, or one not `failed` whose output 0, or its locking script, the listing leaves out or lists as the empty
 string; by derivation, one whose listed output 0 pays another key), or NOT COUNTED (`failed` with no txid, whatever its
 outputs; from a payment, an action whose listed output 0 pays another key, or whose transaction spends another
 output). Every action but a not-counted one is LIVE. The label of a derivation is that derivation's alone, so by
 derivation an action under it that pays another key is a refund under the same derivation to another client key:
 call `recover_refund_by_derivation` with the client key the issue used. From a payment such an action is not this
-refund: a refund issued again spends the same output, so at most one is mined.
+refund and is NOT COUNTED AT ANY STATUS: a refund issued again spends the same output, so at most one is mined; a
+`failed` action is classed by its txid alone among the actions that are this refund's. Actions that carry one txid,
+in one listing or both, are ONE REFUND, at the most advanced status any of them shows (`completed` over `unproven`
+over `sending` over any other status over `failed`): a txid listed more than once is not by itself a fault.
 
 **When a door calls each recovery.**
 
@@ -474,10 +477,11 @@ refund: a refund issued again spends the same output, so at most one is mined.
   the reference's failed-actions label, the label alone again, and beside it again. Each listing reads every page (100
   actions a page, by offset, until the server's `totalActions` is reached or a page comes back short); more than
   1,000 actions under one refund's label is `PaymentRefundError::ListActions`, and so is a listing whose paging cannot
-  be trusted: one that lists an action's txid twice, reads more actions than the server's `totalActions`, or comes
-  back short before that count is read. A round counts only when the first and
+  be trusted: one with a page that repeats an earlier page (each action's txid and status, in order, with a txid
+  among them), one that reads more actions than the server's `totalActions`, or one that comes back short before that
+  count is read. A round counts only when the first and
   third listings list the same actions at the same statuses and the second and fourth do (an action in both the
-  label's listing and the failed one counts in both: at its status under the label, and as failed with its txid);
+  label's listing and the failed one is one refund, at its status under the label);
   after three rounds that never count, `PaymentRefundError::ListActions` (issue nothing, call again later). A round
   can still miss an action whose status changes and changes back between its listings. An action the failed-actions
   listing returns at a status other than `failed` is `ListActions`: the storage server does not serve that label.
@@ -548,7 +552,7 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
 | `PaymentRefundError::InputUnavailable` | `issue_refund_from_payment` | NOT SENT by this call; an earlier refund may hold the output: `recover_refund` first |
 | `PaymentRefundError::ProcessAction`, `SendFailed` | `issue_refund_from_payment` | MAY HAVE BEEN SENT: `recover_refund` |
 | `PaymentRefundError::InvalidOutpoint` (`recover_refund` alone), `Refund(KeyDerivation)` | `recover_refund`, `recover_refund_by_derivation` | answered before any call: nothing was read; mend the arguments |
-| `PaymentRefundError::ListActions` | `recover_refund`, `recover_refund_by_derivation`, `refund_status` | UNKNOWN: issue nothing, call again later (a failed call; more than 1,000 actions under the label; a listing whose paging cannot be trusted) |
+| `PaymentRefundError::ListActions` | `recover_refund`, `recover_refund_by_derivation`, `refund_status` | UNKNOWN: issue nothing, call again later (a failed call; more than 1,000 actions under the label; a listing whose paging cannot be trusted; a listing that changed while it was read; a server that does not serve the failed-actions label) |
 | `PaymentRefundError::RefundStands` | `recover_refund`, `recover_refund_by_derivation` | STANDS: issue no other, call again later |
 | `Ok(Some(receipt))` | `recover_refund`, `recover_refund_by_derivation` | TAKEN: hand the receipt |
 | `Ok(None)` | `recover_refund` | UNDER THE DOOR'S CONTRACT (both conditions): none taken and none undecided; perhaps failed ones, however many: issue again from the payment (it spends the same output and cannot pay twice); call `recover_refund` again later, and hand over the receipt it then answers when its txid differs. `InputUnavailable` on that issue: "When issuing again ends" (below) |
