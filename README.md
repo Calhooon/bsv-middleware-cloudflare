@@ -54,7 +54,8 @@ bsv-middleware-cloudflare = "0.8.1"
 bsv-middleware-core = "0.5.0"
 ```
 
-Both crates require bsv-rs 0.9.5 or a later 0.9 patch (caret). Work limits are optional, default `None`. Every script a
+The adapter requires bsv-rs 0.9.6 or a later 0.9 patch (caret); the core 0.5.0 requires bsv-rs 0.9.5 or a later 0.9
+patch (caret). Work limits are optional, default `None`. Every script a
 payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
 GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
 and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that

@@ -75,7 +75,6 @@ Cited against the reference's `packages/middleware/auth-express-middleware/src/i
 |---|---|---|---|
 | A general request whose `x-bsv-auth-identity-key` header is not a compressed public key | 400 `ERR_AUTH_MALFORMED`, "The authentication request is malformed." (`index.ts:370-371`, `:928-937`) | 401 `ERR_INVALID_AUTH`, before any session is asked | This door answers every malformed auth message with its one auth refusal class. |
 | A general request whose signature is missing or does not verify over a live session of the identity it names | 401 `ERR_AUTH_FAILED`, "Authentication failed.", unsigned (`index.ts:447-455`, `:1437-1448`) | 401 `ERR_INVALID_AUTH`, unsigned, its description "Invalid message signature" ("Message not signed" when the message carries no signature) | Kept from the 0.7 line; a host matches on it. |
-| A request header whose name begins `content-type` beyond the exact name (`Content-Type-Options`, say) | Not signed: the content type is read by its exact name, at the server (`authMiddlewareHelpers.ts:125`) and at the client, which refuses to send any other name that begins with it (`packages/sdk/src/auth/clients/AuthFetch.ts:742-747`) | Signed as its own entry beside the content type, as bsv-rs 0.9.5's `signed_request_headers` lists it; a request whose client did not sign it is 401 `ERR_INVALID_AUTH` (`a_header_whose_name_begins_content_type_is_signed_as_bsv_rs_lists_it`) | This crate follows bsv-rs's list; the row closes when this crate takes the bsv-rs release whose list reads the exact name. |
 
 ## Forms this door also reads
 

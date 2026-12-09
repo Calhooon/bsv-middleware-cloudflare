@@ -5,9 +5,16 @@ patch versions are additive unless a line below says otherwise.
 
 ## Adapter 0.8.1 - unreleased
 
-A refund's receipt can be rebuilt from the payment alone. Additive: no public signature, type, variant or field of
-0.8.0 moves; the core is 0.5.0, unchanged.
+A refund's receipt can be rebuilt from the payment alone, and the adapter builds on bsv-rs 0.9.6. No public signature,
+type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
 
+- The adapter requires `bsv-rs = "0.9.6"` (caret, 0.9.6 or a later 0.9 patch), feature lists and Rust 1.88 unchanged;
+  the core 0.5.0 keeps its requirement, `bsv-rs = "0.9.5"` (caret), and the adapter names it exactly, `=0.5.0`. The test
+  Workers' locks (`tests/workerd/Cargo.lock`, `tests/workerd/door/Cargo.lock`) resolve bsv-rs 0.9.6.
+- A request's signed header list takes the content type by its exact name, as the reference's server and client do: a
+  header whose name begins `content-type` beyond it (`Content-Type-Options`, say) is not signed, so a request whose
+  client signed the content type alone authenticates with such a header beside it. Pinned by
+  `a_header_whose_name_begins_content_type_is_not_signed`.
 - `refund::refund_derivation(&PaymentOutpoint) -> (String, String)`: the derivation prefix and suffix of a payment
   output's refund, by a stated rule: prefix = standard base64 (padded) of SHA-256 over the ASCII bytes
   `bsv-middleware refund v1 prefix ` followed by the outpoint as `<txid in lowercase hex>.<vout in decimal>`; suffix =
@@ -39,7 +46,12 @@ A refund's receipt can be rebuilt from the payment alone. Additive: no public si
   with the part's sentence ("The multipart part x-bsv-payment is not a JSON object of derivationPrefix,
   derivationSuffix and transaction."); 400 `ERR_MALFORMED_PAYMENT`, the statuses, codes and members are unchanged.
 
-**Migration.** Nothing a 0.8.0 caller must change. What a door should now do: when it holds no receipt for a refund
+**Migration.** A host's lock moves to bsv-rs 0.9.6 with this release. Nothing else a 0.8.0 caller must change. A
+client built on bsv-rs 0.9.6's `AuthFetch` refuses a header whose name begins `content-type` beyond the exact name
+before it sends the request (bsv-rs's own changelog, 0.9.6): send it under another name, or leave it out. bsv-rs 0.9.6
+adds `bsv_sdk::auth::MultipartPayment` and `parse_multipart_payment`; this crate's door reads a multipart payment with
+its own reader, and its `MultipartPayment` is `bsv_middleware_cloudflare::MultipartPayment`: a host that glob-imports
+both modules names it by its path. What a door should now do: when it holds no receipt for a refund
 from a payment (after `PaymentRefundError::ProcessAction`, after `PaymentRefundError::SendFailed`, or on a restart with
 the refund's outcome unknown), call `refund::recover_refund`. A door on the older path moves to
 `issue_refund_with_derivation`, saving the derivation before the call, and recovers with

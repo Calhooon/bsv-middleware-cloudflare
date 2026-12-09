@@ -2985,34 +2985,27 @@ mod tests {
         }
     }
 
-    /// A request header whose name begins `content-type` beyond the exact
-    /// name is signed as bsv-rs 0.9.5's `signed_request_headers` lists it:
-    /// beside the content type, as its own entry. A request bsv-rs's
-    /// `AuthFetch` signed with `Content-Type-Options` authenticates; the
-    /// same header added to a request whose client signed the content type
-    /// alone is refused. A row of `docs/REFERENCE-DIFFERENCES.md`.
+    /// The content type is signed by its exact name: a request header whose
+    /// name begins `content-type` beyond it (`Content-Type-Options`) is not
+    /// in a request's signed list. A request bsv-rs's `AuthFetch` signed
+    /// with the content type alone authenticates when it arrives with
+    /// `Content-Type-Options` beside it.
     #[tokio::test]
-    async fn a_header_whose_name_begins_content_type_is_signed_as_bsv_rs_lists_it() {
+    async fn a_header_whose_name_begins_content_type_is_not_signed() {
         let with_options = [
             ("Content-Type", "application/json"),
             ("Content-Type-Options", "nosniff"),
         ];
-        let (message, request_id, session) = signed_by_auth_fetch_with(&with_options, b"{}").await;
-        let judged =
-            judged_at_the_door_with(&message, &request_id, session, &with_options, b"{}").await;
-        assert!(
-            matches!(judged, GeneralJudgement::Accepted(_)),
-            "signed with it: {judged:?}"
+        assert_eq!(
+            bsv_middleware_core::brc104::signable_request_headers(with_options).unwrap(),
+            vec![("content-type".to_string(), "application/json".to_string())]
         );
         let (message, request_id, session) = signed_by_auth_fetch("application/json", b"{}").await;
         let judged =
             judged_at_the_door_with(&message, &request_id, session, &with_options, b"{}").await;
         assert!(
-            matches!(
-                judged,
-                GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
-            ),
-            "signed without it: {judged:?}"
+            matches!(judged, GeneralJudgement::Accepted(_)),
+            "arrived with it beside the signed content type: {judged:?}"
         );
     }
 
@@ -3147,7 +3140,7 @@ mod tests {
         )
     }
 
-    /// The certificate response a bsv-rs 0.9.5 `Peer` sends this door over
+    /// The certificate response a bsv-rs 0.9.6 `Peer` sends this door over
     /// its session, as the JSON text that reaches the door.
     async fn certificate_response_from_a_peer(
         cert: bsv_sdk::auth::certificates::VerifiableCertificate,
@@ -3193,7 +3186,7 @@ mod tests {
         judge_certificate_response(&message, &test_wallet(SERVER_KEY_HEX), &store, &options).await
     }
 
-    /// A certificate response a bsv-rs 0.9.5 `Peer` sends (the reference's
+    /// A certificate response a bsv-rs 0.9.6 `Peer` sends (the reference's
     /// JSON form, the certificate signed under the certifier's BRC-52 key,
     /// the keyring in canonical base64, the message signed over the
     /// certificates' JSON text) is taken, and so is the same with the
