@@ -147,10 +147,12 @@ pub enum PaymentResult {
 ///    `derivationSuffix` and the payer's `senderIdentityKey` beside the
 ///    reference's members, and the door logs one line with the same four,
 ///    for a payer or a host to settle it by hand. One answer is served
-///    instead: `accepted: true, isMerge: true` on a claim re-taken from this
-///    door's released attempt ([`PrefixClaim::Retaken`], answered by an exact
-///    store that every door sharing the wallet identity uses), whose earlier
-///    wallet call ended in an error and served nothing. Any other payment the
+///    instead: `accepted: true, isMerge: true` on a claim re-taken from an
+///    attempt released in the same claim store, by whichever door of that
+///    store released it ([`PrefixClaim::Retaken`], answered by an exact store
+///    that every door sharing the wallet identity uses; the claim does not
+///    read the door), whose earlier wallet call ended in an error and served
+///    nothing: served once across every door of that store. Any other payment the
 ///    wallet did not newly accept never reaches the handler.
 /// 2. **Single-use derivation prefix.** The reference claims each
 ///    transaction id in its replay store after the wallet accepts it (409
@@ -592,7 +594,7 @@ enum PaymentDecision {
     PrefixStoreUnavailable { detail: String },
     /// The wallet did not take the payment as new (`accepted` not `true`, or
     /// `isMerge` not `false` where it is present, except a merge on a claim
-    /// re-taken from this door's released attempt) → 409
+    /// re-taken from an attempt released in the same claim store) → 409
     /// `ERR_PAYMENT_REPLAYED`, its body naming the payment whole (txid,
     /// derivation prefix and suffix, the payer's identity key), one line
     /// logged; no new challenge, the prefix stays consumed
@@ -684,7 +686,13 @@ const HEADER_SERVICE_UNAVAILABLE: (u16, &str) = (503, "ERR_HEADER_SERVICE_UNAVAI
 /// Only `Verified` serves. The output check ([`verify_payment_output`])
 /// answers `Verified`, `Underpaid`, `WrongScript`, a payer-side
 /// `Unverifiable` or the server's fault; the SPV words are the path's
-/// standing answer should the check grow a proof step.
+/// standing answer should the check grow a proof step. The output check
+/// asks no header service and runs no script, so at this door a payer never
+/// meets the 500 of `NoHeaderService`, the 503 of a root not checked, nor a
+/// work or memory decline (which this match would answer 400 with the
+/// payer's reasons); a host that runs the verifier itself answers those by
+/// [`PaymentVerifyError::response_class`](crate::PaymentVerifyError::response_class)
+/// (a work or memory decline 422).
 fn judge_paying_output(
     answer: std::result::Result<PaymentVerdict, PaymentFault>,
 ) -> OutputJudgement {
@@ -984,8 +992,9 @@ where
             // `ERR_PAYMENT_REPLAYED`, never a new challenge; the prefix
             // stays consumed. A missing or non-boolean `accepted` counts as
             // not accepted: never fail open on the money path. A merge on a
-            // claim re-taken from this door's released attempt is served:
-            // that attempt ended in a wallet error and served nothing.
+            // claim re-taken from an attempt released in the same claim store
+            // (by any door of that store) is served: that attempt ended in a
+            // wallet error and served nothing.
             if !internalize_accepted(&result) && !(retaken && internalize_merged(&result)) {
                 warn_log(&wallet_rejected_line(
                     &txid,
@@ -1612,8 +1621,9 @@ fn internalize_args(
 }
 
 /// A wallet answer of `accepted: true, isMerge: true`: the wallet already
-/// held the transaction. Served only on a claim re-taken from this door's
-/// released attempt ([`PrefixClaim::Retaken`]).
+/// held the transaction. Served only on a claim re-taken from an attempt
+/// released in the same claim store ([`PrefixClaim::Retaken`]), by whichever
+/// door of that store released it.
 fn internalize_merged(result: &serde_json::Value) -> bool {
     result.get("accepted") == Some(&serde_json::Value::Bool(true))
         && result.get("isMerge") == Some(&serde_json::Value::Bool(true))

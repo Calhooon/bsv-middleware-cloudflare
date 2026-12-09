@@ -193,7 +193,7 @@ only the handler payload is copied out, and base64 decodes in 3 KB chunks.
 The x402 helper switches above **8,192 bytes of payment JSON**, when multipart
 is advertised. It sends an `x-bsv-payment` JSON part and an optional binary
 `body` part. This is the helper's threshold, replacing the design's approximate
-16 KB. The old `prepare_multipart_payment` remains available, deprecated.
+16 KB. `prepare_multipart_payment` is removed in adapter 0.8.0: call `split_multipart_payment`.
 BRC-104 authenticates the entire body before payment verification; its digest
 path holds one body copy. Signed refusal payloads keep their existing shape.
 

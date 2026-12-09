@@ -1308,8 +1308,9 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
 /// [`PaymentVerifyError::Unverifiable`] with
 /// [`UnverifiableReason::MemoryNotJudged`]: not judged at this host's bound,
 /// answered 422 [`ERR_PAYMENT_MEMORY`]
-/// ([`PaymentVerifyError::memory_decline_body`]). A work-limit decline stays
-/// [`UnverifiableReason::SpendRefused`] (400 `ERR_PAYMENT_INVALID`).
+/// ([`PaymentVerifyError::memory_decline_body`]). A work-limit decline is
+/// [`UnverifiableReason::WorkNotJudged`]: not judged at this host's bound,
+/// answered 422 [`ERR_PAYMENT_WORK`] ([`PaymentVerifyError::response_class`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_budgeted_with_memory_limit(
     server_key: &str,

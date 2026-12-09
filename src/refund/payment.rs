@@ -7,6 +7,14 @@
 //! itself. [`largest_full_refund`] is the most such a refund can return for a
 //! payment, and [`refund_status`] reads, by `listActions`, what the server
 //! lists for the refund.
+//!
+//! The refund names the payment's own output as an input, an output the
+//! server received as a wallet payment. It needs a storage server that lets
+//! such an output be named as an input, as the `bsv-wallet-infra-cloudflare`
+//! storage server does. The default server (`storage_url: None`) is not
+//! established to. A server that refuses it answers the error of its
+//! `createAction`, [`PaymentRefundError::Refund`] with
+//! [`RefundError::CreateAction`] and the server's words, with nothing signed.
 
 use super::{signer, RefundError, RefundInfo};
 use crate::client::WorkerStorageClient;
@@ -241,6 +249,14 @@ impl From<RefundError> for PaymentRefundError {
 /// storage server does. The default server (`storage_url: None`) is not
 /// established to use this fee model. A server whose fee differs answers
 /// [`PaymentRefundError::UnexpectedTemplate`], with nothing signed.
+///
+/// The refund names the payment's own output as an input, an output the
+/// server received as a wallet payment. It needs a storage server that lets
+/// such an output be named as an input, as the `bsv-wallet-infra-cloudflare`
+/// storage server does. The default server (`storage_url: None`) is not
+/// established to. A server that refuses it answers the error of its
+/// `createAction`, [`PaymentRefundError::Refund`] with
+/// [`RefundError::CreateAction`] and the server's words, with nothing signed.
 ///
 /// Once the refund is signed, every error carries its txid
 /// ([`PaymentRefundError::txid`]). The AtomicBEEF is built before the refund
