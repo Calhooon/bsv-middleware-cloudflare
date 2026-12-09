@@ -20,9 +20,15 @@ const MAX_TRANSACTIONS: usize = 64;
 /// decides between refunds.
 const TAKEN: [&str; 3] = ["sending", "unproven", "completed"];
 
-/// The most rounds of three `listActions` calls a recovery reads before
-/// it answers that the listing does not hold still.
+/// The most rounds of four listings a recovery reads before it answers
+/// that the listing does not hold still.
 const ROUNDS: usize = 3;
+
+/// The actions one `listActions` page asks for.
+const PAGE: usize = 100;
+
+/// The most actions a listing under one refund's label reads.
+const MOST_ACTIONS: usize = 1_000;
 
 /// The reference's `listActions` label that lists the failed actions
 /// (`specOpFailedActions`); the labels named beside it filter as labels
@@ -51,10 +57,11 @@ pub(super) struct Wanted<'a> {
     pub(super) sender_identity_key: String,
 }
 
-/// The two `listActions` requests of a recovery, with the outputs and
-/// their locking scripts: the label alone (every action but a failed one),
-/// and the label beside [`FAILED_ACTIONS_LABEL_ID`] (the failed ones). A
-/// round sends the first, the second, and the first again.
+/// The two listings of a recovery, with the outputs and their locking
+/// scripts: the label alone (every action but a failed one), and the label
+/// beside [`FAILED_ACTIONS_LABEL_ID`] (the failed ones). A round reads the
+/// first, the second, the first again and the second again, each page by
+/// page ([`list`]).
 pub(super) fn list_args(label: &str) -> [Value; 2] {
     let each = |labels: Value| {
         json!({
@@ -62,7 +69,6 @@ pub(super) fn list_args(label: &str) -> [Value; 2] {
             "labelQueryMode": "any",
             "includeOutputs": true,
             "includeOutputLockingScripts": true,
-            "limit": 100,
         })
     };
     [
@@ -80,26 +86,28 @@ struct Taken<'a> {
     read: Result<(Vec<u8>, Option<MerklePath>, u64), String>,
 }
 
-/// The receipt of the refund `wanted` describes, or `None` only when
-/// issuing it again cannot pay twice; by derivation, that holds only
-/// against `bsv-wallet-infra-cloudflare` 0.7.11 or later. ON ANY STORAGE
-/// SERVER BUT `bsv-wallet-infra-cloudflare` 0.7.11 OR LATER, A DOOR DOES
-/// NOT ISSUE AGAIN UNDER A NEW DERIVATION ON
-/// `recover_refund_by_derivation`'S `Ok(None)`.
+/// The receipt of the refund `wanted` describes, or `None`; the answers
+/// hold under the door's contract (the README's Refunds section: a storage
+/// server that serves the failed-actions label as
+/// `bsv-wallet-infra-cloudflare` 0.7.11 or later does, and a caller that
+/// serializes issue and recovery per refund).
 ///
-/// Every action under the label whose output 0 pays the key (and, from a
+/// Every action under the label whose output 0 pays the key, or whose
+/// output 0 or its locking script the listing leaves out (and, from a
 /// payment, whose transaction spends the payment when its bytes can be
-/// read) is TAKEN (`sending`, `unproven`, `completed`), MAY COME BACK
-/// (`failed` with a txid: it was handed to the server, which may send it
-/// after all), UNDECIDED (any other status, or a taken one with no txid),
-/// or was never handed over (`failed` with no txid: not counted).
+/// read), is TAKEN (`sending`, `unproven`, `completed`, with a txid and
+/// output 0 listed), MAY COME BACK (`failed` with a txid and output 0
+/// listed: it was handed to the server, which may send it after all),
+/// UNDECIDED (any other status, a taken one with no txid, or output 0 not
+/// listed), or was never handed over (`failed` with no txid, whatever its
+/// outputs: not counted). The others are LIVE.
 ///
 /// A `completed` refund is answered (by derivation, of two the one whose
 /// txid is the smaller as lowercase hex text; from a payment, two stand).
-/// Otherwise, when at least one is taken: a single taken one with no other handed
-/// over beside it (taken, or one that may come back) is answered; with
-/// more, [`PaymentRefundError::RefundStands`] with every txid. With none
-/// taken, an undecided refund stands. By derivation, with none taken,
+/// Otherwise a receipt is answered only when exactly one is taken and
+/// nothing else live stands beside it; with anything live beside a taken
+/// one, [`PaymentRefundError::RefundStands`] with every txid known. With
+/// none taken, an undecided refund stands. By derivation, with none taken,
 /// refunds that may come back stand too, as a refund issued again spends
 /// other coins; from a payment they do not, however many, as a refund
 /// issued again spends the same output: `None`.
@@ -120,13 +128,18 @@ pub(super) async fn recover_with<S: RecoverStorage>(
     let mut undecided: Vec<&str> = Vec::new();
     let mut undecided_count = 0;
     for action in &listed {
-        let Some(satoshis) = pays_key(action, wanted.locking_script) else {
-            continue;
-        };
         let status = action.get("status").and_then(Value::as_str).unwrap_or("");
         let txid = txid_of(action);
-        match (TAKEN.contains(&status), status, txid) {
-            (true, _, Some(txid)) => {
+        if status == "failed" && txid.is_none() {
+            continue;
+        }
+        let satoshis = match output_0(action, wanted.locking_script) {
+            Output0::Pays(satoshis) => Some(satoshis),
+            Output0::Other => continue,
+            Output0::NotListed => None,
+        };
+        match (TAKEN.contains(&status), status, txid, satoshis) {
+            (true, _, Some(txid), Some(satoshis)) => {
                 let read = match served(storage, txid).await {
                     Ok(Some((raw, proof))) => match check(&raw, satoshis, wanted) {
                         Check::OtherOutput => continue,
@@ -142,13 +155,12 @@ pub(super) async fn recover_with<S: RecoverStorage>(
                     read,
                 });
             }
-            (false, "failed", None) => continue,
-            (false, "failed", Some(txid)) => {
+            (false, "failed", Some(txid), Some(_)) => {
                 if !spends_another_output(storage, txid, wanted).await {
                     may_come_back.push(txid);
                 }
             }
-            (_, _, txid) => {
+            (_, _, txid, _) => {
                 if let Some(txid) = txid {
                     if spends_another_output(storage, txid, wanted).await {
                         continue;
@@ -165,16 +177,23 @@ pub(super) async fn recover_with<S: RecoverStorage>(
     let smallest = completed.iter().min_by_key(|t| t.txid.to_ascii_lowercase());
     let answered = if let Some(smallest) = smallest {
         if from_payment && completed.len() > 1 {
-            return Err(several(&taken, &may_come_back, from_payment));
+            return Err(several(&taken, &may_come_back, &undecided, from_payment));
         }
         *smallest
-    } else if taken.len() + may_come_back.len() > 1 && !(from_payment && taken.is_empty()) {
-        return Err(several(&taken, &may_come_back, from_payment));
-    } else if let Some(only) = taken.first() {
-        only
+    } else if !taken.is_empty() {
+        match taken.as_slice() {
+            [only] if may_come_back.is_empty() && undecided_count == 0 => only,
+            _ => return Err(several(&taken, &may_come_back, &undecided, from_payment)),
+        }
+    } else if !from_payment && may_come_back.len() > 1 {
+        return Err(several(&taken, &may_come_back, &undecided, from_payment));
     } else if undecided_count > 0 {
+        let mut txids = undecided.clone();
+        if !from_payment {
+            txids.extend_from_slice(&may_come_back);
+        }
         return Err(PaymentRefundError::RefundStands {
-            txids: lowercase(&undecided),
+            txids: lowercase(&txids),
             debug: format!(
                 "{undecided_count} refund(s) under the label not yet decided by the server: \
                  call again later"
@@ -207,12 +226,14 @@ pub(super) async fn recover_with<S: RecoverStorage>(
     }))
 }
 
-/// The actions under `label` as one picture that holds still: the label's
-/// listing, the failed listing, and the label's listing again, read in
-/// rounds until the first and the third list the same (txid, status) of
-/// each action, at most [`ROUNDS`] rounds; then the first listing and the
-/// failed one, an action in both kept in both. A listing that never holds
-/// still is [`PaymentRefundError::ListActions`], and so is an action the
+/// The actions under `label` as one picture that holds still: a round
+/// reads the label's listing, the failed listing, the label's listing
+/// again and the failed listing again, and counts only when the first and
+/// the third list the same (txid, status) of each action, and the second
+/// and the fourth do (as multisets; actions with no txid by count and
+/// status); at most [`ROUNDS`] rounds. Then the first listing and the
+/// second, an action in both kept in both. A listing that never holds
+/// still is [`PaymentRefundError::ListActions`], and so is an action a
 /// failed listing lists at another status than `failed`: the storage
 /// server does not serve the failed-actions label.
 async fn still_listing<S: RecoverStorage>(
@@ -221,22 +242,13 @@ async fn still_listing<S: RecoverStorage>(
 ) -> Result<Vec<Value>, PaymentRefundError> {
     let [under_label, failed] = list_args(label);
     for _ in 0..ROUNDS {
-        let first = list(storage, under_label.clone()).await?;
-        let failed = list(storage, failed.clone()).await?;
-        if let Some(action) = failed
-            .iter()
-            .find(|a| a.get("status").and_then(Value::as_str) != Some("failed"))
-        {
-            let status = action.get("status").and_then(Value::as_str).unwrap_or("");
-            return Err(PaymentRefundError::ListActions(format!(
-                "the storage server does not serve the failed-actions label: it listed an \
-                 action at the status {status:?} under it"
-            )));
-        }
-        let third = list(storage, under_label.clone()).await?;
-        if picture(&first) == picture(&third) {
+        let first = list(storage, &under_label).await?;
+        let second = failed_list(storage, &failed).await?;
+        let third = list(storage, &under_label).await?;
+        let fourth = failed_list(storage, &failed).await?;
+        if picture(&first) == picture(&third) && picture(&second) == picture(&fourth) {
             let mut listed = first;
-            listed.extend(failed);
+            listed.extend(second);
             return Ok(listed);
         }
     }
@@ -245,24 +257,62 @@ async fn still_listing<S: RecoverStorage>(
     )))
 }
 
-/// The actions one `listActions` call lists.
-async fn list<S: RecoverStorage>(
+/// The failed listing: [`list`], every action in it `failed`.
+async fn failed_list<S: RecoverStorage>(
     storage: &mut S,
-    args: Value,
+    args: &Value,
 ) -> Result<Vec<Value>, PaymentRefundError> {
-    let list = storage
-        .list_actions(args)
-        .await
-        .map_err(PaymentRefundError::ListActions)?;
-    match list.get("actions") {
-        Some(Value::Array(actions)) => Ok(actions.clone()),
-        _ => Err(PaymentRefundError::ListActions("no actions list".into())),
+    let failed = list(storage, args).await?;
+    if let Some(action) = failed
+        .iter()
+        .find(|a| a.get("status").and_then(Value::as_str) != Some("failed"))
+    {
+        let status = action.get("status").and_then(Value::as_str).unwrap_or("");
+        return Err(PaymentRefundError::ListActions(format!(
+            "the storage server does not serve the failed-actions label: it listed an \
+             action at the status {status:?} under it"
+        )));
+    }
+    Ok(failed)
+}
+
+/// Every action a listing lists, page by page: `args` with `limit`
+/// [`PAGE`] and `offset` from 0, until the pages hold the server's
+/// `totalActions` or a page comes back short. A listing of more than
+/// [`MOST_ACTIONS`] actions is [`PaymentRefundError::ListActions`].
+pub(super) async fn list<S: RecoverStorage>(
+    storage: &mut S,
+    args: &Value,
+) -> Result<Vec<Value>, PaymentRefundError> {
+    let mut actions: Vec<Value> = Vec::new();
+    loop {
+        let mut page_args = args.clone();
+        page_args["limit"] = json!(PAGE);
+        page_args["offset"] = json!(actions.len());
+        let answer = storage
+            .list_actions(page_args)
+            .await
+            .map_err(PaymentRefundError::ListActions)?;
+        let Some(Value::Array(page)) = answer.get("actions") else {
+            return Err(PaymentRefundError::ListActions("no actions list".into()));
+        };
+        let total = answer.get("totalActions").and_then(Value::as_u64);
+        let short = page.len() < PAGE;
+        actions.extend(page.iter().cloned());
+        if actions.len() > MOST_ACTIONS || total.is_some_and(|t| t > MOST_ACTIONS as u64) {
+            return Err(PaymentRefundError::ListActions(
+                "more than 1,000 actions under the label: not read".to_string(),
+            ));
+        }
+        if short || total.is_some_and(|t| actions.len() as u64 >= t) {
+            return Ok(actions);
+        }
     }
 }
 
-/// The (txid, status) of each listed action, as a set.
-fn picture(actions: &[Value]) -> std::collections::BTreeSet<(&str, &str)> {
-    actions
+/// The (txid, status) of each listed action, as a multiset.
+fn picture(actions: &[Value]) -> Vec<(&str, &str)> {
+    let mut picture: Vec<(&str, &str)> = actions
         .iter()
         .map(|a| {
             (
@@ -270,14 +320,23 @@ fn picture(actions: &[Value]) -> std::collections::BTreeSet<(&str, &str)> {
                 a.get("status").and_then(Value::as_str).unwrap_or(""),
             )
         })
-        .collect()
+        .collect();
+    picture.sort_unstable();
+    picture
 }
 
-/// [`PaymentRefundError::RefundStands`] for several refunds handed over:
-/// every taken one and every one that may come back.
-fn several(taken: &[Taken<'_>], may_come_back: &[&str], from_payment: bool) -> PaymentRefundError {
+/// [`PaymentRefundError::RefundStands`] for several refunds under the
+/// label: every txid known of the taken ones, the ones that may come back
+/// and the undecided ones.
+fn several(
+    taken: &[Taken<'_>],
+    may_come_back: &[&str],
+    undecided: &[&str],
+    from_payment: bool,
+) -> PaymentRefundError {
     let mut txids: Vec<&str> = taken.iter().map(|t| t.txid).collect();
     txids.extend_from_slice(may_come_back);
+    txids.extend_from_slice(undecided);
     let txids = lowercase(&txids);
     let debug = if from_payment {
         format!(
@@ -313,19 +372,35 @@ fn txid_of(action: &Value) -> Option<&str> {
     (txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())).then_some(txid)
 }
 
-/// The listed satoshis of output 0 of an action whose output 0 pays
-/// `locking_script`; `Some(None)` when the listing gives no satoshis.
-fn pays_key(action: &Value, locking_script: &str) -> Option<Option<u64>> {
-    let first = action
+/// A listed action's output 0 against the refund's locking script.
+enum Output0 {
+    /// It pays the key: its listed satoshis, `None` when the listing gives
+    /// none.
+    Pays(Option<u64>),
+    /// It pays another locking script: not this refund.
+    Other,
+    /// The listing gives no output 0, or no locking script for it.
+    NotListed,
+}
+
+/// What the listing says of `action`'s output 0.
+fn output_0(action: &Value, locking_script: &str) -> Output0 {
+    let script = action
         .get("outputs")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|o| o.get("outputIndex").and_then(Value::as_u64) == Some(0))?;
-    let script = first.get("lockingScript").and_then(Value::as_str)?;
-    if !script.eq_ignore_ascii_case(locking_script) {
-        return None;
+        .and_then(Value::as_array)
+        .and_then(|outputs| {
+            outputs
+                .iter()
+                .find(|o| o.get("outputIndex").and_then(Value::as_u64) == Some(0))
+        })
+        .and_then(|first| Some((first, first.get("lockingScript")?.as_str()?)));
+    match script {
+        None => Output0::NotListed,
+        Some((first, script)) if script.eq_ignore_ascii_case(locking_script) => {
+            Output0::Pays(first.get("satoshis").and_then(Value::as_u64))
+        }
+        Some(_) => Output0::Other,
     }
-    Some(first.get("satoshis").and_then(Value::as_u64))
 }
 
 /// From a payment, the transaction `txid`, when the server serves bytes
