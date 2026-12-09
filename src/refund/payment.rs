@@ -239,9 +239,8 @@ impl From<RefundError> for PaymentRefundError {
 /// [`refund_status`] and the returned `txid`, and that answer is not final
 /// either.
 ///
-/// A refund is retried only through this function on the same output, never
-/// from other coins: one output is spent once, so a refund that comes back to
-/// life and a retry cannot both pay.
+/// A refund is retried only through this function, on the same output, never
+/// from other coins.
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_refund_from_payment(
     server_key: &str,
@@ -1374,7 +1373,7 @@ mod tests {
         t["inputs"] = json!([]);
         assert!(check_template(&t, &r).is_err());
 
-        // Another payer's output of the same satoshis, or none named.
+        // An input paid by another key, or by none.
         let mut t = good.clone();
         t["inputs"][0]["senderIdentityKey"] = json!(identity(SERVER_KEY));
         let err = check_template(&t, &r).unwrap_err();
