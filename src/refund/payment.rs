@@ -242,6 +242,14 @@ impl From<RefundError> for PaymentRefundError {
 /// established to use this fee model. A server whose fee differs answers
 /// [`PaymentRefundError::UnexpectedTemplate`], with nothing signed.
 ///
+/// The refund names the payment's own output as an input, an output the
+/// server received as a wallet payment. It needs a storage server that lets
+/// such an output be named as an input, as the `bsv-wallet-infra-cloudflare`
+/// storage server does. The default server (`storage_url: None`) is not
+/// established to. A server that refuses it answers the error of its
+/// `createAction`, [`PaymentRefundError::Refund`] with
+/// [`RefundError::CreateAction`] and the server's words, with nothing signed.
+///
 /// Once the refund is signed, every error carries its txid
 /// ([`PaymentRefundError::txid`]). The AtomicBEEF is built before the refund
 /// is handed to the server; when it cannot be, the action is aborted
