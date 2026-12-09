@@ -3525,4 +3525,258 @@ mod tests {
         );
         assert_eq!(server.calls, vec!["createAction"]);
     }
+
+    // Asserts an undecided action beside one sending/unproven refund answers RefundStands, never the taken one's receipt.
+    // ---- an undecided action beside ONE non-completed taken one ----
+    // The rule: anything more handed over (or undecided) beside a taken
+    // refund: RefundStands with every txid, never the taken one's receipt.
+
+    /// From a payment: one `sending`/`unproven` refund and one undecided
+    /// action (with its txid, and with none) beside it.
+    #[tokio::test]
+    async fn claim1_from_a_payment_an_undecided_beside_a_taken_one_stands() {
+        let (older, newer, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let mut wrong = Vec::new();
+        for taken in ["sending", "unproven"] {
+            for undecided in ["unsigned", "unprocessed", "nosend", "nonfinal", "whatever"] {
+                for with_txid in [true, false] {
+                    let other = listed_action(&newer, undecided);
+                    let other = if with_txid { other } else { no_txid(other) };
+                    let mut storage = listed(&server, vec![(taken, older.clone())]).with(other);
+                    storage.raws.push(newer.clone());
+                    match recover_with(&mut storage, &w).await {
+                        Err(PaymentRefundError::RefundStands { .. }) => {}
+                        other => wrong.push(format!(
+                            "{taken} + {undecided} (txid {with_txid}): {:?}",
+                            other.map(|r| r.map(|r| r.txid))
+                        )),
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "answered other than RefundStands:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    /// By derivation: the same.
+    #[tokio::test]
+    async fn claim1_by_derivation_an_undecided_beside_a_taken_one_stands() {
+        let (older, newer, server, w) = two_refunds_under_one_derivation().await;
+        let mut wrong = Vec::new();
+        for taken in ["sending", "unproven"] {
+            for undecided in ["unsigned", "unprocessed", "nosend", "nonfinal", "whatever"] {
+                for with_txid in [true, false] {
+                    let other = listed_action(&newer, undecided);
+                    let other = if with_txid { other } else { no_txid(other) };
+                    let mut storage = listed(&server, vec![(taken, older.clone())]).with(other);
+                    storage.raws.push(newer.clone());
+                    match recover_with(&mut storage, &w).await {
+                        Err(PaymentRefundError::RefundStands { .. }) => {}
+                        other => wrong.push(format!(
+                            "{taken} + {undecided} (txid {with_txid}): {:?}",
+                            other.map(|r| r.map(|r| r.txid))
+                        )),
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "answered other than RefundStands:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    // Asserts a refund past listActions' first page (totalActions 101) is found, and a listing beyond any cap answers ListActions, never None.
+    // ---- every page of listActions, up to totalActions ----
+
+    /// A server that pages as `listActions` does: it honours `limit` and
+    /// `offset` and reports `totalActions` of everything that matches.
+    struct Paged {
+        inner: Listed,
+        /// When set, the server reports this many matching actions and
+        /// fills every page asked for with actions that are not this refund.
+        endless: Option<usize>,
+    }
+
+    impl RecoverStorage for Paged {
+        async fn list_actions(&mut self, args: Value) -> Result<Value, String> {
+            let matching: Vec<Value> = self
+                .inner
+                .actions
+                .iter()
+                .filter(|a| served_in(&args, a))
+                .cloned()
+                .collect();
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            if let Some(total) = self.endless {
+                let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+                let n = limit.min(total.saturating_sub(offset));
+                let page: Vec<Value> = (offset..offset + n)
+                    .map(|i| {
+                        irrelevant(
+                            if served_in(&args, &json!({"status": "failed"})) {
+                                "failed"
+                            } else {
+                                "completed"
+                            },
+                            i,
+                        )
+                    })
+                    .collect();
+                self.inner.sent.push(args);
+                return Ok(json!({"totalActions": total, "actions": page}));
+            }
+            let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+            let page: Vec<Value> = matching.iter().skip(offset).take(limit).cloned().collect();
+            self.inner.sent.push(args);
+            Ok(json!({"totalActions": matching.len(), "actions": page}))
+        }
+
+        async fn get_beef_for_txid(&mut self, txid: &str) -> Result<Value, String> {
+            self.inner.get_beef_for_txid(txid).await
+        }
+    }
+
+    /// An action under the label that is not this refund: output 0 pays
+    /// another key (another refund of the same label), or, for the
+    /// failed listing, an aborted attempt (failed, no txid).
+    fn irrelevant(status: &str, i: usize) -> Value {
+        json!({
+            "txid": if status == "failed" { String::new() } else { format!("{:064x}", i + 1) },
+            "satoshis": -1, "status": status, "isOutgoing": true,
+            "description": "not this refund", "version": 1, "lockTime": 0,
+            "outputs": [{"outputIndex": 0, "satoshis": 1, "spendable": false,
+                         "outputDescription": "", "basket": "", "tags": [],
+                         "lockingScript": format!("76a914{}88ac", "00".repeat(20))}],
+        })
+    }
+
+    /// From a payment: 100 completed actions under the label paying another
+    /// key on the first page, and the payment's `sending` refund 101st.
+    #[tokio::test]
+    async fn claim2_from_a_payment_a_refund_past_the_first_page_is_found() {
+        let (older, _, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let mut inner = listed(&server, vec![]);
+        for i in 0..100 {
+            inner.actions.push(irrelevant("completed", i));
+        }
+        inner = inner.with(listed_action(&older, "sending"));
+        inner.raws.push(older.clone());
+        let mut storage = Paged {
+            inner,
+            endless: None,
+        };
+        let found = recover_with(&mut storage, &w).await;
+        let sent: Vec<String> = storage.inner.sent.iter().map(|a| a.to_string()).collect();
+        println!("listActions requests sent:\n{}", sent.join("\n"));
+        assert_eq!(
+            found
+                .map(|r| r.map(|r| r.txid))
+                .unwrap_or_else(|e| Some(format!("{e:?}"))),
+            Some(signer::compute_txid(&older)),
+            "the 101st action, a taken refund, was never read"
+        );
+    }
+
+    /// By derivation: 100 aborted attempts (failed, no txid) in the failed
+    /// listing, and a refund `failed` with its txid 101st. The rules: it was
+    /// handed over, so `RefundStands`, never `None`.
+    #[tokio::test]
+    async fn claim2_by_derivation_a_failed_refund_past_the_first_page_stands() {
+        let (older, _, server, w) = two_refunds_under_one_derivation().await;
+        let mut inner = listed(&server, vec![]);
+        for i in 0..100 {
+            let mut a = irrelevant("failed", i);
+            // the aborted attempts pay the derivation's key: they are this refund's
+            a["outputs"][0]["lockingScript"] = json!(w.locking_script);
+            inner.actions.push(a);
+        }
+        inner = inner.with(listed_action(&older, "failed"));
+        inner.raws.push(older.clone());
+        let mut storage = Paged {
+            inner,
+            endless: None,
+        };
+        let found = recover_with(&mut storage, &w).await;
+        assert!(
+            matches!(found, Err(PaymentRefundError::RefundStands { .. })),
+            "answered {:?} with a failed-with-txid refund 101st",
+            found.map(|r| r.map(|r| r.txid))
+        );
+    }
+
+    /// A listing beyond any cap a recovery reads (a million actions under
+    /// the label): the answer is `ListActions`, never `None`.
+    #[tokio::test]
+    async fn claim2_a_listing_beyond_the_cap_is_list_actions_never_none() {
+        let (_, _, server, w) = two_refunds_under_one_derivation().await;
+        let mut storage = Paged {
+            inner: listed(&server, vec![]),
+            endless: Some(1_000_000),
+        };
+        let found = recover_with(&mut storage, &w).await;
+        assert!(
+            matches!(found, Err(PaymentRefundError::ListActions(_))),
+            "answered {:?} for a listing of 1,000,000 actions after {} calls",
+            found.map(|r| r.map(|r| r.txid)),
+            storage.inner.sent.len()
+        );
+    }
+
+    // Asserts by derivation a refund absent at call 1 and failed with its txid before call 3 of one round never answers None; from a payment the same moves answer None.
+    // ---- absent at call 1, created, sent and failed with txid before call 3 ----
+
+    /// The server holds nothing at call 1, the refund `unsigned` (no txid)
+    /// at call 2, and the refund `failed` with its txid from call 3 on.
+    fn absent_then_failed(storage: Listed, raw: &[u8]) -> Listed {
+        moving(
+            storage,
+            vec![
+                vec![],
+                vec![no_txid(listed_action(raw, "unsigned"))],
+                vec![listed_action(raw, "failed")],
+            ],
+        )
+    }
+
+    /// By derivation the rules say a refund `failed` with its txid stands
+    /// for good: never `None`.
+    #[tokio::test]
+    async fn claim3_by_derivation_a_refund_created_and_failed_within_one_round_stands() {
+        let (older, _, server, w) = two_refunds_under_one_derivation().await;
+        let mut storage =
+            absent_then_failed(listed(&server, vec![("failed", older.clone())]), &older);
+        let found = recover_with(&mut storage, &w).await;
+        let shapes: Vec<String> = storage
+            .sent
+            .iter()
+            .map(|a| a["labels"].to_string())
+            .collect();
+        println!("calls made: {}: {}", storage.sent.len(), shapes.join(" | "));
+        assert!(
+            matches!(found, Err(PaymentRefundError::RefundStands { .. })),
+            "answered {:?} while a failed-with-txid refund stood on the server",
+            found.map(|r| r.map(|r| r.txid))
+        );
+    }
+
+    /// From a payment the rules answer `None` for failed ones (issuing again
+    /// spends the same output): the same moves are expected to answer `None`.
+    #[tokio::test]
+    async fn claim3_from_a_payment_the_same_moves_answer_none_as_the_rules_say() {
+        let (older, _, server, script) = two_refunds_of_one_payment().await;
+        let paid = server.payment.clone();
+        let w = wanted(&paid, &script);
+        let mut storage =
+            absent_then_failed(listed(&server, vec![("failed", older.clone())]), &older);
+        assert!(recover_with(&mut storage, &w).await.unwrap().is_none());
+    }
 }
