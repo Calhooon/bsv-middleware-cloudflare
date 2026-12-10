@@ -49,12 +49,13 @@ Where the payment door answers a situation otherwise than the reference's paymen
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.8.0"
+bsv-middleware-cloudflare = "0.8.1"
 # Runtime-free hosts:
 bsv-middleware-core = "0.5.0"
 ```
 
-Both crates require bsv-rs 0.9.5 or a later 0.9 patch (caret). Work limits are optional, default `None`. Every script a
+The adapter requires bsv-rs 0.9.6 or a later 0.9 patch (caret); the core 0.5.0 requires bsv-rs 0.9.5 or a later 0.9
+patch (caret). Work limits are optional, default `None`. Every script a
 payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
 GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
 and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
@@ -400,8 +401,196 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 
 | Feature | Default | Pulls in |
 |---|---|---|
-| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0) |
+| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0); `refund::refund_derivation` and `refund::recover_refund`, `refund::issue_refund_with_derivation` and `refund::recover_refund_by_derivation` (0.8.1); see [Refunds](#refunds) |
 | `d1-claims` | off | `worker/d1` - enables exact payment-prefix bindings and idempotency claims on D1 |
+
+## Refunds
+
+Feature `refund`. A refund pays the client's BRC-29 key, with the server as sender, under a derivation prefix and
+suffix. From 0.8.1 that derivation is known before the call, so a door that did not receive the storage server's answer
+can rebuild the refund's receipt (`RefundInfo`) from the payment.
+
+**The rule** (`refund::refund_derivation`, used by every refund `refund::issue_refund_from_payment` makes, full or
+partial): prefix = standard base64 (padded) of SHA-256 over the ASCII bytes `bsv-middleware refund v1 prefix ` followed
+by the outpoint as `<txid in lowercase hex>.<vout in decimal>`; suffix = the same with `bsv-middleware refund v1 suffix `.
+Nothing in it is secret: the output's public key takes the server's private key or the client's, and its private key
+the client's, so someone who knows the rule, the outpoint and both identity keys can neither derive the key nor link the
+output. The prefix is therefore not a nonce. Known answers:
+
+| outpoint | prefix | suffix |
+|---|---|---|
+| `4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b.0` | `nVkpn/aHpzJF1U+S/v9+o2+1MbhjlrpFB+lYVpi3uw4=` | `vwXWbCA7/yH7bblrWFmeUmYcp12JwI0n+0DeQ7zGRFM=` |
+| `00000000000000000000000000000000000000000000000000000000000000ff.4294967295` | `vRFVdHDhuMGTN1X6V3I0ZqgxZunIS/xnF8CsR0TyLe4=` | `2fE1F2KYCC8LL70cEmw0pLncdozW88jjId0tnN0NFnU=` |
+
+**The door's contract.** Every answer below holds under two conditions, and a door that acts on a recovery's answer
+keeps both:
+
+1. **The storage server.** The recoveries need a storage server that lists every `failed` action under the reference's
+   failed-actions label and holds a refund it may still send at a status one of the two listings returns, as
+   `bsv-wallet-infra-cloudflare` 0.7.11 and later does. `bsv-wallet-infra-cloudflare` 0.7.10 and earlier answer that
+   label with their ordinary listing. A recovery that sees an action under it at another status answers `ListActions`,
+   but when every refund under the label is `failed` it cannot tell, and `recover_refund_by_derivation` answers
+   `Ok(None)` for a refund the server failed after it was handed over and may still send. The reference's storage
+   holds a failed action its wallet's owner asks to unfail (`listFailedActions` with `unfail`) at the status `unfail`,
+   which neither listing returns.
+2. **The caller serializes issue and recovery per refund.** It issues again only when no earlier issue of this refund
+   can still be running, it holds one claim per refund, and IT BOUNDS HOW OFTEN IT ISSUES ONE REFUND AGAIN: a handful
+   of attempts, far below 200 ("How a recovery reads an action"); after its bound it holds its claim and issues nothing
+   more by itself.
+
+BY DERIVATION, a door MAY issue again under a NEW derivation on `recover_refund_by_derivation`'s `Ok(None)` ONLY UNDER
+BOTH CONDITIONS. It is advised not to: it holds the claim, and refunds from the payment (`issue_refund_from_payment`
+with `recover_refund`), where a second issue spends the same output and cannot pay twice. The recovery by derivation
+is for recovering a receipt.
+
+**How a recovery reads an action.** Each action under the label is TAKEN (`sending`, `unproven`, `completed`, with a
+txid, its output 0 paying the client's key), `failed` WITH A TXID (handed to the server, which may still send it,
+whatever else it lists), NOT YET DECIDED (`unsigned`, `unprocessed`, `nosend`, `nonfinal`, any other status, a taken one
+with no txid, or one not `failed` whose output 0, or its locking script, the listing leaves out or lists as the empty
+string; by derivation, one whose listed output 0 pays another key), or NOT COUNTED (`failed` with no txid, whatever its
+outputs; from a payment, an action whose listed output 0 pays another key, or whose transaction spends another
+output). Every action but a not-counted one is LIVE. The label of a derivation is that derivation's alone, so by
+derivation an action under it that pays another key is a refund under the same derivation to another client key:
+call `recover_refund_by_derivation` with the client key the issue used. From a payment such an action is not this
+refund and is NOT COUNTED AT ANY STATUS: a refund issued again spends the same output, so at most one is mined; a
+`failed` action is classed by its txid alone among the actions that are this refund's. Actions that carry one txid,
+in one listing or both, are ONE REFUND, at the most advanced status any of them shows (`completed` over `unproven`
+over `sending` over any other status over `failed`): a txid listed more than once is not by itself a fault, UP TO A
+BOUND. The same full refund issued again is the same transaction: one txid, another action on the storage server. A
+listing reads up to 199 actions of one txid as one refund; from 200 actions of one txid at one status, once they fill
+two pages in a row, the second page repeats the first and the listing answers `ListActions`, as for a storage server
+that does not page: the two cannot be told apart from the listing. So a door bounds how often it issues one refund
+again (the door's contract): a handful of attempts, far below 200; after its bound it holds its claim and issues
+nothing more by itself.
+
+**When a door calls each recovery.**
+
+- `refund::recover_refund(server_key, client_identity_key, &payment, storage_url)`: after
+  `PaymentRefundError::ProcessAction`, after `PaymentRefundError::SendFailed`, and on a restart with a refund whose
+  outcome is unknown, under the door's contract. It lists every action under the refund's label
+  (`refund <txid>.<vout>`), the failed ones too, keeps those whose output 0 pays the rule's key (or is not listed, or
+  lists the empty string as its script) and whose transaction, when its bytes can be read, spends the payment, and answers: a `completed` refund (two
+  `completed` ones: `RefundStands`); otherwise a receipt ONLY WHEN EXACTLY ONE REFUND IS TAKEN AND NOTHING ELSE LIVE
+  STANDS UNDER THE LABEL; anything live beside a taken one, `RefundStands` with every txid known (they spend one
+  output, so at most one is mined, and which one the chain takes is not decided: call again when one is mined); with
+  none taken, `RefundStands` for one not yet decided. `Ok(None)` otherwise: none taken and none undecided, perhaps
+  `failed` refunds, however many, with a txid or without, up to the listing's bound (199 actions of one txid; from
+  200 at one status, `ListActions`: "How a recovery reads an action"). A refund issued again spends the same output
+  as any refund the server sends after all, so issuing again cannot pay twice. A failed one may still come back and be
+  the one mined: after issuing again, a door calls `recover_refund` again later, and when it answers a receipt whose
+  txid differs from the one the door handed over, the door hands over that receipt. The receipt is the same refund `Ok`
+  returns (txid, derivation, amount, sender); its AtomicBEEF may differ from `Ok`'s bytes (once the refund is mined it
+  carries the refund's own proof). A receipt recovered from a `sending` or `unproven` refund can still end failed, as
+  `Ok`'s can.
+- Both recoveries read the listing until it holds still. A ROUND IS FOUR LISTINGS: the label alone, the label beside
+  the reference's failed-actions label, the label alone again, and beside it again. Each listing reads every page (100
+  actions a page, by offset, until the server's `totalActions` is reached or a page comes back short); more than
+  1,000 actions under one refund's label is `PaymentRefundError::ListActions`, and so is a listing whose paging cannot
+  be trusted: one with a page that repeats an earlier page (each action's txid and status, in order, with a txid
+  among them), one that reads more actions than the server's `totalActions`, or one that comes back short before that
+  count is read. A round counts only when the first and
+  third listings list the same actions at the same statuses and the second and fourth do (an action in both the
+  label's listing and the failed one is one refund, at its status under the label);
+  after three rounds that never count, `PaymentRefundError::ListActions` (issue nothing, call again later). A round
+  can still miss an action whose status changes and changes back between its listings. An action the failed-actions
+  listing returns at a status other than `failed` is `ListActions`: the storage server does not serve that label.
+- `refund::issue_refund_with_derivation(..., derivation_prefix, derivation_suffix)`: the older path (a refund from the
+  server's own coins) under a derivation the door chose and SAVED BEFORE THE CALL (two standard base64 strings of 1 to
+  64 bytes each); `refund::recover_refund_by_derivation` rebuilds its receipt from that derivation, under the door's
+  contract, called with the client key the issue used. It lists every action under the derivation's label, the failed
+  ones too, and answers: a `completed` refund
+  (of two, which come only from a derivation used twice, the one whose txid is the smaller as lowercase hex text,
+  whatever the order the server lists them in: a derivation used twice can pay twice, and no recovery undoes it);
+  otherwise a receipt ONLY WHEN EXACTLY ONE REFUND IS TAKEN AND NOTHING ELSE LIVE STANDS UNDER THE LABEL; anything live
+  beside a taken one, `RefundStands` with every txid known (the refunds of this path spend other coins, so both can be
+  mined); with none taken, `RefundStands` for a `failed` refund with a txid, one not yet decided, or one that pays
+  another key (with its txid when it has one). `Ok(None)` ONLY
+  WHEN NO ACTION THE LISTINGS RETURN UNDER THE LABEL WAS EVER HANDED TO THE SERVER (none listed, or `failed` with no
+  txid): the door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS of the door's contract, and is
+  advised to hold the claim and refund from the payment (above). A refund the server answered `failed` after it was
+  handed over STANDS FOR GOOD on this path: the door holds its claim, an unpaid refund, never a second payment; the
+  remedy is the refund from the payment, where a second issue spends the same output. `refund::issue_refund` is
+  superseded. From `issue_refund` and `issue_refund_with_derivation`, `RefundError::BeefConstruction` MEANS NOT SENT;
+  `RefundError::ProcessAction` (a failed call, or the server's `failed` answer for the refund) MEANS IT MAY HAVE BEEN
+  SENT. After it a door on the saved-derivation path calls `recover_refund_by_derivation`: a receipt means the refund
+  was taken; `PaymentRefundError::RefundStands` means it stands; `None` means no refund under the derivation was ever
+  handed to the server, on which the door's contract above decides. After `ProcessAction` from plain `issue_refund`,
+  which has no recovery, a door holds the claim. `bsv-wallet-infra-cloudflare` answers `failed` for a refund its own
+  check refused before any broadcast, and does not broadcast it; the error carries the server's answer, not what the
+  server did.
+
+**`PaymentRefundError::RefundStands { txids, debug }`** is answered by a recovery alone. IT FOLLOWS A SEND: THE REFUND
+STANDS ON THE SERVER AND ITS RECEIPT CANNOT BE ASSEMBLED NOW. A DOOR MUST NOT ISSUE ANOTHER REFUND ON IT: it keeps what
+it owes and calls the recovery again later. It is the answer when a `getBeefForTxid` call fails, when the server does
+not serve the refund or an unproven ancestor of it, when the transaction served does not match its listing, and for
+the refunds each recovery's rule above names (with every txid known; none for an action not yet signed). While the
+payment is unproven, a storage server that serves one transaction a call (`bsv-wallet-infra-cloudflare`) usually cannot
+serve the payment's own ancestors, so a recovery answers `RefundStands` until the payment is mined: the usual case for
+a refund made soon after its payment. No recovery answers `RefundError::BeefConstruction`.
+
+```rust,ignore
+match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "door", Some(url)).await {
+    Ok(receipt) => hand(receipt),
+    Err(PaymentRefundError::ProcessAction { .. } | PaymentRefundError::SendFailed { .. }) => {
+        match recover_refund(key, client, &payment, Some(url)).await {
+            Ok(Some(receipt)) => hand(receipt),
+            // Under the door's contract, no refund of the payment stands: a refund issued again
+            // spends the same output. After issuing again, call `recover_refund` again later and
+            // hand over the receipt it then answers when its txid differs.
+            Ok(None) => issue_again(),
+            // The refund stands: keep the claim, call again later, issue no other.
+            Err(PaymentRefundError::RefundStands { .. }) => keep_the_claim(),
+            Err(e) => return Err(e),
+        }
+    }
+    // `InputUnavailable`: "When issuing again ends", below. Any variant a later version adds
+    // (the enum is `non_exhaustive`) may have been sent: issue no other.
+    Err(e) => return Err(e),
+}
+```
+
+**What a door does on each answer.**
+
+| Answer | From | A door |
+|---|---|---|
+| `RefundError::KeyDerivation`, `CreateAction`, `Signing` | `issue_refund`, `issue_refund_with_derivation` | NOT SENT: answered before `processAction` |
+| `RefundError::BeefConstruction` | `issue_refund`, `issue_refund_with_derivation` | NOT SENT |
+| `RefundError::ProcessAction` | `issue_refund`, `issue_refund_with_derivation` | MAY HAVE BEEN SENT: `recover_refund_by_derivation` with the saved derivation; from `issue_refund`, hold the claim |
+| `PaymentRefundError::InvalidOutpoint`, `ZeroAmount`, `AboveLargest`, `Refund(_)` | `issue_refund_from_payment` | NOT SENT: answered before any call, or (`Refund(_)`) before `processAction` |
+| `PaymentRefundError::NotSent`, `NamedInputsShort`, `UnexpectedTemplate` | `issue_refund_from_payment` | NOT SENT |
+| `PaymentRefundError::InputUnavailable` | `issue_refund_from_payment` | NOT SENT by this call; an earlier refund may hold the output: `recover_refund` first |
+| `PaymentRefundError::ProcessAction`, `SendFailed` | `issue_refund_from_payment` | MAY HAVE BEEN SENT: `recover_refund` |
+| `PaymentRefundError::InvalidOutpoint` (`recover_refund` alone), `Refund(KeyDerivation)` | `recover_refund`, `recover_refund_by_derivation` | answered before any call: nothing was read; mend the arguments |
+| `PaymentRefundError::ListActions` | `recover_refund`, `recover_refund_by_derivation`, `refund_status` | UNKNOWN: issue nothing, call again later (a failed call; more than 1,000 actions under the label; a listing whose paging cannot be trusted, among them 200 or more actions of one txid at one status filling two pages in a row; a listing that changed while it was read; a server that does not serve the failed-actions label) |
+| `PaymentRefundError::RefundStands` | `recover_refund`, `recover_refund_by_derivation` | STANDS: issue no other, call again later |
+| `Ok(Some(receipt))` | `recover_refund`, `recover_refund_by_derivation` | TAKEN: hand the receipt |
+| `Ok(None)` | `recover_refund` | UNDER THE DOOR'S CONTRACT (both conditions): none taken and none undecided; perhaps failed ones, however many up to the listing's bound (199 actions of one txid; from 200 at one status, `ListActions`): issue again from the payment (it spends the same output and cannot pay twice), a handful of times at most, far below 200, then hold the claim and issue nothing more by itself; call `recover_refund` again later, and hand over the receipt it then answers when its txid differs. `InputUnavailable` on that issue: "When issuing again ends" (below) |
+| `Ok(None)` | `recover_refund_by_derivation`, called with the client key the issue used | no refund under the derivation was ever handed to the server. A door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS OF THE DOOR'S CONTRACT; it is advised to hold the claim and refund from the payment (`issue_refund_from_payment` with `recover_refund`), where a second issue cannot pay twice |
+| any variant a later version adds (the enum is `non_exhaustive`) | any | a wildcard arm: MAY HAVE BEEN SENT; issue no other |
+
+**When issuing again ends.** From a payment, a door that issues again on `recover_refund`'s `Ok(None)` may be answered
+`PaymentRefundError::InputUnavailable`; it then calls `recover_refund` first, and when that answers `Ok(None)` again,
+`PaymentRefundError::input_unavailable_reason()` decides, as `bsv-wallet-infra-cloudflare` states its reasons:
+
+- `HeldByAction`: the payment's output is locked by an action not yet signed (or was taken by another call as the
+  server read it): wait (at least 35 minutes on `bsv-wallet-infra-cloudflare`, below) and issue again.
+- `Spent`: the payment's output is spent by an action past signing, or marked spent; with the recovery answering
+  `Ok(None)`, it is spent by something no recovery lists as this refund: STOP, hold the claim, issue nothing more.
+- `SourcePending`: the payment's transaction is not completed (it waits on its send, its proof or its broadcast
+  request, or is not yet signed): issue again later.
+- `Unknown` (the server holds no such output for this wallet), `SourceFailed` (the payment's transaction failed, or
+  its broadcast was refused), or no reason stated: stop, hold the claim, issue nothing more.
+
+**A held output.** `PaymentRefundError::input_unavailable_reason()` gives the storage server's reason for
+`InputUnavailable` (`data.reason` of its `ERR_INPUT_UNAVAILABLE` refusal). With `HeldByAction` the payment's output is held
+by an action left unsigned: `bsv-wallet-infra-cloudflare` releases it 30 minutes after that action was last updated, its
+monitor running every 5 minutes, so a door answers "wait" with a `Retry-After` of at least 35 minutes. Another storage
+server may use another age. `PaymentRefundError::NamedInputsShort` (the output does not cover the refund and the fee)
+never follows a send.
+
+**Migration from 0.8.0.** A refund from a payment issued by 0.8.0 (before the stated derivation) is not found by
+`recover_refund`: it answers `None`, and issuing again answers `InputUnavailable` with reason `spent`: that refund's
+receipt is the one 0.8.0 returned.
 
 ## Parity with Express middleware
 

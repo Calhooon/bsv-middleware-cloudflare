@@ -22,6 +22,35 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use worker::kv::KvStore;
 
+/// A failed storage call: its error, and the `data` member of the
+/// server's JSON-RPC error when the server answered one.
+#[derive(Debug)]
+pub(crate) struct RpcFailure {
+    /// The error [`WorkerStorageClient::rpc_call`] answers.
+    pub(crate) error: AuthCloudflareError,
+    /// The JSON-RPC error's `data`, as the server wrote it (read by the
+    /// refund's calls, feature `refund`).
+    #[cfg_attr(not(feature = "refund"), allow(dead_code))]
+    pub(crate) data: Option<Value>,
+}
+
+impl RpcFailure {
+    /// The failure of a call the server answered with a JSON-RPC error.
+    pub(crate) fn of_rpc_error(error: super::json_rpc::JsonRpcError) -> Self {
+        let data = error.data.clone();
+        Self {
+            error: AuthCloudflareError::TransportError(format!("RPC error: {}", error)),
+            data,
+        }
+    }
+}
+
+impl From<AuthCloudflareError> for RpcFailure {
+    fn from(error: AuthCloudflareError) -> Self {
+        Self { error, data: None }
+    }
+}
+
 /// BRC-104 header names.
 mod headers {
     pub const VERSION: &str = "x-bsv-auth-version";
@@ -499,10 +528,24 @@ impl WorkerStorageClient {
         method: &str,
         params: Vec<Value>,
     ) -> Result<T> {
+        self.rpc_call_with_data(method, params)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`rpc_call`](Self::rpc_call), its failure carrying the `data` member
+    /// of the server's JSON-RPC error when the server answered one (a
+    /// storage server's machine-readable refusal, `data.code` and its
+    /// members).
+    pub(crate) async fn rpc_call_with_data<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Vec<Value>,
+    ) -> std::result::Result<T, RpcFailure> {
         self.ensure_session().await?;
         let payload = RpcPayload::write(self.take_id(), method, &params)?;
         drop(params);
-        self.rpc_call_payload(payload).await
+        self.rpc_call_payload_with_data(payload).await
     }
 
     /// The request id of the next attempt.
@@ -515,10 +558,18 @@ impl WorkerStorageClient {
     /// [`rpc_call`](Self::rpc_call) for a request already written (with the
     /// session ensured): one attempt, and one more under a fresh handshake
     /// and the next request id if the server's auth layer refused the first.
-    async fn rpc_call_payload<T: DeserializeOwned>(
+    async fn rpc_call_payload<T: DeserializeOwned>(&mut self, payload: RpcPayload) -> Result<T> {
+        self.rpc_call_payload_with_data(payload)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`rpc_call_payload`](Self::rpc_call_payload), its failure carrying the
+    /// `data` of the server's JSON-RPC error.
+    async fn rpc_call_payload_with_data<T: DeserializeOwned>(
         &mut self,
         mut payload: RpcPayload,
-    ) -> Result<T> {
+    ) -> std::result::Result<T, RpcFailure> {
         let (mut status, mut response_text) = self.send_rpc_once(&mut payload).await?;
 
         if Self::is_auth_layer_rejection(status, &response_text) {
@@ -544,7 +595,8 @@ impl WorkerStorageClient {
             return Err(AuthCloudflareError::TransportError(format!(
                 "Storage server returned {}: {}",
                 status, response_text
-            )));
+            ))
+            .into());
         }
 
         // Parse JSON-RPC response
@@ -557,10 +609,7 @@ impl WorkerStorageClient {
 
         // Check for JSON-RPC error
         if let Some(error) = rpc_resp.error {
-            return Err(AuthCloudflareError::TransportError(format!(
-                "RPC error: {}",
-                error
-            )));
+            return Err(RpcFailure::of_rpc_error(error));
         }
 
         // Check ID match
@@ -568,13 +617,14 @@ impl WorkerStorageClient {
             return Err(AuthCloudflareError::TransportError(format!(
                 "RPC response ID mismatch: expected {}, got {}",
                 id, rpc_resp.id
-            )));
+            ))
+            .into());
         }
 
         // Deserialize result
         let result_value = rpc_resp.result.unwrap_or(Value::Null);
         serde_json::from_value(result_value)
-            .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()))
+            .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()).into())
     }
 
     /// Signs one attempt of `payload` over the current session: a fresh
@@ -782,6 +832,37 @@ impl WorkerStorageClient {
 
 #[cfg(test)]
 mod tests {
+    /// The `data` of the server's JSON-RPC error is kept beside the error,
+    /// as `bsv-wallet-infra-cloudflare` writes a refusal.
+    #[test]
+    fn a_json_rpc_errors_data_is_kept() {
+        let wire = serde_json::json!({
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32602,
+                "message": "createAction: explicit input x.0 is unavailable (held)",
+                "data": {"code": "ERR_INPUT_UNAVAILABLE", "outpoint": "x.0", "reason": "heldByAction"},
+            },
+            "id": 4,
+        });
+        let response: JsonRpcResponse = serde_json::from_value(wire).unwrap();
+        let failure = RpcFailure::of_rpc_error(response.error.unwrap());
+        assert_eq!(
+            failure.data,
+            Some(
+                serde_json::json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": "x.0",
+                                    "reason": "heldByAction"})
+            )
+        );
+        assert!(matches!(
+            &failure.error,
+            AuthCloudflareError::TransportError(t)
+                if t == "RPC error: JSON-RPC error -32602: createAction: explicit input x.0 is unavailable (held)"
+        ));
+        let plain = RpcFailure::from(AuthCloudflareError::TransportError("x".into()));
+        assert!(plain.data.is_none());
+    }
+
     use super::*;
 
     // Note: Full integration tests require wasm32 target + network access.
