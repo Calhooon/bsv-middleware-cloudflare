@@ -3,7 +3,7 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Adapter 0.8.1 - unreleased
+## Adapter 0.8.1 - 2026-12-10
 
 A refund's receipt can be rebuilt from the payment alone, and the adapter builds on bsv-rs 0.9.6. No public signature,
 type, variant or field of 0.8.0 moves; the core is 0.5.0, unchanged.
