@@ -572,6 +572,126 @@ pub struct VerifiedPayment {
     pub txid: String,
 }
 
+/// A refusal of the full check, as
+/// [`verify_brc29_script_payment_stream_with_limits`](crate::verify_brc29_script_payment_stream_with_limits)
+/// answers it: the word, exactly as the doors that take the server's key
+/// answer it, and beside it the value bsv-rs's reader answered with, typed,
+/// where the word carries that value as text.
+///
+/// The text in `verdict` is rendered from `typed` in one place
+/// ([`ReaderRefusal::reason`]): where `typed` is `Some(t)`, `verdict` is
+/// `Unverifiable { reason: t.reason() }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PaymentRefusal {
+    /// The word: never [`PaymentVerdict::Verified`].
+    pub verdict: PaymentVerdict,
+    /// The reader's own value behind the word; `None` where the word
+    /// carries none of the reader's values as text (a wrong script, an
+    /// underpayment, a root the headers do not carry, a lookup that failed,
+    /// a size decline, an era not settled, ...).
+    pub typed: Option<ReaderRefusal>,
+}
+
+/// The reader's refusal of a payment in bsv-rs's own types: what
+/// [`UnverifiableReason`] carries as text. Each value renders to the reason
+/// the word carries with [`reason`](Self::reason). Transaction ids are the
+/// reader's 32 bytes in wire order (their display hex is the word's).
+///
+/// Non-exhaustive: a value may be added in a minor release, so a match on
+/// it carries a catch-all arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReaderRefusal {
+    /// The bytes are invalid: [`UnverifiableReason::InvalidBeef`].
+    Invalid(bsv_sdk::transaction::Refusal),
+    /// The reader refused a spend: [`UnverifiableReason::SpendRefused`].
+    Spend {
+        /// The offset of the input (or of the transaction).
+        offset: u64,
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// Why, as the reader answered.
+        why: bsv_sdk::transaction::beef_stream::SpendRefusal,
+    },
+    /// The verifier took the input under the era it read, and the stack's
+    /// rule refused it under every era the coin's height can lie in
+    /// ([`crate::node_word`]): [`UnverifiableReason::SpendRefused`] at
+    /// offset 0. `first` is the interpreter's refusal under the first of
+    /// those eras read.
+    EveryEra {
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input.
+        input: u32,
+        /// The refusal under the first era read.
+        first: bsv_sdk::transaction::beef_stream::SpendRefusal,
+    },
+    /// A check that only a mining tip settles, with no tip in hand:
+    /// [`UnverifiableReason::MiningContextUnavailable`].
+    Context {
+        /// The offset of the check.
+        offset: u64,
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// The check.
+        check: bsv_sdk::transaction::beef_stream::MiningCheck,
+        /// What the header source answered when the check asked it for the
+        /// tip. The check's answer is the same either way.
+        tip: TipAnswer,
+    },
+    /// The interpreter declined memory under this host's per-stack budget:
+    /// [`UnverifiableReason::MemoryNotJudged`].
+    Memory {
+        /// The offset of the input.
+        offset: u64,
+        /// The transaction whose script was running.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// The interpreter's limit as it reported it.
+        limit: bsv_sdk::script::ScriptResourceLimit,
+        /// The budget in force at the door, in bytes (the word's `budget`).
+        budget: u64,
+    },
+    /// The reader did not judge an input:
+    /// [`UnverifiableReason::WorkNotJudged`] under the host's work bound,
+    /// else [`UnverifiableReason::NotJudged`].
+    NotJudged {
+        /// The offset of the input.
+        offset: u64,
+        /// The transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input.
+        input: u32,
+        /// The reader's cause.
+        cause: bsv_sdk::script::NotJudgedCause,
+    },
+}
+
+/// What the header source answered when the check asked it for the mining
+/// tip ([`HeaderService::mining_tip`](crate::HeaderService::mining_tip), or
+/// [`HeaderService::tip_height`](crate::HeaderService::tip_height) where only
+/// the spend's era needed the tip). Both "named no tip" and "could not
+/// answer" leave the check with no tip, and the check answers alike; the
+/// difference is the host's to report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TipAnswer {
+    /// The check did not ask for the tip.
+    NotAsked,
+    /// The source named a tip.
+    Named,
+    /// The source answered that it names no tip (`Ok(None)`).
+    NotNamed,
+    /// The source could not answer (`Err`).
+    Unanswered,
+}
+
 impl PaymentVerdict {
     /// The word alone, for logs and conformance tables.
     pub fn word(&self) -> &'static str {

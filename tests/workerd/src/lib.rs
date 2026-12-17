@@ -24,7 +24,10 @@
 //!   the two locks the eras read differently on an unproven coin, and the
 //!   stack's coin-era rows, and a payment whose proof's root the headers
 //!   do not carry; judges each with the exported check; and answers each
-//!   verdict beside the one wanted.
+//!   verdict beside the one wanted, and how many payments went through
+//!   every door of the check (the doors that take the server's key and the
+//!   door that takes the expected script, each answer compared in the
+//!   isolate).
 
 use std::cell::Cell;
 
@@ -371,6 +374,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             Response::from_json(&json!({ "words": words }))
         }
         "/node-word" => {
+            // Every payment below runs through every door of the full check
+            // (`cases::every_door`): the doors that take the server's key and
+            // the door that takes the expected script, compared in the isolate.
+            let before = cases::DOORS_COMPARED.with(|n| n.get());
             let mut out = Vec::new();
             for d in cases::node_word_rules() {
                 let b = cases::build(&[cases::Tx::proven(d.coin)], 0, &d.spend);
@@ -407,7 +414,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 "got": got,
                 "want": "root mismatch",
             }));
-            Response::from_json(&json!({ "cases": out }))
+            let doors = cases::DOORS_COMPARED.with(|n| n.get()) - before;
+            Response::from_json(&json!({ "cases": out, "doors": doors }))
         }
         _ => Response::error("not found", 404),
     }

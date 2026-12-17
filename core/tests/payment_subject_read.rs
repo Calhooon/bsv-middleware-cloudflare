@@ -19,6 +19,9 @@
 #[path = "support/subject_read.rs"]
 mod subject_read;
 
+#[path = "support/node_word_cases.rs"]
+mod cases;
+
 use bsv_middleware_core::expected_locking_script;
 use bsv_sdk::primitives::{PrivateKey, Writer};
 use bsv_sdk::script::{LockingScript, UnlockingScript};
@@ -543,4 +546,62 @@ fn a_shared_parent_reads_the_same_subject() {
             bsv_middleware_core::PaymentVerdict::Verified { satoshis: REQUIRED }
         );
     }
+}
+
+/// The generated BEEFs, each also truncated and with one byte changed,
+/// through every door of the full check (`cases::every_door`): the door that
+/// takes the expected script answers each as the doors that take the
+/// server's key, asks the header source the same questions in the same
+/// order, and carries the reader's typed value beside each word that holds
+/// it as text. The header source carries each proof's own root, and a tip.
+#[tokio::test]
+async fn generated_beefs_answer_alike_through_the_script_door() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut bodies = 0;
+    let roots_of = |bytes: &[u8]| -> Vec<(u32, String)> {
+        Beef::from_binary(bytes)
+            .map(|beef| {
+                beef.bumps()
+                    .iter()
+                    .filter_map(|b| {
+                        b.compute_root(None)
+                            .ok()
+                            .map(|root| (b.block_height, root.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for case in 0..GENERATED as u64 {
+        let (beef, output_index, required) = generated(&mut rng, case);
+        let cut = rng.below(beef.len());
+        let mut changed = beef.clone();
+        let at = rng.below(changed.len());
+        changed[at] ^= 1 + rng.below(255) as u8;
+        for body in [&beef[..], &beef[..cut], &changed[..]] {
+            let roots = roots_of(body);
+            let _ = cases::every_door(
+                body,
+                output_index,
+                required,
+                &roots,
+                Ok(Some(967_896)),
+                None,
+            )
+            .await;
+            bodies += 1;
+        }
+    }
+    let seen = cases::TYPED_SEEN.with(|s| s.borrow().clone());
+    println!(
+        "generated through every door: {bodies} bodies; typed values beside the word: {} ({:?})",
+        seen.len(),
+        seen.iter()
+            .fold(std::collections::BTreeMap::new(), |mut m, k| {
+                *m.entry(*k).or_insert(0) += 1;
+                m
+            })
+    );
+    assert_eq!(bodies, 3 * GENERATED);
+    assert_eq!(cases::DOORS_COMPARED.with(|n| n.get()), bodies);
 }

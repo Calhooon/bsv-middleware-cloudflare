@@ -135,7 +135,10 @@ async fn where_the_coins_era_is_settled_the_check_is_the_node() {
             }
         }
     }
-    println!("settled eras: {cases} cases, the check equal to the node's word in each");
+    println!(
+        "settled eras: {cases} cases, the check equal to the node's word in each; {} through every door",
+        DOORS_COMPARED.with(|n| n.get())
+    );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(cases, 8 * 4 * 3);
 }
@@ -211,7 +214,10 @@ async fn over_every_true_height_the_check_never_takes_what_the_node_refuses() {
             }
         }
     }
-    println!("unsettled eras: {cases} payments over {heights} true heights");
+    println!(
+        "unsettled eras: {cases} payments over {heights} true heights; {} through every door",
+        DOORS_COMPARED.with(|n| n.get())
+    );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -262,6 +268,64 @@ async fn a_proofs_root_is_confirmed_before_its_height_is_used() {
         matches!(&answer, Err(bsv_middleware_core::PaymentVerdict::Unverifiable { reason }) if reason.is_memory_decline()),
         "{answer:?}"
     );
+}
+
+/// The door that takes the expected script answers every case as the doors
+/// that take the server's key: the eight rules, the four era locks, the
+/// stack's ten rows, the payment whose proof's root the headers do not
+/// carry and the payment past the memory budget in its proof's era: the
+/// same word, the same questions of the header source in the same order,
+/// the typed value beside the word rendering to it; given another script,
+/// the wrong script (`cases::every_door`, through which every test of this
+/// file runs its payments).
+#[tokio::test]
+async fn the_script_door_answers_every_case_as_the_key_doors() {
+    let mut payments = 0;
+    for d in node_word_rules() {
+        let b = build(&[Tx::proven(d.coin)], 0, &d.spend);
+        let _ = check(&b, Some(NOW)).await;
+        payments += 1;
+    }
+    for (_, lock, proven, _) in era_locks() {
+        let b = build(
+            &[Tx::proven(proven), Tx::over(&[0])],
+            1,
+            &Spend::plain(&lock),
+        );
+        let _ = check(&b, Some(NOW)).await;
+        payments += 1;
+    }
+    let file: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    let mut rows = 0;
+    for row in file["rows"].as_array().unwrap() {
+        if let Some((b, tip)) = row_payment(row) {
+            let _ = check(&b, tip).await;
+            rows += 1;
+        }
+    }
+    let b = past_the_budget_in_its_proofs_era();
+    let _ = check_unconfirmed(&b, Some(NOW)).await;
+    let _ = check(&b, Some(NOW)).await;
+    payments += 2;
+    // Each with no tip named and with a tip the source cannot answer.
+    for tip in [Ok(None), Err(())] {
+        for d in node_word_rules() {
+            let b = build(&[Tx::proven(d.coin)], 0, &d.spend);
+            let _ = every_door(&b.bytes, 0, PRICE, &b.roots, tip, None).await;
+        }
+    }
+    let compared = DOORS_COMPARED.with(|n| n.get());
+    let seen = TYPED_SEEN.with(|s| s.borrow().clone());
+    println!(
+        "script door: {payments} cases and {rows} rows a payment, {compared} payments through every door; typed values beside the word: {} ({:?})",
+        seen.len(),
+        seen.iter().fold(std::collections::BTreeMap::new(), |mut m, k| {
+            *m.entry(*k).or_insert(0) += 1;
+            m
+        })
+    );
+    assert_eq!(payments, 8 + 4 + 2);
+    assert_eq!(compared, payments + rows + 16);
 }
 
 /// The rule alone, carried with the rule's file: this crate's floor,

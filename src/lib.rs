@@ -163,8 +163,8 @@ pub use bsv_middleware_core::body_bound::{
 };
 pub use bsv_middleware_core::{
     payment_subject_txid, AttemptToken, HeaderService, HoldRelease, PaymentFault,
-    PaymentPrefixStore, PaymentVerdict, PrefixClaim, PrefixHold, PrefixTake, UnverifiableReason,
-    VerifiedPayment,
+    PaymentPrefixStore, PaymentRefusal, PaymentVerdict, PrefixClaim, PrefixHold, PrefixTake,
+    ReaderRefusal, TipAnswer, UnverifiableReason, VerifiedPayment,
 };
 pub use client::{ClientSessionSnapshot, ErrorAnswer, StorageCallError, WorkerStorageClient};
 pub use env::payment_work_limit;

@@ -48,6 +48,7 @@ use std::collections::{HashMap, HashSet};
 
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::script::{NotJudgedCause, ScriptResource, Word};
+use bsv_sdk::transaction::beef_stream::SpendRefusal;
 use bsv_sdk::transaction::{
     Beef, BeefParseBudget, InputRefusal, InputRules, SpendingTransaction, Transaction, Txid,
     WorkBudget,
@@ -413,8 +414,15 @@ impl Bundle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Settled {
     Taken,
-    Refused,
-    NotJudged { cause: &'static str, detail: String },
+    /// Refused under every era read; `first` is the interpreter's refusal
+    /// under the first era read here, as the stream verifier words one.
+    Refused {
+        first: Option<SpendRefusal>,
+    },
+    NotJudged {
+        cause: &'static str,
+        detail: String,
+    },
 }
 
 /// Input `vin` of `held`, an unproven transaction, judged by the rule:
@@ -463,6 +471,7 @@ fn settle_input(
     let sats = output.satoshis.unwrap_or(0);
     let budget = j.work_budget();
     let mut passed: Vec<Era> = Vec::new();
+    let mut first: Option<SpendRefusal> = None;
     if ran {
         passed.push(ran_era);
     }
@@ -480,7 +489,9 @@ fn settle_input(
                 }
                 passed.push(era);
             }
-            Err(InputRefusal::Invalid(_)) => {}
+            Err(InputRefusal::Invalid(e)) => {
+                first.get_or_insert_with(|| SpendRefusal::Script(e.message.clone()));
+            }
             Err(InputRefusal::Declined(e)) => {
                 let cause = match e.resource_limit.map(|l| l.resource) {
                     Some(ScriptResource::Work) => WORK_BUDGET,
@@ -494,7 +505,7 @@ fn settle_input(
     }
     match coin_era::verdict(&eras, |e| passed.contains(&e)) {
         coin_era::Verdict::Taken => Settled::Taken,
-        coin_era::Verdict::Refused => Settled::Refused,
+        coin_era::Verdict::Refused => Settled::Refused { first },
         coin_era::Verdict::NotJudged(cause) => not_judged(
             cause,
             "the coin's readings across the eras its height can lie in differ".into(),

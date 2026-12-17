@@ -25,8 +25,11 @@
 //!   bsv-rs, the payment read whole once under the parse budget and each of
 //!   its proofs' roots asked, then its scripts run by the streaming reader
 //!   and each unproven coin's era settled),
-//!   [`verify_brc29_payment_verified`] (the same, with the subject's txid)
-//!   and [`verify_brc29_payment_structural_only`] (the named opt-out).
+//!   [`verify_brc29_payment_verified`] (the same, with the subject's txid),
+//!   [`verify_brc29_script_payment_stream_with_limits`] (the same check for
+//!   a host that holds the expected script and not the server's key, the
+//!   reader's typed refusal beside the word: [`PaymentRefusal`]) and
+//!   [`verify_brc29_payment_structural_only`] (the named opt-out).
 //! - [`store`]: the single-use stores as traits ([`PaymentNonceStore`],
 //!   [`ClaimStore`]) and an in-memory implementation.
 //! - [`brc104`]: BRC-104 header names, the signed request and response
@@ -111,8 +114,8 @@ pub use node_word::NodeAnswer;
 pub use payment_verify::{
     verify_brc29_payment, verify_brc29_payment_stream, verify_brc29_payment_stream_with_limits,
     verify_brc29_payment_stream_with_memory_limit, verify_brc29_payment_structural_only,
-    verify_brc29_payment_verified, AsyncByteSource, SliceSource, DEFAULT_PAYMENT_BYTES_LIMIT,
-    DEFAULT_STACK_MEMORY_LIMIT,
+    verify_brc29_payment_verified, verify_brc29_script_payment_stream_with_limits, AsyncByteSource,
+    SliceSource, DEFAULT_PAYMENT_BYTES_LIMIT, DEFAULT_STACK_MEMORY_LIMIT,
 };
 pub use spv::{check_roots, decide_root, RootDecision, RootsOutcome};
 #[allow(deprecated)]
@@ -121,4 +124,7 @@ pub use store::{
     PrefixClaim, PrefixHold, PrefixTake, StoreError, PAYMENT_NONCE_SCOPE,
 };
 pub use types::{AuthContext, BsvPayment, PaymentContext};
-pub use verdict::{PaymentFault, PaymentVerdict, UnverifiableReason, VerifiedPayment};
+pub use verdict::{
+    PaymentFault, PaymentRefusal, PaymentVerdict, ReaderRefusal, TipAnswer, UnverifiableReason,
+    VerifiedPayment,
+};

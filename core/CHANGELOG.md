@@ -56,6 +56,17 @@ unproven coin's era by the stack's interval rule. No public signature moves; the
   alone, its height alone (`tip_height`).
 - With no header source the check is unchanged: `NoHeaderService` before the bytes are read, nothing judged.
   `verify_brc29_payment_structural_only` runs no script, as before.
+- `verify_brc29_script_payment_stream_with_limits`, additive: a host that holds the expected locking script and not
+  the server's key calls the same check. It is given the script (hex) where the doors that take the key derive it,
+  and every step after that is the same code: given the script the key derives, it answers every payment with the
+  same word and asks the header source the same questions in the same order.
+- `PaymentRefusal`, `ReaderRefusal` and `TipAnswer` (non-exhaustive), additive: that door's refusal carries the word
+  unchanged and, beside it, the library's typed refusal where the word carries it as text: the bundle's refusal; a
+  spend's refusal, a mining check, a memory decline's limit and a cause not judged, each with its offset, txid and
+  input; for a refusal under every era, the first era's refusal. For a check only a tip settles, `TipAnswer` says
+  whether the header source named no tip or could not answer; the word is the same for both. The word's text is
+  rendered from the typed value in one place (`ReaderRefusal::reason`). The key doors' answers and types are
+  unchanged.
 
 ## 0.5.1 (adapter 0.8.2, unreleased)
 
