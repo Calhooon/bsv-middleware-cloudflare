@@ -14,8 +14,9 @@ token-less prefix take (below).
   `internalize_action_with_tx_typed`, `rpc_call_typed`, and the same for `make_available`, `find_or_insert_user`,
   `list_outputs`, `create_action`, `process_action`, `relinquish_output`) whose error is the new `StorageCallError`.
   `Answered(Box<ErrorAnswer>)` is given only for a reply that is the storage server's answer to this call: HTTP 200
-  (the status the wallet storage server gives every JSON-RPC answer), a JSON-RPC 2.0 response whose `id` is this
-  call's with an `error` object and no `result`, and its BRC-104 signature (over the request ID, the status, the
+  (the status at which the wallet storage server signs its JSON-RPC answers, a result or a refusal; an answer too large
+  for its response bound comes signed as 413 `-32005` and reads as `NoAnswer`), a JSON-RPC 2.0 response whose `id`
+  is this call's with an `error` object and no `result`, and its BRC-104 signature (over the request ID, the status, the
   signed headers and the body, as bsv-rs writes a response's payload) verified under the session's server identity
   key and nonces. A typed call's success is likewise only such a reply with a `result`. Everything else is
   `NoAnswer(AuthCloudflareError)`: no answer was read, or what was read is not the server's verified answer (another
@@ -23,7 +24,8 @@ token-less prefix take (below).
   `ErrorAnswer` carries the answer as sent: `code`, `message`, `data` (whole), `name`, `parameter`, `error` (the object
   whole), and reads `data_code()`, `data_cause()`, `data_refusal()`, `data_txid()`, `data_input()`; a code or a cause
   this crate has never seen, and `input: null`, are read. A host tells "refused, not taken" (`Answered`) from "no
-  answer, may be taken" (`NoAnswer`) by the variant.
+  answer, may be taken" (`NoAnswer`) by the variant, never by an error's text: `NoAnswer`'s text may carry bytes of a
+  reply that was not verified.
 - The untyped calls are unchanged: they read a reply as 0.8.1 does, verify nothing, and answer the same result and
   the same error, byte for byte; the typed calls are the verified ones. `AuthCloudflareError::from(StorageCallError)`
   gives the error the untyped call answers for the same reply (`NoAnswer` carries it; `Answered` is its
@@ -41,6 +43,9 @@ token-less prefix take (below).
   its take hands back a hold with no token, and its release of a hold frees by prefix and transaction as 0.8.1 did
   and answers `HoldRelease::Unbound`. A host that needs the binding keeps its payment prefixes in `D1PrefixStore`.
   This repository does not run the conformance kit on `KvPrefixStore`.
+- The binding holds for a table once every Worker that writes to it runs this version: a Worker still on 0.8.1
+  releases by prefix and transaction alone, so while versions are mixed on one table a release from the older one is
+  not bound to an attempt. Deploy every Worker that shares a claims table before relying on it.
 - One rule tells a label from a token: an `agent` carries a token when its last 33 characters are `#`
   (`ATTEMPT_SEPARATOR`) and 32 lowercase hex characters. On a row the token takes write, `agent` is the host's label,
   `#`, then the token. Every take that writes a prefix row checks the host's label before any store call and refuses

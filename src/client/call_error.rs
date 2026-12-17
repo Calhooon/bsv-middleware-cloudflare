@@ -9,11 +9,13 @@ use crate::error::AuthCloudflareError;
 /// - [`Answered`](Self::Answered): the storage server answered THIS call
 ///   with a JSON-RPC error object, and the client verified that it did. A
 ///   reply is the server's answer only when it is all of: HTTP 200 (the
-///   status the wallet storage server gives every JSON-RPC answer); a
-///   JSON-RPC 2.0 response whose `id` is this call's, carrying an `error`
-///   object and no `result`; and signed as the server's (BRC-104: the
-///   reply's signature over its request id, status, signed headers and
-///   body verifies under the session's server identity key and nonces).
+///   status the wallet storage server signs its JSON-RPC answers with; an
+///   answer too large for its response bound comes signed as 413 and is
+///   `NoAnswer`); a JSON-RPC 2.0 response whose `id` is this call's,
+///   carrying an `error` object and no `result`; and signed as the
+///   server's (BRC-104: the reply's signature over its request id,
+///   status, signed headers and body verifies under the session's server
+///   identity key and nonces).
 ///   Its `code`, `message` and `data` are kept as sent. A storage server's
 ///   refusal (`data.code` such as `ERR_TX_REFUSED`) is this: the server
 ///   says what it did not do.
@@ -25,7 +27,9 @@ use crate::error::AuthCloudflareError;
 ///   an `internalizeAction` may have been taken. It carries the error the
 ///   untyped call answers for the same bytes; for a success reply that does
 ///   not verify (the untyped call answers its result), a `TransportError`
-///   that says why.
+///   that says why. A host decides by the variant, never by an error's
+///   text: `NoAnswer`'s text may carry bytes of a reply that was not
+///   verified.
 ///
 /// [`WorkerStorageClient`](crate::WorkerStorageClient)'s `*_typed` calls
 /// answer it, and a `*_typed` call's success is likewise only a verified

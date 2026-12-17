@@ -2220,8 +2220,8 @@ mod tests {
                 self.fail_release.set(fail);
             }
         }
-        // A store with the first pair alone: the door's take and release of
-        // a hold go through the trait's defaults to it.
+        // A store with only `claim_prefix` and `release_prefix`: the door's
+        // take and release of a hold go through the trait's defaults to it.
         #[allow(deprecated)]
         impl PaymentPrefixStore for TestPrefixes {
             async fn claim_prefix(

@@ -98,8 +98,9 @@ fn read_rpc_answer<T: DeserializeOwned>(
         .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()).into())
 }
 
-/// The one HTTP status the wallet storage server gives a JSON-RPC answer,
-/// a success or a refusal (its door signs every one with it).
+/// The HTTP status the wallet storage server signs a JSON-RPC answer with,
+/// a success or a refusal. An answer too large for its response bound
+/// comes signed as 413 (`-32005`) instead, and reads as `NoAnswer`.
 const ANSWER_STATUS: u16 = 200;
 
 /// One attempt's reply as read: what the untyped calls read (its status

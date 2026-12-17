@@ -1016,8 +1016,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!((nonce.as_str(), kept.as_str()), ("k", "host:state#1"));
-        // A row taken with no token is freed by the release with no token,
-        // as before; a row whose `agent` reads as carrying a token is not
+        // A row taken with no token is freed by the release with no token;
+        // a row whose `agent` reads as carrying a token is not
         // (no take writes one from a host's label: `check_label`).
         assert_eq!(
             db.execute(PREFIX_CLAIM_SQL, ["q", "plain", txid.as_str()])
@@ -1113,11 +1113,11 @@ mod tests {
             .contains("read as carrying an attempt token"));
     }
 
-    /// The first read's sequence on the D1 statements: a label ending in
-    /// what reads as a token can no longer be taken as a plain prefix row,
-    /// so no such row is left that the release with no token would not
-    /// free; and the release with no token changes nothing on a row
-    /// already released.
+    /// On the D1 statements: a label the rule reads as carrying a token is
+    /// refused at the take, so no plain prefix row can be one the release
+    /// with no token does not free; every label the take admits, `#`
+    /// elsewhere included, is freed by that release; and the release
+    /// changes nothing on a row already released.
     #[test]
     fn the_release_with_no_token_frees_every_row_a_plain_take_can_write() {
         use rusqlite::Connection;
@@ -1126,14 +1126,14 @@ mod tests {
         let txid = "ab".repeat(32);
         let shaped = format!("door#{}", "0".repeat(32));
         assert!(check_label(&shaped, false).is_err());
-        // A plain row whose label holds `#` elsewhere is freed, as before.
+        // A plain row whose label holds `#` elsewhere is freed.
         for label in ["host#1", "a#b", "door"] {
             assert_eq!(check_label(label, false), Ok(()));
             db.execute(PREFIX_CLAIM_SQL, [label, label, txid.as_str()])
                 .unwrap();
             assert_eq!(on_sqlite::release_plain(&db, label, &txid), 1, "{label}");
-            // Already released: nothing changes (it answered `()` before
-            // and after; the statement used to rewrite `released = 1`).
+            // Already released: no row changes; the release answers `()`
+            // either way.
             assert_eq!(on_sqlite::release_plain(&db, label, &txid), 0, "{label}");
         }
     }
