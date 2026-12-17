@@ -3,7 +3,7 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## 0.5.2 (adapter 0.8.3, unreleased)
+## 0.5.2 (adapter 0.8.3) - 2026-12-17
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era, and settles an
 unproven coin's era by the stack's interval rule. No public signature moves; the bsv-rs requirement is unchanged
@@ -69,8 +69,18 @@ unproven coin's era by the stack's interval rule. No public signature moves; the
   unchanged.
 - `getrandom` 0.4, the version bsv-rs names: one copy of it in a host's build. On wasm32-unknown-unknown its backend
   is turned on by bsv-rs's own dependency line; a host names nothing for it.
+- `conformance::payment` (feature `conformance`, additive): the payment check's cases, the stack's ten coin-era rows
+  (`conformance/coin-era-vectors.json`) and its properties as one kit, run through a host's own door: `run(door)` and
+  `every_form(count, seed, door)` take a closure from a `Case` (the bytes, the output index, the price, the expected
+  script, the roots its header source confirms, the tip, the chain) to a `Class` (taken, refused, not judged with its
+  cause, a root mismatch, a header lookup failure, other). Each row is held to its verdict, the eras its coin is read
+  under and the spend height judged at. `every_form` draws bundles in every form the library's reader admits (V1, V2,
+  Atomic; an id alone anywhere; a transaction written more than once; a proven child ahead of its parent; 64-byte
+  transactions; coins and tips on both sides of each activation) and holds that a door takes a payment only where the
+  library's verifier alone takes it, of the transaction the verifier judged, every unproven transaction it rests on
+  passing under every era its coins can lie in. No dependency is added.
 
-## 0.5.1 (adapter 0.8.2, unreleased)
+## 0.5.1 (adapter 0.8.2) - 2026-12-17
 
 - A release frees only the attempt that took the claim. `PaymentPrefixStore` gains two provided methods:
   `take_prefix(prefix, txid, agent) -> PrefixTake` (`Held { claim, hold }` for `Won` or `Retaken`, `NotHeld(claim)`

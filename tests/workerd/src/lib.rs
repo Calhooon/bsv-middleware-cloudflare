@@ -18,27 +18,29 @@
 //!   token-less claim, the release with no token, and the claim again: a
 //!   label ending in `#` and 32 lowercase hex characters, and one holding
 //!   `#` elsewhere.
-//! - `GET /node-word` builds, in this isolate, the payments of the core's
-//!   node's-word tests (`core/tests/support/node_word_cases.rs`): every
-//!   rule of the node's word that decides a spend by the era or the forks,
-//!   the two locks the eras read differently on an unproven coin, and the
-//!   stack's coin-era rows, and a payment whose proof's root the headers
-//!   do not carry; judges each with the exported check; and answers each
-//!   verdict beside the one wanted, and how many payments went through
-//!   every door of the check (the doors that take the server's key and the
-//!   door that takes the expected script, each answer compared in the
-//!   isolate).
+//! - `GET /node-word` runs, in this isolate, the core's payment kit
+//!   (`bsv_middleware_core::conformance::payment::run`): every rule of the
+//!   node's word that decides a spend by the era or the forks, the two
+//!   locks the eras read differently on an unproven coin, the stack's
+//!   coin-era rows (each row's verdict, the eras its coin is read under and
+//!   the spend height judged at), a proof's root not carried, carried and
+//!   not answered, and properties (i) and (ii); through the door that takes
+//!   the server's key and through the door that takes the expected script;
+//!   and answers each verdict beside the one wanted, and how many cases the
+//!   two doors answered alike.
 
 use std::cell::Cell;
-
-#[path = "../../../core/tests/support/node_word_cases.rs"]
-mod cases;
 
 use bsv_middleware_cloudflare::payment_claims::{
     claim_payment_nonce, claim_payment_prefix, take_payment_prefix, D1ClaimStore, D1PrefixStore,
     PAYMENT_CLAIMS_SCHEMA,
 };
+use bsv_middleware_core::conformance::payment::{self, class_of, Case};
 use bsv_middleware_core::store::conformance::{self, LegacySeeder, Report, Violation};
+use bsv_middleware_core::{
+    verify_brc29_payment_stream_with_limits, verify_brc29_script_payment_stream_with_limits,
+    SliceSource,
+};
 use bsv_middleware_core::{
     ClaimStore, HoldRelease, PaymentPrefixStore, PrefixClaim, PrefixHold, PrefixTake, StoreError,
 };
@@ -374,47 +376,64 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             Response::from_json(&json!({ "words": words }))
         }
         "/node-word" => {
-            // Every payment below runs through every door of the full check
-            // (`cases::every_door`): the doors that take the server's key and
-            // the door that takes the expected script, compared in the isolate.
-            let before = cases::DOORS_COMPARED.with(|n| n.get());
+            // The core's payment kit, run in this isolate through the door
+            // that takes the server's key and through the door that takes
+            // the expected script, each over the case's own header source.
+            let by_key = payment::run(|case: Case| async move {
+                let headers = case.headers();
+                let answer = verify_brc29_payment_stream_with_limits(
+                    payment::SERVER_KEY,
+                    &payment::sender(),
+                    payment::PREFIX,
+                    payment::SUFFIX,
+                    &mut SliceSource::new(&case.bytes),
+                    case.output_index,
+                    case.price,
+                    Some(&headers),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                match answer {
+                    Ok(answer) => class_of(&answer),
+                    Err(fault) => payment::Class::Other(format!("fault: {fault:?}")),
+                }
+            })
+            .await;
+            let by_script = payment::run(|case: Case| async move {
+                let headers = case.headers();
+                let answer = verify_brc29_script_payment_stream_with_limits(
+                    &case.expected_script,
+                    &mut SliceSource::new(&case.bytes),
+                    case.output_index,
+                    case.price,
+                    Some(&headers),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                match answer {
+                    Ok(answer) => class_of(&answer.map_err(|r| r.verdict)),
+                    Err(fault) => payment::Class::Other(format!("fault: {fault:?}")),
+                }
+            })
+            .await;
             let mut out = Vec::new();
-            for d in cases::node_word_rules() {
-                let b = cases::build(&[cases::Tx::proven(d.coin)], 0, &d.spend);
-                let got = cases::class(&cases::check(&b, Some(cases::NOW)).await);
-                out.push(json!({ "group": "rule", "name": d.name, "got": got, "want": d.want }));
-            }
-            for (name, lock, proven, want) in cases::era_locks() {
-                let b = cases::build(
-                    &[cases::Tx::proven(proven), cases::Tx::over(&[0])],
-                    1,
-                    &cases::Spend::plain(&lock),
-                );
-                let got = cases::class(&cases::check(&b, Some(cases::NOW)).await);
-                out.push(json!({ "group": "lock", "name": name, "got": got, "want": want }));
-            }
-            let file: Value = serde_json::from_str(cases::VECTORS)?;
-            for row in file["rows"].as_array().into_iter().flatten() {
-                let Some((b, tip)) = cases::row_payment(row) else {
-                    continue;
-                };
-                let got = cases::class(&cases::check(&b, tip).await);
+            let mut doors = 0;
+            for (k, s) in by_key.outcomes.iter().zip(&by_script.outcomes) {
+                if k.got == s.got {
+                    doors += 1;
+                }
                 out.push(json!({
-                    "group": "row",
-                    "name": row["name"],
-                    "got": got,
-                    "want": cases::row_verdict(row),
+                    "group": k.group,
+                    "name": k.name,
+                    "got": k.got.to_string(),
+                    "want": k.want,
+                    "holds": k.holds && s.holds,
                 }));
             }
-            let b = cases::past_the_budget_in_its_proofs_era();
-            let got = cases::class(&cases::check_unconfirmed(&b, Some(cases::NOW)).await);
-            out.push(json!({
-                "group": "root",
-                "name": "a proof's root the headers do not carry, its era storing past the budget",
-                "got": got,
-                "want": "root mismatch",
-            }));
-            let doors = cases::DOORS_COMPARED.with(|n| n.get()) - before;
             Response::from_json(&json!({ "cases": out, "doors": doors }))
         }
         _ => Response::error("not found", 404),

@@ -19,8 +19,8 @@
 #[path = "support/subject_read.rs"]
 mod subject_read;
 
-#[path = "support/node_word_cases.rs"]
-mod cases;
+#[path = "support/doors.rs"]
+mod doors;
 
 use bsv_middleware_core::expected_locking_script;
 use bsv_sdk::primitives::{PrivateKey, Writer};
@@ -549,7 +549,7 @@ fn a_shared_parent_reads_the_same_subject() {
 }
 
 /// The generated BEEFs, each also truncated and with one byte changed,
-/// through every door of the full check (`cases::every_door`): the door that
+/// through every door of the full check (`doors::every_door`): the door that
 /// takes the expected script answers each as the doors that take the
 /// server's key, asks the header source the same questions in the same
 /// order, and carries the reader's typed value beside each word that holds
@@ -580,7 +580,7 @@ async fn generated_beefs_answer_alike_through_the_script_door() {
         changed[at] ^= 1 + rng.below(255) as u8;
         for body in [&beef[..], &beef[..cut], &changed[..]] {
             let roots = roots_of(body);
-            let _ = cases::every_door(
+            let _ = doors::every_door(
                 body,
                 output_index,
                 required,
@@ -592,7 +592,7 @@ async fn generated_beefs_answer_alike_through_the_script_door() {
             bodies += 1;
         }
     }
-    let seen = cases::TYPED_SEEN.with(|s| s.borrow().clone());
+    let seen = doors::TYPED_SEEN.with(|s| s.borrow().clone());
     println!(
         "generated through every door: {bodies} bodies; typed values beside the word: {} ({:?})",
         seen.len(),
@@ -603,5 +603,5 @@ async fn generated_beefs_answer_alike_through_the_script_door() {
             })
     );
     assert_eq!(bodies, 3 * GENERATED);
-    assert_eq!(cases::DOORS_COMPARED.with(|n| n.get()), bodies);
+    assert_eq!(doors::DOORS_COMPARED.with(|n| n.get()), bodies);
 }

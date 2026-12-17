@@ -84,6 +84,8 @@ pub mod body_bound;
 pub mod brc104;
 pub mod brc29;
 pub mod coin_era;
+#[cfg(feature = "conformance")]
+pub mod conformance;
 pub mod header_service;
 pub mod node_word;
 pub mod payment_verify;

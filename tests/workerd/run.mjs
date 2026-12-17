@@ -136,11 +136,11 @@ try {
   const word = await call('GET', '/node-word')
   assert.ok(word.cases.length >= 4, JSON.stringify(word))
   for (const c of word.cases) console.log(`node-word ${c.group}: ${c.name}: ${c.got} (wanted ${c.want})`)
-  const off = word.cases.filter(c => c.got !== c.want)
+  const off = word.cases.filter(c => !c.holds)
   assert.deepEqual(off, [], `node-word: ${off.length} of ${word.cases.length} cases off`)
   lines.push(`node-word: ${word.cases.length} payments judged in the isolate, each as wanted`)
-  assert.equal(word.doors, word.cases.length, `node-word: ${word.doors} payments through every door`)
-  lines.push(`script door: ${word.doors} payments answered in the isolate as the key doors answer them`)
+  assert.equal(word.doors, word.cases.length, `node-word: ${word.doors} of ${word.cases.length} cases answered alike by the key door and the script door`)
+  lines.push(`script door: ${word.doors} cases answered in the isolate as the key door answers them`)
 } catch (e) {
   console.error('FAIL', e?.message ?? e)
   process.exitCode = 1
