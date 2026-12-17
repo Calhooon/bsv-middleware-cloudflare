@@ -22,8 +22,9 @@
 //!   node's-word tests (`core/tests/support/node_word_cases.rs`): every
 //!   rule of the node's word that decides a spend by the era or the forks,
 //!   the two locks the eras read differently on an unproven coin, and the
-//!   stack's coin-era rows; judges each with the exported check; and
-//!   answers each verdict beside the one wanted.
+//!   stack's coin-era rows, and a payment whose proof's root the headers
+//!   do not carry; judges each with the exported check; and answers each
+//!   verdict beside the one wanted.
 
 use std::cell::Cell;
 
@@ -398,6 +399,14 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                     "want": cases::row_verdict(row),
                 }));
             }
+            let b = cases::past_the_budget_in_its_proofs_era();
+            let got = cases::class(&cases::check_unconfirmed(&b, Some(cases::NOW)).await);
+            out.push(json!({
+                "group": "root",
+                "name": "a proof's root the headers do not carry, its era storing past the budget",
+                "got": got,
+                "want": "root mismatch",
+            }));
             Response::from_json(&json!({ "cases": out }))
         }
         _ => Response::error("not found", 404),

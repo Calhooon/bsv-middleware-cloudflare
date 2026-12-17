@@ -286,10 +286,37 @@ impl HeaderService for Headers {
 /// The exported check on `b`, its headers holding every root it proves and
 /// the tip `tip`.
 pub async fn check(b: &Built, tip: Option<u32>) -> Result<VerifiedPayment, PaymentVerdict> {
-    let headers = Headers {
-        roots: b.roots.clone(),
-        tip,
-    };
+    check_against(b, b.roots.clone(), tip).await
+}
+
+/// A payment whose one proof is at 950,000, its coin locked by a script
+/// that stores past the memory budget only where Chronicle's OP_2MUL runs:
+/// in the era that proof's height gives.
+pub fn past_the_budget_in_its_proofs_era() -> Built {
+    let mut lock = vec![0x51, 0x8d];
+    for _ in 0..20 {
+        lock.extend_from_slice(&[0x76, 0x7e]);
+    }
+    lock.extend_from_slice(&[0x75, 0x51]);
+    build(&[Tx::proven(950_000)], 0, &Spend::plain(&lock))
+}
+
+/// The exported check on `b`, its headers carrying another root at each
+/// height it proves: no proof of `b` is confirmed.
+pub async fn check_unconfirmed(
+    b: &Built,
+    tip: Option<u32>,
+) -> Result<VerifiedPayment, PaymentVerdict> {
+    let roots = b.roots.iter().map(|(h, _)| (*h, "00".repeat(32))).collect();
+    check_against(b, roots, tip).await
+}
+
+async fn check_against(
+    b: &Built,
+    roots: Vec<(u32, String)>,
+    tip: Option<u32>,
+) -> Result<VerifiedPayment, PaymentVerdict> {
+    let headers = Headers { roots, tip };
     verify_brc29_payment_verified(
         SERVER_KEY,
         &sender(),
@@ -526,6 +553,7 @@ pub fn row_payment(row: &serde_json::Value) -> Option<(Built, Option<u32>)> {
 pub fn class(answer: &Result<VerifiedPayment, PaymentVerdict>) -> String {
     match answer {
         Ok(_) => "taken".into(),
+        Err(PaymentVerdict::RootMismatch { .. }) => "root mismatch".into(),
         Err(PaymentVerdict::Unverifiable { reason }) => match reason.node_answer() {
             Some(a) if a.code == "ERR_SPEND_REFUSED" => "refused".into(),
             Some(a) if a.code == "ERR_NOT_JUDGED" => {

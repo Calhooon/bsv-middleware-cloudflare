@@ -2489,10 +2489,15 @@ mod tests {
     /// sorts), `txs[proven]` proven by a one-leaf BUMP at `PROOF_HEIGHT`.
     /// Returns the BEEF and the root (the proven txid).
     fn beef_written(txs: &[&Transaction], proven: usize) -> (Vec<u8>, String) {
+        beef_written_at(txs, proven, PROOF_HEIGHT)
+    }
+
+    /// [`beef_written`] with its one proof at `height`.
+    fn beef_written_at(txs: &[&Transaction], proven: usize, height: u32) -> (Vec<u8>, String) {
         use bsv_sdk::primitives::{sha256d, to_var_int};
         let mut v = bsv_sdk::transaction::BEEF_V2.to_le_bytes().to_vec();
         v.push(1);
-        v.extend(to_var_int(u64::from(PROOF_HEIGHT)));
+        v.extend(to_var_int(u64::from(height)));
         v.extend_from_slice(&[1, 1, 0, 2]);
         v.extend_from_slice(&sha256d(&txs[proven].to_binary()));
         v.extend(to_var_int(txs.len() as u64));
@@ -3373,5 +3378,177 @@ mod tests {
         .unwrap();
         assert_eq!(answer, PaymentVerdict::Verified { satoshis: 1000 });
         assert_eq!((stub.heights_asked.get(), stub.tips_asked.get()), (0, 1));
+    }
+
+    async fn limited(beef: &[u8], service: &EraStub, work_limit: Option<u64>) -> PaymentVerdict {
+        verify_brc29_payment(
+            SERVER_KEY,
+            &sender_identity(),
+            "prefix",
+            "suffix",
+            beef,
+            0,
+            1000,
+            Some(service),
+            work_limit,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The answers a pass over the bytes gives where a proof's height
+    /// chooses the era a script is read in or the depth a coinbase is
+    /// judged at: a memory decline, a work decline, a coinbase's maturity
+    /// with no tip, a value refused. The proof's root is the header's to
+    /// confirm before any of them: a root the headers do not carry is the
+    /// mismatch, asked first, no tip asked; the same payment with its root
+    /// carried is answered as the pass answers it, its root asked once.
+    async fn roots_first(name: &str) {
+        const AFTER_CHRONICLE: u32 = 950_000;
+        // OP_1 OP_2MUL (Chronicle's), then `tail`: read only in the era the
+        // proof's height gives.
+        let doubled = |tail: &[u8]| [&[0x51, 0x8d][..], tail].concat();
+        let unproven_spend = |lock: Vec<u8>, amount: u64| {
+            let parent = proven_parent(lock, amount);
+            let subject = spending(&parent, &[(1000, our_script_bytes())]);
+            beef_written_at(&[&parent, &subject], 0, AFTER_CHRONICLE)
+        };
+        let ((bytes, root), height, work_limit, tip) = match name {
+            // Storage past the memory budget: twenty doublings.
+            "memory" => {
+                let mut lock = doubled(&[]);
+                for _ in 0..20 {
+                    lock.extend_from_slice(&[0x76, 0x7e]);
+                }
+                lock.extend_from_slice(&[0x75, 0x51]);
+                (
+                    unproven_spend(lock, 1000),
+                    AFTER_CHRONICLE,
+                    None,
+                    Some(967_896),
+                )
+            }
+            // A run past the host's work bound.
+            "work" => {
+                let mut lock = doubled(&[0x75]);
+                lock.extend(std::iter::repeat_n(0x61, 2_000));
+                lock.push(0x51);
+                (
+                    unproven_spend(lock, 1000),
+                    AFTER_CHRONICLE,
+                    Some(500),
+                    Some(967_896),
+                )
+            }
+            // A value created, the script passing in that era alone (an
+            // OP_NOP first: a parent of 64 bytes is no proven parent).
+            "value" => (
+                unproven_spend([&[0x61][..], &doubled(&[0x52, 0x87])].concat(), 999),
+                AFTER_CHRONICLE,
+                None,
+                Some(967_896),
+            ),
+            // A proven coinbase spent, no tip to judge its depth by.
+            _ => {
+                let mut coinbase = rootless(&[(1000, OP_TRUE.to_vec())]);
+                let mut input = bsv_sdk::transaction::TransactionInput::new(
+                    bsv_sdk::transaction::Txid::from_wire_bytes([0; 32]),
+                    u32::MAX,
+                );
+                input.unlocking_script =
+                    Some(bsv_sdk::script::UnlockingScript::from_binary(&[0x51, 0x51]).unwrap());
+                coinbase.inputs_mut().push(input);
+                let subject = spending(&coinbase, &[(1000, our_script_bytes())]);
+                (
+                    beef_written_at(&[&coinbase, &subject], 0, 800_000),
+                    800_000,
+                    None,
+                    None,
+                )
+            }
+        };
+        let forged = EraStub::new(&"00".repeat(32), tip);
+        let answer = limited(&bytes, &forged, work_limit).await;
+        assert_eq!(
+            (answer, forged.roots_asked.take(), forged.tips_asked.get()),
+            (
+                PaymentVerdict::RootMismatch {
+                    height,
+                    root: root.clone()
+                },
+                vec![height],
+                0
+            ),
+            "{name}: (the answer, the roots asked, the tips asked)"
+        );
+        let honest = EraStub::new(&root, tip);
+        let answer = limited(&bytes, &honest, work_limit).await;
+        let reason = reason_of(&answer);
+        assert!(
+            match name {
+                "memory" => matches!(reason, UnverifiableReason::MemoryNotJudged { .. }),
+                "work" => matches!(reason, UnverifiableReason::WorkNotJudged { .. }),
+                "value" => matches!(
+                    reason,
+                    UnverifiableReason::SpendRefused { why, .. } if why == "CreatesValue"
+                ),
+                _ => matches!(
+                    reason,
+                    UnverifiableReason::MiningContextUnavailable { check, .. }
+                        if check == "CoinbaseMaturity"
+                ),
+            },
+            "{name}: {answer:?}"
+        );
+        assert_eq!(*honest.roots_asked.borrow(), vec![height], "{name}");
+    }
+
+    #[tokio::test]
+    async fn a_memory_decline_asks_the_roots_first() {
+        roots_first("memory").await;
+    }
+
+    #[tokio::test]
+    async fn a_work_decline_asks_the_roots_first() {
+        roots_first("work").await;
+    }
+
+    #[tokio::test]
+    async fn a_coinbase_with_no_tip_asks_the_roots_first() {
+        roots_first("coinbase").await;
+    }
+
+    #[tokio::test]
+    async fn a_value_refusal_asks_the_roots_first() {
+        roots_first("value").await;
+    }
+
+    /// What a payment costs the header service: each distinct root asked
+    /// once, and the tip's height once where it can move the spend's era.
+    /// An ordinary payment (a key-hash-like spend of a coin proven before
+    /// Chronicle, unproven itself) and the same payment refused for its
+    /// script.
+    #[tokio::test]
+    async fn the_header_requests_a_payment_costs() {
+        let parent = proven_parent(OP_TRUE.to_vec(), 1000);
+        let subject = spending(&parent, &[(1000, our_script_bytes())]);
+        let (ordinary, root) = beef_written(&[&parent, &subject], 0);
+        let refused_parent = proven_parent(vec![0x61, 0x00], 1000);
+        let refused_subject = spending(&refused_parent, &[(1000, our_script_bytes())]);
+        let (refused, refused_root) = beef_written(&[&refused_parent, &refused_subject], 0);
+        for (name, bytes, root) in [
+            ("ordinary", &ordinary, &root),
+            ("refused", &refused, &refused_root),
+        ] {
+            let service = EraStub::new(root, Some(967_896));
+            let answer = full_with(bytes, &service).await;
+            println!(
+                "COST {name}: {answer:?} roots asked {:?} tips asked {}",
+                service.roots_asked.borrow(),
+                service.tips_asked.get()
+            );
+            assert_eq!(*service.roots_asked.borrow(), vec![PROOF_HEIGHT], "{name}");
+            assert_eq!(service.tips_asked.get(), 1, "{name}");
+        }
     }
 }

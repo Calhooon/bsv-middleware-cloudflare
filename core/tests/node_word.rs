@@ -246,6 +246,24 @@ async fn with_no_header_source_nothing_is_taken() {
     println!("no header source: {cases} payments, none taken");
 }
 
+/// A proof's root is confirmed before its height is used: a payment whose
+/// script stores past the memory budget only in the era its proof's height
+/// gives is the root mismatch where the headers carry another root, and the
+/// memory decline where they carry its own.
+#[tokio::test]
+async fn a_proofs_root_is_confirmed_before_its_height_is_used() {
+    let b = past_the_budget_in_its_proofs_era();
+    assert_eq!(
+        class(&check_unconfirmed(&b, Some(NOW)).await),
+        "root mismatch"
+    );
+    let answer = check(&b, Some(NOW)).await;
+    assert!(
+        matches!(&answer, Err(bsv_middleware_core::PaymentVerdict::Unverifiable { reason }) if reason.is_memory_decline()),
+        "{answer:?}"
+    );
+}
+
 /// The rule alone, carried with the rule's file: this crate's floor,
 /// interval, readings and verdict for each row's shape at the row's tip
 /// equal the row's.
