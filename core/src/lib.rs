@@ -21,10 +21,10 @@
 //!   ([`expected_locking_script`], [`verify_payment_output`]).
 //! - [`spv`]: the per-root decision and the loop over a proof's roots.
 //! - [`payment_verify`]: [`verify_brc29_payment`] (the full check through a
-//!   service: the payment read ONCE through the streaming reader of bsv-rs
-//!   with the scripts run, and whole once under the parse budget for the
-//!   settlement of each unproven coin's era, then the output, then each root
-//!   asked),
+//!   service: the payment's structure and output by the streaming reader of
+//!   bsv-rs, the payment read whole once under the parse budget and each of
+//!   its proofs' roots asked, then its scripts run by the streaming reader
+//!   and each unproven coin's era settled),
 //!   [`verify_brc29_payment_verified`] (the same, with the subject's txid)
 //!   and [`verify_brc29_payment_structural_only`] (the named opt-out).
 //! - [`store`]: the single-use stores as traits ([`PaymentNonceStore`],

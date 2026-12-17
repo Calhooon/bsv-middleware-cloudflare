@@ -24,13 +24,14 @@
 //! BEEF or transaction as bytes, never the length of the header's value or
 //! the multipart part that carried them) unless the host names another figure, and
 //! refuses a longer one before it parses or verifies any of it (below). A
-//! payment within the figure is read ONCE through the streaming reader of
-//! bsv-rs 0.5 (0.5.0 at least) (`transaction::verify_stream`), the scripts
-//! run: every unproven transaction's inputs are executed against the parent
-//! outputs the BEEF carries, and an Atomic subject is held to its rule; it is
-//! read whole once more by the library's in-memory reader under the
-//! proportional parse budget (at most 96 times its bytes) for the settlement
-//! of each unproven coin's era. A refusal of the bytes names the offset and
+//! payment within the figure is read through the streaming reader of bsv-rs
+//! (`transaction::verify_stream`) twice, for its structure alone and then
+//! with the scripts run: every unproven transaction's inputs are executed
+//! against the parent outputs the BEEF carries, and an Atomic subject is held
+//! to its rule; between the two it is read whole once more by the library's
+//! in-memory reader under the proportional parse budget (at most 96 times its
+//! bytes), and every proof's root is asked of the header service before any
+//! script runs. A refusal of the bytes names the offset and
 //! the reader's kind. This crate carries no count bound.
 //!
 //! ## What the words map to (0.5.0)

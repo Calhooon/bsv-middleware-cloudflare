@@ -632,10 +632,13 @@ async fn mining_refusals_reach_the_correct_class() {
     refusal(
         &shaped(
             std::slice::from_ref(&spending),
-            &[TxOutput {
-                satoshis: 1000,
-                script: p2sh,
-            }],
+            &[
+                output.clone(),
+                TxOutput {
+                    satoshis: 0,
+                    script: p2sh,
+                },
+            ],
             0,
         ),
         tip,
@@ -737,14 +740,22 @@ async fn mining_refusals_reach_the_correct_class() {
         &[output],
         0,
     );
-    // Two one-leaf BUMPs, two proven parents, one subject.
+    // Two one-leaf BUMPs, two proven parents, one subject; the headers
+    // carry both roots.
     let mut w = Writer::new();
     w.write_u32_le(0xefbe_0002).write_var_int(2);
-    for r in [root, second_root] {
-        w.write_var_int(u64::from(PROVEN_AT))
+    for (height, r) in [(PROVEN_AT, root), (PROVEN_AT + 1, second_root)] {
+        w.write_var_int(u64::from(height))
             .write_bytes(&[1, 1, 0, 2])
             .write_bytes(&r);
     }
+    p.roots = [(PROVEN_AT, root), (PROVEN_AT + 1, second_root)]
+        .into_iter()
+        .map(|(height, mut shown)| {
+            shown.reverse();
+            (height, to_hex(&shown))
+        })
+        .collect();
     w.write_var_int(3)
         .write_bytes(&[1, 0])
         .write_bytes(&parent)
@@ -976,13 +987,16 @@ async fn adapter_doors(
 }
 
 #[tokio::test]
-async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_every_adapter_door() {
+async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_the_service_doors() {
     assert_eq!(
         bsv_middleware_cloudflare::DEFAULT_STACK_MEMORY_LIMIT,
         1_000_000
     );
     let p = duplicating(OVER_THE_DEFAULT);
-    for (door, answer) in adapter_doors(&p).await {
+    // Every door asks each proof's root before a script runs: the doors
+    // that take a service or a lookup answer it here; a URL door asks its
+    // header service over `fetch`, which a native test does not reach.
+    for (door, answer) in service_doors(&p).await {
         let error = answer.expect_err(door);
         assert!(
             matches!(
@@ -1064,11 +1078,14 @@ fn assert_not_judged_422(
 }
 
 #[tokio::test]
-async fn each_memory_resource_is_not_judged_422_with_its_body_at_every_adapter_door() {
+async fn each_memory_resource_is_not_judged_422_with_its_body_at_the_service_doors() {
     let mut shown = false;
     for (resource, p, txid, attempted) in memory_declines() {
-        let doors = adapter_doors(&p).await;
-        assert_eq!(doors.len(), 9);
+        // Every door asks each proof's root before a script runs: the doors
+        // that take a service or a lookup answer it here; a URL door asks its
+        // header service over `fetch`, which a native test does not reach.
+        let doors = service_doors(&p).await;
+        assert_eq!(doors.len(), 2);
         for (door, answer) in doors {
             let error = answer.expect_err(door);
             assert_not_judged_422(door, &error, &txid, &resource, attempted);
@@ -1092,7 +1109,7 @@ fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
 
 /// One description whether the transaction named is the payment itself (its
 /// own input 1 ran the script) or an unproven ancestor of it: the 422 body at
-/// every adapter door carries the same sentence, naming that transaction.
+/// every door carries the same sentence, naming that transaction.
 #[tokio::test]
 async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ancestor() {
     for ancestor in [false, true] {
@@ -1103,8 +1120,11 @@ async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ances
         } else {
             "the payment itself"
         };
-        let doors = adapter_doors(&p).await;
-        assert_eq!(doors.len(), 9);
+        // Every door asks each proof's root before a script runs: the doors
+        // that take a service or a lookup answer it here; a URL door asks its
+        // header service over `fetch`, which a native test does not reach.
+        let doors = service_doors(&p).await;
+        assert_eq!(doors.len(), 2);
         let mut shown = Value::Null;
         for (door, answer) in doors {
             let error = answer.expect_err(door);
@@ -1158,9 +1178,10 @@ async fn a_script_that_judges_false_is_still_the_payers_400_at_every_adapter_doo
 #[tokio::test]
 async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
     use bsv_middleware_cloudflare::PaymentVerifyError;
-    // One satoshi short of the quote: a spend the budget admits runs its
-    // scripts to the end and is answered on its output before any root is
-    // asked; a spend the budget declines is answered at the decline.
+    // One satoshi short of the quote: the output's word, from the bytes
+    // alone, before any root is asked or any script run, whatever the
+    // budget; at the quote, a spend the budget declines is answered at the
+    // decline and one it admits runs to the end.
     let mut p = duplicating(OVER_THE_DEFAULT);
     p.required += 1;
     for limit in [1_000_002, 8_000_000] {
@@ -1203,11 +1224,21 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
     }
     for (door, answer) in adapter_doors(&p).await {
         let error = answer.expect_err(door);
+        assert!(
+            matches!(error, PaymentVerifyError::Underpaid { .. }),
+            "{door}: {error:?}"
+        );
+    }
+    p.required -= 1;
+    // Every door asks each proof's root before a script runs: the doors
+    // that take a service or a lookup answer it here; a URL door asks its
+    // header service over `fetch`, which a native test does not reach.
+    for (door, answer) in service_doors(&p).await {
+        let error = answer.expect_err(door);
         assert!(error.is_memory_decline(), "{door}: {error:?}");
     }
     // At the quote, through the lookup the adapter's slice doors share with the
     // core: Verified under a larger budget.
-    p.required -= 1;
     let service = LookupFn(|height| {
         let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
         async move { Ok(answer) }
@@ -1930,7 +1961,10 @@ async fn every_other_answer_is_unchanged_at_the_adapter() {
         .write_opcode(0x6d)
         .write_opcode(0x51);
     let declining = padded_with(lock.to_binary(), LIMIT);
-    for (door, answer) in adapter_doors(&declining).await {
+    // Every door asks each proof's root before a script runs: the doors
+    // that take a service or a lookup answer it here; a URL door asks its
+    // header service over `fetch`, which a native test does not reach.
+    for (door, answer) in service_doors(&declining).await {
         let error = answer.expect_err(door);
         assert_eq!(
             error.response_class(),

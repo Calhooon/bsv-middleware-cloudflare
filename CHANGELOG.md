@@ -20,10 +20,12 @@ adapter's own paying route, `process_payment_with_storage*`, is unchanged.
 - `PaymentVerifyError::node_answer_body()`, additive: the JSON body of an answer that carries the wallet server's
   wire: `status`, `code`, `description` and `data` (`code`, `cause`, `txid`, `input`, and `lockTime` for
   `ERR_NOT_FINAL` or `coinbaseHeight` for `ERR_IMMATURE_COINBASE`, the server's members).
-- A refusal of a spend that rests on a proof's height (a script read in its coin's era, a lock time or a P2SH output
-  at the spend's height, a coinbase's depth, a coin placed before Genesis) is answered once every proof's root is
-  checked: the header service is asked for those roots first, and a root it does not carry is `RootMismatch` (400)
-  or, where it cannot answer, `HeaderLookupFailed` (503), as for a payment it would take.
+- Every proof's root is asked of the header service before any script is run, and a root it does not carry is
+  `RootMismatch` (400) or, where it cannot answer, `HeaderLookupFailed` (503), as for a payment it would take: a
+  refused spend, a memory or work decline (422) and a coinbase's depth (503) are answered only on checked heights.
+  The bytes' own words (invalid bytes, the subject's place, a wrong or short output, a missing proof, the size) come
+  first, before any script runs, with no header asked. A payment whose bytes and output pass costs one header request
+  a distinct root, asked once, whatever its scripts do.
 - `UrlHeaderService` answers the tip's height in one request (`findChainTipHeaderHex`) where only the spend's era is
   in question; the tip with its median time (12 requests) is asked only for a lock time or a coinbase's depth.
 - `UrlHeaderService::with_chain_params` names another chain than mainnet, the default; a testnet host sets it. Every

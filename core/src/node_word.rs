@@ -22,8 +22,9 @@
 //! says it is. Its subject is the library's: the Atomic prefix's, else the
 //! last transaction written in full, the one the stream verifier judges; a
 //! settlement whose subject is not the verifier's is NOT JUDGED (`other`).
-//! No height of a proof reaches an era or an answer before that proof's
-//! root is checked against the host's headers. Then, for each input of
+//! Every proof's root is checked against the host's headers before the
+//! verifier's pass, so no height of a proof reaches the tip's question, an
+//! era, a floor or an answer unchecked. Then, for each input of
 //! each unproven transaction the payment rests on, the check runs the
 //! readings the verifier did not: each other era the interval touches, by
 //! the library's one-input door under that era's word, with the door's
@@ -326,15 +327,6 @@ impl Bundle {
     /// proof's root does not compute.
     pub(crate) fn roots(&self) -> Option<&[(u32, String)]> {
         self.2.as_deref()
-    }
-
-    /// Whether every height the bundle's entries are proven at is among
-    /// `checked`, the heights whose roots the host's headers carry.
-    pub(crate) fn heights_within(&self, checked: &[(u32, String)]) -> bool {
-        self.0
-            .values()
-            .filter_map(|h| h.proven)
-            .all(|h| checked.iter().any(|(c, _)| *c == h))
     }
 
     /// The subject's output `index`: its amount, its script, and how many

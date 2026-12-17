@@ -21,9 +21,12 @@ unproven coin's era by the stack's interval rule. No public signature moves; the
   gives to the spend. Each other era it touches is read by the library's one-input door: all pass, taken; all fail,
   refused; they differ, not judged (`coinEraUnsettled`); one before Genesis, not judged (`beforeGenesis`). A
   transaction's readings stop at its first input not taken.
-- A height comes only from a root checked against the host's headers: the settlement of a coin's era, and every
-  refusal or not judged that rests on a proof's height, are answered once every proof's root is checked; a root the
-  headers do not carry is `RootMismatch` (or `HeaderLookupFailed` where they cannot answer).
+- A height comes only from a root checked against the host's headers: every proof's root is asked before the scripts
+  run, and the verifier grants a proof only where its root is among those checked, so no height reaches the tip's
+  question, an era, a floor or an answer unchecked; a root the headers do not carry is `RootMismatch` (or
+  `HeaderLookupFailed` where they cannot answer). The answers given with no header asked are those of the bytes
+  themselves, read before any script runs: their structure, the subject's place, the output, a missing proof, their
+  size, the parse budget. A payment whose bytes and output pass costs one header request a distinct root, asked once.
 - The payment's subject is one, the library's: the Atomic prefix's, else the last transaction written in full (a
   txid-only entry is none). The tip's question, the output and the settlement read the same transaction; a
   settlement whose subject is not the verifier's is not judged (`other`).

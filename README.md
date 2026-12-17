@@ -655,20 +655,20 @@ proves, before any wallet call, that the payment *pays this server correctly* an
 `verify_brc29_payment_verified(..)` (0.5.0) answers the same with the subject's txid beside the amount
 (`VerifiedPayment { satoshis, txid }`), so a host records the payment without parsing the BEEF a second time.
 
-**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read once through the streaming
-reader of bsv-rs 0.5 (0.5.0 at least), one element in hand (and since 0.8.3 read whole once more by the library's
-in-memory reader under the proportional parse budget, at most 96 times its bytes, for the settlement of each unproven
-coin's era), and a refusal of the bytes names the offset and the
-reader's kind; a longer one is not judged, 413 `ERR_PAYMENT_SIZE` (above). This crate carries no count bound.
+**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read through the streaming
+reader of bsv-rs twice, for its structure alone and then with its scripts run, one element in hand (and since 0.8.3
+read whole once more by the library's in-memory reader under the proportional parse budget, at most 96 times its
+bytes, for its proofs' roots and the settlement of each unproven coin's era), and a refusal of the bytes names the
+offset and the reader's kind; a longer one is not judged, 413 `ERR_PAYMENT_SIZE` (above). This crate carries no count
+bound.
 
 The check runs, in order:
 
 1. **Configuration**: `header_url` must name a header service (below), else `NoHeaderService` before the bytes are read.
-2. **The bytes** (the core's reader, `bsv_middleware_core`): the BEEF is valid (V1, V2 or Atomic) and the scripts
-   run: every unproven transaction's inputs name earlier transactions and spend them (each unlocking script is
-   executed against the parent output the BEEF carries; no transaction creates value); an Atomic subject is the tip of
-   its ancestry. Invalid bytes are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, a refused spend
-   `SpendRefused { txid, input, .. }`, at the soonest fault in stream order. 0.4.x checked the structure alone.
+2. **The bytes** (the core's reader, `bsv_middleware_core`, its structure alone): the BEEF is valid (V1, V2 or
+   Atomic): every unproven transaction's inputs name earlier transactions; an Atomic subject is the tip of its
+   ancestry. Invalid bytes are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, at the soonest fault in stream
+   order.
 3. **Script + amount** (`verify_brc29_payment_output` runs this alone, offline): the subject's output's locking script
    equals the P2PKH script of the BRC-29 key derived from (server identity, sender identity, prefix, suffix) via
    `expected_brc29_locking_script`, and carries at least `required_satoshis`. One byte-compare rejects underpayment,
@@ -680,11 +680,16 @@ The check runs, in order:
    valid with no root and this check refused it). The payer's side either way (ruled 2026-10-09): the server never
    fetches a missing proof; the payer sends a proven BEEF.
 5. **SPV**: each distinct merkle root, lowest height first, is checked against block headers from a
-   ChainTracks-compatible service (`GET {header_url}/findHeaderHexForHeight?height=N`). Fail-closed both ways: a root
+   ChainTracks-compatible service (`GET {header_url}/findHeaderHexForHeight?height=N`), before any script is run and
+   before any height of a proof is used. Fail-closed both ways: a root
    the service cannot answer for (outage, timeout, HTTP error, height not yet indexed) is `Unverifiable` with
    `HeaderLookupFailed { height, .. }` (the server's own condition: 503-class, the quote kept, the client retries the
    same payment), and a root that differs from the header is `RootMismatch` (a fraud signal). 0.3.x accepted the first
    case with a logged warning; 0.4.0 fails closed: an unchecked root is not evidence.
+6. **The scripts**: every unproven transaction's inputs spend the outputs they name (each unlocking script is executed
+   against the parent output the BEEF carries, under the node's word of the spend's era; no transaction creates
+   value). A refused spend is `SpendRefused { txid, input, .. }`; a script past this host's memory or work bound is
+   not judged (422); a coin's era not settled is `NotJudged` (422).
 
 > **Warning: a header service URL is required.** The crate ships no header service and never skips SPV silently.
 > Pass the base URL of your own ChainTracks-compatible service as `header_url` (for example a ChainTracks deployment

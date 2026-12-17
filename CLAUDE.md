@@ -51,10 +51,10 @@ core/src/                — bsv-middleware-core (no runtime dependency)
 ├── node_word.rs        — the node's word at the exported check: the wire words (`NodeAnswer`), and the settlement of
 │                         each unproven coin's era over the bundle read whole, after every root is checked
 ├── brc29.rs            — derivation (expected / sender locking script, prefix HMAC nonce), verify_payment_output
-├── spv.rs              — decide_root, check_roots (the roots come from the reader; the lowest unanswered height)
-├── payment_verify.rs   — verify_brc29_payment / verify_brc29_payment_verified (ONE pass through bsv-rs 0.4's
-│                         verify_stream with every root granted, a Tap judging the subject's output as the bytes
-│                         pass, then the roots asked of the service), verify_brc29_payment_structural_only
+├── spv.rs              — decide_root, check_roots (the roots come from the bundle; the lowest unanswered height)
+├── payment_verify.rs   — verify_brc29_payment / verify_brc29_payment_verified (bsv-rs's verify_stream for the
+│                         structure and a Tap judging the subject's output, every root asked of the service, then the
+│                         scripts, a proof granted only where its root was checked), verify_brc29_payment_structural_only
 ├── store.rs            : PaymentPrefixStore + PrefixClaim, auth PaymentNonceStore, idempotency ClaimStore, MemoryStore;
 │                         what a backend must offer (compare-and-set, unique key, single-threaded actor)
 ├── store/conformance.rs: feature `conformance`: the kit a host runs against its own stores (N = 2..=33 claims
@@ -123,12 +123,12 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
   `Unverifiable` server-side 503 `ERR_HEADER_SERVICE_UNAVAILABLE`; every other refusal 400 `ERR_PAYMENT_INVALID`.
   Code that wants the words uses `verify_brc29_payment_verdict` or `bsv_middleware_cloudflare::core` directly;
   `verify_brc29_payment_verified` hands back `VerifiedPayment { satoshis, txid }` so a host never re-parses the BEEF.
-  The core's full check reads the bytes ONCE through bsv-rs 0.4's `verify_stream` (scripts run under the node's
-  standard word of the spend's era since core 0.5.2: every unproven transaction's inputs executed against the parent
-  outputs the BEEF carries; an Atomic subject the tip of its ancestry), the roots granted to a `RootsAskedAfter` and
-  asked of the async `HeaderService` afterwards, lowest height first; order: no service → the bytes (soonest fault)
-  → the output (`WrongScript`, `Underpaid`) → a proof → the roots → each unproven coin's era settled (`node_word`;
-  `NotJudged` means ask the wallet's door) → `Verified`. The stack review repository's question of 2026-10-09 (are the inputs executed? is a
+  The core's full check reads the bytes through bsv-rs's `verify_stream` for their structure alone, reads the
+  bundle whole and asks every proof's root of the async `HeaderService`, lowest height first, then runs the scripts
+  (under the node's standard word of the spend's era since core 0.5.2: every unproven transaction's inputs executed
+  against the parent outputs the BEEF carries, a proof granted only where its root was checked); order: no service →
+  the bytes (soonest fault) → the output (`WrongScript`, `Underpaid`) → a proof → the bundle read whole → the roots →
+  the scripts → each unproven coin's era settled (`node_word`; `NotJudged` means ask the wallet's door) → `Verified`. The stack review repository's question of 2026-10-09 (are the inputs executed? is a
   no-input ancestry refused?) is answered yes since 0.2.0 (0.1.0 was `Beef::verify_valid`, structure alone).
   The middleware's own payment path (`middleware/payment.rs`, `judge_paying_output`) matches the words once more,
   into its decisions: `Verified` serves (`satoshis_paid` is the amount read); `Underpaid` / `WrongScript` 400

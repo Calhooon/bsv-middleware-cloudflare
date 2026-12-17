@@ -610,10 +610,13 @@ async fn mining_refusals_reach_the_correct_class() {
     refusal(
         &shaped(
             std::slice::from_ref(&spending),
-            &[TxOutput {
-                satoshis: 1000,
-                script: p2sh,
-            }],
+            &[
+                output.clone(),
+                TxOutput {
+                    satoshis: 0,
+                    script: p2sh,
+                },
+            ],
             0,
         ),
         tip,
@@ -715,14 +718,22 @@ async fn mining_refusals_reach_the_correct_class() {
         &[output],
         0,
     );
-    // Two one-leaf BUMPs, two proven parents, one subject.
+    // Two one-leaf BUMPs, two proven parents, one subject; the headers
+    // carry both roots.
     let mut w = Writer::new();
     w.write_u32_le(0xefbe_0002).write_var_int(2);
-    for r in [root, second_root] {
-        w.write_var_int(800_000)
+    for (height, r) in [(800_000, root), (800_001, second_root)] {
+        w.write_var_int(height)
             .write_bytes(&[1, 1, 0, 2])
             .write_bytes(&r);
     }
+    p.roots = [(800_000, root), (800_001, second_root)]
+        .into_iter()
+        .map(|(height, mut shown)| {
+            shown.reverse();
+            (height, to_hex(&shown))
+        })
+        .collect();
     w.write_var_int(3)
         .write_bytes(&[1, 0])
         .write_bytes(&parent)

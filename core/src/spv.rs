@@ -1,10 +1,10 @@
 //! The SPV decision, pure: what one merkle root's header lookup means, and
 //! the loop over a proof's roots through a [`HeaderService`].
 //!
-//! The roots come from the streaming reader
-//! ([`verify_brc29_payment`](crate::verify_brc29_payment) reads them with
-//! every root granted and asks them here afterwards, lowest height first);
-//! nothing in this module parses a BEEF.
+//! The roots come from the payment's bundle
+//! ([`verify_brc29_payment`](crate::verify_brc29_payment) asks them here,
+//! lowest height first, before any height of a proof is used); nothing in
+//! this module parses a BEEF.
 
 use crate::header_service::{HeaderService, MerkleRoot, ServiceError};
 
