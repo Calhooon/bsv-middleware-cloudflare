@@ -1,0 +1,619 @@
+//! The node's word for a payment's scripts at the exported check, and the
+//! settlement of an unproven coin's era.
+//!
+//! The check judges a payment's scripts once, under the node's standard
+//! word of the spend's era: the library's stream verifier is given the
+//! chain's parameters ([`HeaderService::chain_params`](crate::HeaderService::chain_params),
+//! mainnet unless the host says otherwise) and the tip, and resolves the
+//! word for each input itself: the transaction's flags from the spend's
+//! height (the tip plus one; with no tip, the latest activation the
+//! parameters know), the coin's from its creator's proven height, or the
+//! spend's era for a creator the payment does not prove. A transaction the
+//! payment proves is not run. The tip is never below a height the payment's
+//! own checked proofs give, so the spend is above every proof.
+//!
+//! An unproven creator was not necessarily unmined: its coin's era is an
+//! interval ([`crate::coin_era`]), from the floor its own proven ancestry
+//! gives up to the spend. Once the verifier has taken the payment and every
+//! root is checked against the host's headers, the check reads the bundle
+//! whole with the library's own reader (one copy of each transaction, proven
+//! where the reader says it is) and, for each input of each unproven
+//! transaction the payment rests on, runs the readings the verifier did not:
+//! each other era the interval touches, by the library's one-input door
+//! under that era's word, with the door's memory budget and work limit. Each
+//! input that passes is charged to its transaction's one total; the readings
+//! stop at the first input that is not taken. All pass: taken; all fail:
+//! refused; they differ, or the interval reaches before Genesis: NOT JUDGED.
+//!
+//! NOT JUDGED here is no verdict on the payment: a host asks the wallet's
+//! door (the storage server's `internalizeAction`, which judges the payment
+//! whole), and does not refuse its buyer on it. The answers carry the
+//! wallet server's words ([`NodeAnswer`]), so a caller reads one wire at
+//! both.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+
+use bsv_sdk::block::ChainParams;
+use bsv_sdk::script::{NotJudgedCause, ScriptResource, Word};
+use bsv_sdk::transaction::{
+    Beef, InputRefusal, InputRules, SpendingTransaction, Transaction, Txid, WorkBudget,
+};
+
+use crate::coin_era::{self, Creator, Era};
+
+/// `data.code` of a spend the node's word refuses: a script fails, or the
+/// spend breaks the transaction's own rule.
+pub const SPEND_REFUSED_CODE: &str = "ERR_SPEND_REFUSED";
+/// `data.code` of a payment not final for the next block under the tip.
+pub const NOT_FINAL_CODE: &str = "ERR_NOT_FINAL";
+/// `data.code` of a spend of a coinbase output not matured for the next
+/// block.
+pub const IMMATURE_COINBASE_CODE: &str = "ERR_IMMATURE_COINBASE";
+/// `data.code` of a spend this check did not judge; `data.cause` says why.
+pub const NOT_JUDGED_CODE: &str = "ERR_NOT_JUDGED";
+
+/// `data.cause`: a coin or a spend before Genesis, or a coin whose era's
+/// interval reaches before Genesis.
+pub const BEFORE_GENESIS: &str = "beforeGenesis";
+/// `data.cause`: a run past the work budget.
+pub const WORK_BUDGET: &str = "workBudget";
+/// `data.cause`: a run past the memory budget.
+pub const MEMORY_BUDGET: &str = "memoryBudget";
+/// `data.cause`: a lock time or a coinbase's depth that only a tip settles,
+/// with no tip.
+pub const NEEDS_TIP: &str = "needsTip";
+/// `data.cause`: anything else this check did not judge.
+pub const OTHER: &str = "other";
+
+/// A refusal or a NOT JUDGED in the wallet server's words: the code, the
+/// cause (NOT JUDGED alone), the transaction and the input it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeAnswer {
+    /// [`SPEND_REFUSED_CODE`], [`NOT_FINAL_CODE`],
+    /// [`IMMATURE_COINBASE_CODE`] or [`NOT_JUDGED_CODE`].
+    pub code: &'static str,
+    /// The cause of a NOT JUDGED: [`BEFORE_GENESIS`],
+    /// [`coin_era::COIN_ERA_UNSETTLED`], [`MEMORY_BUDGET`], [`WORK_BUDGET`],
+    /// [`NEEDS_TIP`] or [`OTHER`]; `None` for a refusal.
+    pub cause: Option<&'static str>,
+    /// The transaction (display hex).
+    pub txid: String,
+    /// The input, where one is named.
+    pub input: Option<u32>,
+}
+
+impl NodeAnswer {
+    /// `true` for a NOT JUDGED: no verdict on the payment; ask the wallet's
+    /// door.
+    #[must_use]
+    pub fn is_not_judged(&self) -> bool {
+        self.code == NOT_JUDGED_CODE
+    }
+
+    /// The answer as the wallet server's `data` on the wire: `code`,
+    /// `cause` (NOT JUDGED alone), `txid`, `input`.
+    #[must_use]
+    pub fn data(&self) -> serde_json::Value {
+        let mut data = serde_json::json!({
+            "code": self.code, "txid": self.txid, "input": self.input,
+        });
+        if let Some(cause) = self.cause {
+            data["cause"] = cause.into();
+        }
+        data
+    }
+}
+
+/// The wire's cause of the library's [`NotJudgedCause`].
+#[must_use]
+pub fn cause_of(cause: &NotJudgedCause) -> &'static str {
+    match cause {
+        NotJudgedCause::PreGenesisCoin { .. } | NotJudgedCause::PreGenesisSpend { .. } => {
+            BEFORE_GENESIS
+        }
+        NotJudgedCause::WorkBudgetExceeded { .. }
+        | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => WORK_BUDGET,
+        _ => OTHER,
+    }
+}
+
+thread_local! {
+    /// How many readings under an era other than the verifier's this thread
+    /// has run: what a test reads to hold the readings to their bound.
+    static OTHER_READINGS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many other readings this thread has run ([`settle`]).
+#[cfg(test)]
+pub(crate) fn other_readings_run() -> u64 {
+    OTHER_READINGS.with(Cell::get)
+}
+
+/// What the check settles on: the spend's height and era, and what the
+/// verifier was told.
+#[derive(Debug, Clone)]
+pub(crate) struct Judgment {
+    pub(crate) chain: ChainParams,
+    /// The tip the verifier was given (already no lower than the highest
+    /// checked proof), if any.
+    pub(crate) tip: Option<u32>,
+    /// The highest height the payment's proofs give.
+    pub(crate) highest: Option<u32>,
+    pub(crate) memory_limit: usize,
+    pub(crate) work_limit: Option<u64>,
+}
+
+impl Judgment {
+    /// The spend's height ([`coin_era::spend_height`]).
+    fn spend(&self) -> u32 {
+        coin_era::spend_height(self.tip, self.highest, &self.chain)
+    }
+
+    /// The word of a reading under `era` (the coin at the era's first
+    /// height), the spend at the height the verifier was given.
+    fn rules(&self, era: Era) -> Result<InputRules, (&'static str, String)> {
+        let Some(source) = era.first_height(&self.chain) else {
+            return Err((BEFORE_GENESIS, "a coin before Genesis".into()));
+        };
+        let spend = match self.tip {
+            Some(tip) => Some(
+                tip.checked_add(1)
+                    .ok_or((OTHER, "the tip has no next height".to_string()))?,
+            ),
+            None => None,
+        };
+        let word = self
+            .chain
+            .word_for_input(Word::Standard, spend, Some(source))
+            .map_err(|c| (cause_of(&c), c.to_string()))?;
+        let rules = InputRules::under(word)
+            .map_err(|e| (OTHER, e.to_string()))?
+            .with_memory_limit(self.memory_limit);
+        Ok(match self.work_limit {
+            Some(units) => rules.with_work_limit(units),
+            None => rules,
+        })
+    }
+}
+
+/// One transaction the bundle holds in full, as the library's reader holds
+/// it: its proof's height where the reader takes it as proven (a 64-byte
+/// transaction's path it does not), its parse and its bytes.
+pub(crate) struct Held {
+    proven: Option<u32>,
+    tx: Transaction,
+    raw: Vec<u8>,
+}
+
+/// The bundle read whole by the library's reader: one entry per txid, and
+/// the subject (the Atomic prefix's, else the entry written last).
+pub(crate) struct Bundle(HashMap<Txid, Held>, Option<Txid>);
+
+impl Bundle {
+    /// The bundle `bytes` hold, by the library's own reader; `None` where it
+    /// does not read them.
+    pub(crate) fn read(bytes: &[u8]) -> Option<Self> {
+        let beef = Beef::from_binary(bytes).ok()?;
+        let mut held = HashMap::new();
+        for entry in beef.txs() {
+            let Some(raw) = entry.raw_tx_or_compute() else {
+                continue;
+            };
+            let Ok(tx) = Transaction::from_binary(&raw) else {
+                continue;
+            };
+            let proven = entry
+                .bump_index()
+                .and_then(|i| beef.bumps().get(i))
+                .map(|b| b.block_height);
+            held.insert(entry.txid(), Held { proven, tx, raw });
+        }
+        let subject = beef
+            .atomic_txid
+            .or_else(|| beef.txs().last().map(|t| t.txid()));
+        Some(Self(held, subject))
+    }
+
+    /// The subject's output `index`: its amount, its script, and how many
+    /// outputs the subject has.
+    pub(crate) fn subject_output(&self, index: usize) -> Option<(u64, Vec<u8>, usize)> {
+        let tx = &self.0.get(&self.1?)?.tx;
+        let out = tx.outputs().get(index)?;
+        Some((
+            out.satoshis.unwrap_or(0),
+            out.locking_script.to_binary(),
+            tx.outputs().len(),
+        ))
+    }
+
+    /// The highest height the bundle's proofs give.
+    pub(crate) fn highest(&self) -> Option<u32> {
+        self.0.values().filter_map(|h| h.proven).max()
+    }
+
+    /// Whether it holds a transaction it does not prove.
+    pub(crate) fn has_unproven(&self) -> bool {
+        self.0.values().any(|h| h.proven.is_none())
+    }
+
+    /// Whether only a tip settles something here: an unproven transaction
+    /// with a lock time in force, or a proven coinbase beside an unproven
+    /// transaction.
+    pub(crate) fn needs_tip(&self) -> bool {
+        let coinbase = self.0.values().any(|h| {
+            h.proven.is_some()
+                && h.tx.inputs().len() == 1
+                && h.tx.inputs()[0].source_output_index == u32::MAX
+                && h.tx.inputs()[0].source_txid.is_none_or(|t| t.is_null())
+        });
+        let timed = self.0.values().any(|h| {
+            h.proven.is_none()
+                && h.tx.lock_time() != 0
+                && h.tx.inputs().iter().any(|i| i.sequence != u32::MAX)
+        });
+        timed || (coinbase && self.has_unproven())
+    }
+
+    /// Every transaction's creator: proven at its proof's height, or
+    /// unproven with the floor its held creators give
+    /// ([`coin_era::floor_of`]), recursively.
+    fn creators(&self) -> HashMap<Txid, Creator> {
+        let mut done: HashMap<Txid, Creator> = HashMap::new();
+        let mut open: HashSet<Txid> = HashSet::new();
+        for start in self.0.keys() {
+            // Creators first, without recursion: a long chain is a long
+            // list, not a deep stack.
+            let mut stack = vec![(*start, false)];
+            while let Some((txid, expanded)) = stack.pop() {
+                if done.contains_key(&txid) {
+                    continue;
+                }
+                let Some(held) = self.0.get(&txid) else {
+                    continue;
+                };
+                if let Some(h) = held.proven {
+                    done.insert(txid, Creator::Proven(h));
+                    continue;
+                }
+                let parents = held.tx.inputs().iter().filter_map(|i| i.source_txid);
+                if expanded {
+                    open.remove(&txid);
+                    let floor = coin_era::floor_of(parents.map(|p| done.get(&p).copied()));
+                    done.insert(txid, Creator::Unproven { floor });
+                } else if open.insert(txid) {
+                    stack.push((txid, true));
+                    for p in parents {
+                        if !done.contains_key(&p) && !open.contains(&p) {
+                            stack.push((p, false));
+                        }
+                    }
+                }
+            }
+        }
+        done
+    }
+}
+
+/// The rule's answer on one input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Settled {
+    Taken,
+    Refused,
+    NotJudged { cause: &'static str, detail: String },
+}
+
+/// Input `vin` of `held`, an unproven transaction, judged by the rule:
+/// `ran` is the verifier's answer on the reading it ran (the coin's proven
+/// era, or the spend's for an unproven creator), and every other era the
+/// coin's interval touches is read here. Each reading that passes is
+/// charged to `total`, the transaction's one total.
+fn settle_input(
+    j: &Judgment,
+    bundle: &Bundle,
+    creators: &HashMap<Txid, Creator>,
+    (held, prepared): (&Held, &SpendingTransaction),
+    vin: usize,
+    ran: bool,
+    total: &mut u64,
+) -> Settled {
+    let not_judged = |cause: &'static str, detail: String| Settled::NotJudged { cause, detail };
+    let Some(input) = held.tx.inputs().get(vin) else {
+        return not_judged(OTHER, format!("no input {vin}"));
+    };
+    let Some(prev) = input.source_txid else {
+        return not_judged(OTHER, "the input names no transaction".into());
+    };
+    let (Some(creator), Some(output)) = (
+        creators.get(&prev),
+        bundle
+            .0
+            .get(&prev)
+            .and_then(|c| c.tx.outputs().get(input.source_output_index as usize)),
+    ) else {
+        return not_judged(OTHER, "the coin's output is not in the payment".into());
+    };
+    let spend = j.spend();
+    let eras = coin_era::readings(coin_era::interval(*creator, spend), &j.chain);
+    if eras.contains(&Era::BeforeGenesis) {
+        return not_judged(
+            BEFORE_GENESIS,
+            "the coin's era can lie before Genesis".into(),
+        );
+    }
+    let ran_era = match creator {
+        Creator::Proven(h) => Era::at(*h, &j.chain),
+        Creator::Unproven { .. } => Era::at(spend, &j.chain),
+    };
+    let lock = output.locking_script.to_binary();
+    let sats = output.satoshis.unwrap_or(0);
+    let budget = WorkBudget::new().with_per_input(j.work_limit);
+    let mut passed: Vec<Era> = Vec::new();
+    if ran {
+        passed.push(ran_era);
+    }
+    for era in eras.iter().copied().filter(|e| *e != ran_era) {
+        let rules = match j.rules(era) {
+            Ok(rules) => rules,
+            Err((cause, detail)) => return not_judged(cause, detail),
+        };
+        OTHER_READINGS.with(|n| n.set(n.get() + 1));
+        match prepared.verify_input(vin, &lock, sats, &rules) {
+            Ok(done) => {
+                if let Err(cause) = budget.charge(total, vin as u32, done.work_spent) {
+                    return not_judged(cause_of(&cause), cause.to_string());
+                }
+                passed.push(era);
+            }
+            Err(InputRefusal::Invalid(_)) => {}
+            Err(InputRefusal::Declined(e)) => {
+                let cause = match e.resource_limit.map(|l| l.resource) {
+                    Some(ScriptResource::Work) => WORK_BUDGET,
+                    Some(_) => MEMORY_BUDGET,
+                    None => OTHER,
+                };
+                return not_judged(cause, e.message.clone());
+            }
+            Err(e) => return not_judged(OTHER, e.to_string()),
+        }
+    }
+    match coin_era::verdict(&eras, |e| passed.contains(&e)) {
+        coin_era::Verdict::Taken => Settled::Taken,
+        coin_era::Verdict::Refused => Settled::Refused,
+        coin_era::Verdict::NotJudged(cause) => not_judged(
+            cause,
+            "the coin's readings across the eras its height can lie in differ".into(),
+        ),
+    }
+}
+
+/// Where the settlement stops: the answer, the transaction (display hex)
+/// and the input.
+#[derive(Debug)]
+pub(crate) struct Stop {
+    pub(crate) txid: String,
+    pub(crate) input: u32,
+    pub(crate) settled: Settled,
+}
+
+fn display(txid: &Txid) -> String {
+    hex::encode(txid.to_display_bytes())
+}
+
+/// The payment the verifier took, settled by the rule: every input of every
+/// unproven transaction the subject rests on, creators first, each
+/// transaction's inputs in order. `None`: every input is taken. A payment
+/// the reader does not hold whole, or whose subject or ancestry it does not
+/// place, is NOT JUDGED (`other`): silence is not a taking.
+pub(crate) fn settle(j: &Judgment, bundle: Option<&Bundle>, subject: &str) -> Option<Stop> {
+    let other = |detail: &str| Stop {
+        txid: subject.to_string(),
+        input: 0,
+        settled: Settled::NotJudged {
+            cause: OTHER,
+            detail: detail.to_string(),
+        },
+    };
+    let Some(bundle) = bundle else {
+        return Some(other("the payment's bundle is not read whole"));
+    };
+    let Some(subject_id) = Txid::from_hex(subject)
+        .ok()
+        .filter(|t| bundle.0.contains_key(t))
+    else {
+        return Some(other("the payment's bundle does not hold the subject"));
+    };
+    let creators = bundle.creators();
+    // The unproven transactions the subject rests on, creators first.
+    let mut order: Vec<Txid> = Vec::new();
+    let mut seen: HashSet<Txid> = HashSet::new();
+    let mut stack = vec![(subject_id, false)];
+    while let Some((txid, expanded)) = stack.pop() {
+        if expanded {
+            order.push(txid);
+            continue;
+        }
+        if !seen.insert(txid) {
+            continue;
+        }
+        match (creators.get(&txid), bundle.0.get(&txid)) {
+            (Some(Creator::Proven(_)), _) => {}
+            (Some(Creator::Unproven { .. }), Some(held)) => {
+                stack.push((txid, true));
+                for i in held.tx.inputs() {
+                    match i.source_txid {
+                        Some(p) => stack.push((p, false)),
+                        None => return Some(other("an input names no transaction")),
+                    }
+                }
+            }
+            _ => return Some(other("a transaction the payment rests on is not held")),
+        }
+    }
+    for txid in order {
+        let Some(held) = bundle.0.get(&txid) else {
+            return Some(other("a transaction the payment rests on is not held"));
+        };
+        let Ok(prepared) = SpendingTransaction::from_bytes(&held.raw) else {
+            return Some(other("a transaction the payment rests on does not read"));
+        };
+        let mut total = 0;
+        for vin in 0..held.tx.inputs().len() {
+            let settled = settle_input(
+                j,
+                bundle,
+                &creators,
+                (held, &prepared),
+                vin,
+                true,
+                &mut total,
+            );
+            if settled != Settled::Taken {
+                return Some(Stop {
+                    txid: display(&txid),
+                    input: vin as u32,
+                    settled,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The rule's answer on input `input` of `txid` (wire order), which the
+/// verifier refused under the reading it ran: `None` where the bundle does
+/// not hold the transaction unproven (the verifier's refusal stands).
+pub(crate) fn settle_refused(
+    j: &Judgment,
+    bundle: Option<&Bundle>,
+    txid: [u8; 32],
+    input: u32,
+) -> Option<Settled> {
+    let bundle = bundle?;
+    let txid = Txid::from_wire_bytes(txid);
+    let held = bundle.0.get(&txid).filter(|h| h.proven.is_none())?;
+    let prepared = SpendingTransaction::from_bytes(&held.raw).ok()?;
+    let creators = bundle.creators();
+    let mut total = 0;
+    Some(settle_input(
+        j,
+        bundle,
+        &creators,
+        (held, &prepared),
+        input as usize,
+        false,
+        &mut total,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bsv_sdk::primitives::{sha256d, to_var_int};
+
+    const ANY_ERA: &[u8] = &[0x51];
+    /// Runs only for a coin after Chronicle.
+    const NEWER_ONLY: &[u8] = &[0x52, 0x8d, 0x54, 0x87];
+
+    fn raw(inputs: &[([u8; 32], u32)], locks: &[&[u8]]) -> Vec<u8> {
+        let mut v = 1u32.to_le_bytes().to_vec();
+        v.extend(to_var_int(inputs.len() as u64));
+        for (prev, vout) in inputs {
+            v.extend_from_slice(prev);
+            v.extend_from_slice(&vout.to_le_bytes());
+            v.push(0);
+            v.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        v.extend(to_var_int(locks.len() as u64));
+        for lock in locks {
+            v.extend_from_slice(&10_000u64.to_le_bytes());
+            v.extend(to_var_int(lock.len() as u64));
+            v.extend_from_slice(lock);
+        }
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v
+    }
+
+    /// A parent proven at 900,000; an unproven creator spending it, its
+    /// outputs locked by `locks`; a subject spending each of them in order.
+    fn payment(locks: &[&[u8]]) -> (Vec<u8>, String) {
+        let parent = raw(&[([0xA0; 32], 0)], &[ANY_ERA, ANY_ERA]);
+        let parent_id = sha256d(&parent);
+        let creator = raw(&[(parent_id, 0)], locks);
+        let creator_id = sha256d(&creator);
+        let inputs: Vec<([u8; 32], u32)> =
+            (0..locks.len() as u32).map(|k| (creator_id, k)).collect();
+        let subject = raw(&inputs, &[ANY_ERA, ANY_ERA]);
+        let mut v = 0xEFBE_0002u32.to_le_bytes().to_vec();
+        v.push(1);
+        v.extend(to_var_int(900_000));
+        v.extend_from_slice(&[1, 1, 0, 2]);
+        v.extend_from_slice(&parent_id);
+        v.push(3);
+        v.extend_from_slice(&[1, 0]);
+        v.extend_from_slice(&parent);
+        v.push(0);
+        v.extend_from_slice(&creator);
+        v.push(0);
+        v.extend_from_slice(&subject);
+        let mut shown = sha256d(&subject);
+        shown.reverse();
+        (v, hex::encode(shown))
+    }
+
+    /// Property (v): a transaction's other readings stop at its first input
+    /// that is not taken; with every input taken, one other reading each.
+    #[test]
+    fn a_transactions_readings_stop_at_its_first_input_not_taken() {
+        let judgment = Judgment {
+            chain: ChainParams::mainnet(),
+            tip: Some(967_896),
+            highest: Some(900_000),
+            memory_limit: 1_000_000,
+            work_limit: None,
+        };
+        const N: usize = 5;
+        for stop in 0..=N {
+            let locks: Vec<&[u8]> = (0..N)
+                .map(|k| if k == stop { NEWER_ONLY } else { ANY_ERA })
+                .collect();
+            let (bytes, subject) = payment(&locks);
+            let bundle = Bundle::read(&bytes).expect("the reader reads it");
+            let before = other_readings_run();
+            let settled = settle(&judgment, Some(&bundle), &subject);
+            let run = other_readings_run() - before;
+            if stop < N {
+                let stop_at = settled.expect("not taken");
+                assert_eq!(stop_at.txid, subject);
+                assert_eq!(stop_at.input, stop as u32);
+                assert!(matches!(
+                    stop_at.settled,
+                    Settled::NotJudged { cause, .. } if cause == coin_era::COIN_ERA_UNSETTLED
+                ));
+                assert_eq!(run, stop as u64 + 1, "stop at {stop}");
+            } else {
+                assert!(settled.is_none());
+                assert_eq!(run, N as u64);
+            }
+        }
+    }
+
+    /// A bundle the reader does not hold, or one whose subject it does not
+    /// hold, is not judged: silence is not a taking.
+    #[test]
+    fn silence_is_not_a_taking() {
+        let judgment = Judgment {
+            chain: ChainParams::mainnet(),
+            tip: None,
+            highest: None,
+            memory_limit: 1_000_000,
+            work_limit: None,
+        };
+        let stop = settle(&judgment, None, &"00".repeat(32)).expect("not taken");
+        assert!(matches!(stop.settled, Settled::NotJudged { cause, .. } if cause == OTHER));
+        let (bytes, _) = payment(&[ANY_ERA]);
+        let bundle = Bundle::read(&bytes).unwrap();
+        let stop = settle(&judgment, Some(&bundle), &"11".repeat(32)).expect("not taken");
+        assert!(matches!(stop.settled, Settled::NotJudged { cause, .. } if cause == OTHER));
+    }
+}

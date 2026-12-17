@@ -3,6 +3,20 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## Core 0.5.2 and adapter 0.8.3 (unreleased)
+
+The exported payment check judges a payment's scripts under the node's word of the spend's era and settles an
+unproven coin's era (core 0.5.2, its changelog). No public signature moves; the bsv-rs requirement is unchanged. The
+adapter's own paying route, `process_payment_with_storage*`, is unchanged.
+
+- `verify_brc29_payment` and its family answer as the core's check does: what the node's standard word refuses is
+  refused (400 `ERR_PAYMENT_INVALID`), what it takes is taken.
+- `UnverifiableReason::NotJudged` is 422 `ERR_NOT_JUDGED` (`PaymentVerifyError::is_not_judged`; its cause in
+  `UnverifiableReason::node_answer`). Not judged here means ask the wallet's door: hand the payment to
+  `internalizeAction`, do not refuse the buyer on it.
+- `UrlHeaderService::with_chain_params` names another chain than mainnet, the default; a testnet host sets it.
+- A host with no header service meets no change: `NoHeaderService`, 500.
+
 ## Adapter 0.8.2 (unreleased)
 
 A storage call's failure can be read typed, from a reply verified as the storage server's, and a claim's release is

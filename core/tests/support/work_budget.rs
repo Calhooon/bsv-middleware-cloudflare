@@ -783,7 +783,10 @@ async fn twelve_ancestors_tip_call_counts() {
         .is_ok());
         let calls = service.calls.load(Ordering::SeqCst);
         println!("12 unproven ancestors, locktime={locktime}: tip fetches={calls}");
-        assert_eq!(calls, usize::from(locktime != 0));
+        // One fetch either way: the parent is proven before Chronicle, so
+        // the tip is asked once for the spend's era (and serves the lock
+        // time's check too).
+        assert_eq!(calls, 1);
     }
 }
 
@@ -848,8 +851,9 @@ fn duplicating(element: u32) -> Payment {
     }
 }
 
-/// Peak `2 * 500_001 = 1_000_002` bytes: past the default by two.
-const OVER_THE_DEFAULT: u32 = 500_001;
+/// Peak `2 * (499_969 + 32) = 1_000_002` bytes on the node's count (each
+/// element's bytes and 32 bytes of its own): past the default by two.
+const OVER_THE_DEFAULT: u32 = 499_969;
 
 async fn run_with_memory(
     p: &Payment,
@@ -992,8 +996,8 @@ async fn a_spend_past_the_default_memory_budget_is_declined_by_every_door() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies() {
-    // Peak 1,000,000 bytes: at the budget, not past it.
-    let p = duplicating(500_000);
+    // Peak 1,000,000 bytes on the node's count: at the budget, not past it.
+    let p = duplicating(499_968);
     assert!(verifies(&p, None).await);
 }
 
@@ -1052,7 +1056,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
     let attempted = match resource {
         "Stack" => {
             lock.write_opcode(0x00)
-                .write_number(500_001)
+                .write_number(499_969)
                 .write_opcode(0x80)
                 .write_opcode(0x76)
                 .write_opcode(0x6d);
@@ -1061,7 +1065,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
         "AltStack" => {
             for _ in 0..2 {
                 lock.write_opcode(0x00)
-                    .write_number(500_001)
+                    .write_number(499_969)
                     .write_opcode(0x80)
                     .write_opcode(0x6b);
             }
@@ -1072,7 +1076,8 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
                 .write_number(1_000_001)
                 .write_opcode(0x80)
                 .write_opcode(0x75);
-            1_000_001
+            // The node's count: the element's bytes and 32 of its own.
+            1_000_033
         }
         "false" => {
             lock.write_opcode(0x00);
@@ -1176,7 +1181,10 @@ fn memory_declines() -> Vec<(String, Payment, String, u64)> {
         for ancestor in [false, true] {
             let (lock, attempted) = memory_lock(resource);
             let (p, txid) = declining(lock, ancestor);
-            cases.push((resource.to_string(), p, txid, attempted));
+            // The node's count is one budget over both stacks and every
+            // element: each decline is reported as the stack's.
+            let reported = "Stack";
+            cases.push((reported.to_string(), p, txid, attempted));
         }
     }
     cases
@@ -1217,10 +1225,10 @@ async fn each_memory_resource_is_not_judged_and_names_its_transaction_at_every_d
             .unwrap_err();
         assert_not_judged(&word, &txid, &resource, 999_999, attempted);
         // A budget that admits it runs the same spend to its proof.
-        assert!(
-            run_with_memory(&p, Some(1_000_002)).await.unwrap().is_ok(),
-            "{resource}"
-        );
+        // (On the node's count the alt stack's two elements and the final
+        // OP_1 are one budget: 1,000,035 bytes.)
+        let admitted = run_with_memory(&p, Some(1_000_100)).await.unwrap();
+        assert!(admitted.is_ok(), "{resource}: {admitted:?}");
     }
 }
 

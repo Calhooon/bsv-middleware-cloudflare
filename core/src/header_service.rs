@@ -6,6 +6,7 @@
 //! `None` is [`PaymentVerdict::NoHeaderService`](crate::PaymentVerdict::NoHeaderService),
 //! fail closed, before any other check.
 
+pub use bsv_sdk::block::ChainParams;
 pub use bsv_sdk::transaction::beef_stream::ChainTip;
 use std::fmt;
 use std::future::Future;
@@ -98,6 +99,14 @@ pub trait HeaderService {
         &self,
         height: u32,
     ) -> impl Future<Output = Result<Option<MerkleRoot>, ServiceError>>;
+
+    /// The chain whose headers this service holds: the parameters (the
+    /// Genesis and Chronicle activations among them) the payment check
+    /// judges a payment's scripts under, the node's word of the spend's era.
+    /// Mainnet's unless a host on another chain says otherwise.
+    fn chain_params(&self) -> ChainParams {
+        ChainParams::mainnet()
+    }
 }
 
 impl<H: HeaderService + ?Sized> HeaderService for &H {
@@ -110,6 +119,10 @@ impl<H: HeaderService + ?Sized> HeaderService for &H {
         height: u32,
     ) -> impl Future<Output = Result<Option<MerkleRoot>, ServiceError>> {
         (**self).merkle_root(height)
+    }
+
+    fn chain_params(&self) -> ChainParams {
+        (**self).chain_params()
     }
 }
 

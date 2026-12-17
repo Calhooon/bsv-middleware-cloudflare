@@ -38,11 +38,17 @@
 //!    [`Unverifiable`](PaymentVerdict::Unverifiable)
 //!    ([`KeyDerivation`](UnverifiableReason::KeyDerivation), the payer's);
 //! 1. the bytes are a valid BEEF (V1, V2 or Atomic) by the streaming
-//!    reader, with the scripts run: the frame, every BUMP's own root, every
+//!    reader, with the scripts run under the node's standard word of the
+//!    spend's era ([`crate::node_word`]: the chain's parameters from
+//!    [`HeaderService::chain_params`], the tip, each proven coin's height):
+//!    the frame, every BUMP's own root, every
 //!    unproven transaction's inputs naming earlier transactions and
 //!    SPENDING them (the interpreter executes each unlocking script against
 //!    the parent output the BEEF carries, and no transaction creates
-//!    value), the Atomic subject the tip of its ancestry; else
+//!    value), the Atomic subject the tip of its ancestry; a script refused
+//!    under the one era the verifier read, where its coin's era is not
+//!    settled and another era takes it, is
+//!    [`NotJudged`](UnverifiableReason::NotJudged); else
 //!    `Unverifiable` at the soonest fault in stream order
 //!    ([`InvalidBeef`](UnverifiableReason::InvalidBeef),
 //!    [`SpendRefused`](UnverifiableReason::SpendRefused), or
@@ -72,7 +78,13 @@
 //!    ([`HeaderLookupFailed`](UnverifiableReason::HeaderLookupFailed) at the
 //!    lowest such height: the server's side, fail closed, the quote kept;
 //!    a mismatch at any height still wins over an outage at another);
-//! 5. [`Verified`](PaymentVerdict::Verified), the amount read from the
+//! 5. every input of every unproven transaction the subject rests on, its
+//!    coin's era settled by the stack's rule ([`crate::coin_era`]) over the
+//!    bundle read whole, every height now checked: an input whose readings
+//!    differ, or whose coin's era can lie before Genesis, is
+//!    [`NotJudged`](UnverifiableReason::NotJudged) (no verdict on the
+//!    payment: a host asks the wallet's door);
+//! 6. [`Verified`](PaymentVerdict::Verified), the amount read from the
 //!    output ([`verify_brc29_payment_verified`] also hands back the subject's
 //!    txid as the reader hashed it).
 //!
@@ -103,6 +115,7 @@ use bsv_sdk::transaction::{
 
 use crate::brc29::{derive_expected_script, judge_output};
 use crate::header_service::HeaderService;
+use crate::node_word::{self, Bundle, Judgment};
 use crate::spv::{check_roots, RootsOutcome};
 use crate::verdict::{PaymentFault, PaymentVerdict, UnverifiableReason, VerifiedPayment};
 
@@ -130,6 +143,21 @@ impl ChainTracker for MiningContext {
     }
     async fn mining_tip(&self) -> Result<Option<ChainTip>, ChainTrackerError> {
         Ok(*self.0.lock().expect("mining context lock"))
+    }
+}
+
+/// `tip`, never below `highest`, the highest height the payment's proofs
+/// give: the payment is judged only once every root is held to the host's
+/// headers, so the chain's tip is at least that high, and the spend is above
+/// every proof. The median time past stays the tip's. No tip stays none.
+fn no_older_than(tip: Option<ChainTip>, highest: Option<u32>) -> Option<ChainTip> {
+    match (tip, highest) {
+        (Some(t), Some(h)) if h > t.height => {
+            let mut lifted = t;
+            lifted.height = h;
+            Some(lifted)
+        }
+        _ => tip,
     }
 }
 
@@ -505,12 +533,57 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
         Err(reason) => return Ok(Err(PaymentVerdict::Unverifiable { reason })),
     };
 
-    // 1 + 2. One pass over the bytes: the reader's validity (scripts run,
-    //        every root granted for now) and the tap's output check.
+    // The bundle as the library's own reader holds it, whole: the heights
+    // its proofs give, and whether only a tip settles something, read before
+    // the verifier runs, so that the spend has one height for the whole
+    // judgment. The tip is asked where it can move the spend's era or where
+    // only a tip settles a check; it is never below a height the payment's
+    // proofs give.
+    let chain = service.chain_params();
+    let bundle = Bundle::read(tx_bytes);
+    let highest = bundle.as_ref().and_then(Bundle::highest);
+    let latest = chain.genesis_height.max(chain.chronicle_height);
+    // No header is asked for the era of a payment whose output already
+    // fails: the subject's output is read from the bundle first.
+    let pays = |b: &Bundle| {
+        b.subject_output(output_index)
+            .is_some_and(|(sats, script, outputs)| {
+                judge_output(
+                    &expected,
+                    output_index,
+                    outputs,
+                    Some((sats, &script[..])),
+                    required_satoshis,
+                )
+                .is_ok()
+            })
+    };
+    let tip = match &bundle {
+        Some(b)
+            if b.needs_tip()
+                || (b.has_unproven()
+                    && highest.is_none_or(|h| h.saturating_add(1) < latest)
+                    && pays(b)) =>
+        {
+            no_older_than(service.mining_tip().await.unwrap_or(None), highest)
+        }
+        _ => None,
+    };
+    let judgment = Judgment {
+        chain: chain.clone(),
+        tip: tip.map(|t| t.height),
+        highest,
+        memory_limit,
+        work_limit,
+    };
+
+    // 1 + 2. One pass over the bytes: the reader's validity (scripts run
+    //        under the node's word, every root granted for now) and the
+    //        tap's output check.
     let mut tap = Tap::new(&expected, output_index, required_satoshis);
     tap.memory_budget = memory_limit as u64;
-    let context = MiningContext(std::sync::Mutex::new(None));
-    let mut reader = AsyncStreamVerifier::new(None);
+    let context = MiningContext(std::sync::Mutex::new(tip));
+    let mut reader = AsyncStreamVerifier::new(None).with_chain_params(chain);
     reader.set_work_limit(work_limit);
     reader.set_memory_limit(Some(memory_limit));
     let verdict = reader
@@ -520,12 +593,35 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
                 tap: &mut tap,
                 service,
                 context: &context,
-                tip_read: false,
+                tip_read: bundle.is_some(),
             },
             &context,
         )
         .await
         .map_err(|e| PaymentFault::Source(e.to_string()))?;
+    // A script the verifier refused under the one era it read: refused only
+    // where every era the coin's height can lie in refuses it.
+    if let Verdict::SpendRefused {
+        offset,
+        txid,
+        input: Some(input),
+        why: SpendRefusal::Script(_),
+    } = &verdict
+    {
+        if let Some(node_word::Settled::NotJudged { cause, detail }) =
+            node_word::settle_refused(&judgment, bundle.as_ref(), *txid, *input)
+        {
+            return Ok(Err(PaymentVerdict::Unverifiable {
+                reason: UnverifiableReason::NotJudged {
+                    offset: *offset,
+                    txid: display_hex(txid),
+                    input: Some(*input),
+                    cause,
+                    detail,
+                },
+            }));
+        }
+    }
     let last_entry = reader.last_entry_spend();
     let Settled {
         satoshis,
@@ -536,9 +632,39 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
         Err(word) => return Ok(Err(word)),
     };
 
-    // 4. Each distinct root, lowest height first, held to a header.
+    // 4. Each distinct root, lowest height first, held to a header; then,
+    //    every height checked, each unproven coin's era settled.
     Ok(match check_roots(&roots, service).await {
-        RootsOutcome::AllMatched => Ok(VerifiedPayment { satoshis, txid }),
+        RootsOutcome::AllMatched => match node_word::settle(&judgment, bundle.as_ref(), &txid) {
+            None => Ok(VerifiedPayment { satoshis, txid }),
+            Some(stop) => Err(PaymentVerdict::Unverifiable {
+                reason: match stop.settled {
+                    node_word::Settled::Refused => UnverifiableReason::SpendRefused {
+                        offset: 0,
+                        txid: stop.txid,
+                        input: Some(stop.input),
+                        why: "Script(\"refused under every era the coin's height can lie in\")"
+                            .into(),
+                    },
+                    node_word::Settled::NotJudged { cause, detail } => {
+                        UnverifiableReason::NotJudged {
+                            offset: 0,
+                            txid: stop.txid,
+                            input: Some(stop.input),
+                            cause,
+                            detail,
+                        }
+                    }
+                    node_word::Settled::Taken => UnverifiableReason::NotJudged {
+                        offset: 0,
+                        txid: stop.txid,
+                        input: Some(stop.input),
+                        cause: node_word::OTHER,
+                        detail: "the settlement stopped on a taken input".into(),
+                    },
+                },
+            }),
+        },
         RootsOutcome::Mismatch { height, root } => {
             Err(PaymentVerdict::RootMismatch { height, root })
         }
@@ -942,18 +1068,13 @@ impl<'p> Tap<'p> {
 }
 
 /// An input the reader did not judge, by its cause (bsv-rs's
-/// `NotJudgedCause`, a decline: never an accept), each answered on the side
-/// it belongs to:
+/// `NotJudgedCause`, a decline: never an accept):
 ///
 /// | cause | the door's answer |
 /// |---|---|
 /// | `WorkBudgetExceeded`, `TransactionWorkBudgetExceeded` (the host's work bound) | the host's `WorkNotJudged`, `cause` naming it: not judged |
-/// | `PreGenesisCoin`, `SourceHeightOverflow` (the payer's coin: its era, its proven height) | the payer's `SpendRefused`, "not judged at this host: {cause}" |
-/// | `PreGenesisSpend`, `TipHeightOverflow`, `ZeroActivationHeight` (the host's tip and chain figures) | the host's `MiningContextUnavailable`, `check` naming the cause: server-side |
-/// | a cause of a later release | the payer's `SpendRefused`, "not judged at this host: {cause}" |
-///
-/// At this door's settings (a per-input work limit, no chain parameters)
-/// the reader reaches `WorkBudgetExceeded` alone.
+/// | `PreGenesisCoin`, `PreGenesisSpend` (a coin or a spend before Genesis) | `NotJudged`, `beforeGenesis` |
+/// | every other cause (a height past its type, an activation of zero, a cause of a later release) | `NotJudged`, `other` |
 fn not_judged(
     offset: u64,
     txid: &Hash32,
@@ -961,12 +1082,6 @@ fn not_judged(
     cause: bsv_sdk::script::NotJudgedCause,
 ) -> UnverifiableReason {
     use bsv_sdk::script::NotJudgedCause;
-    let payers = |why: String| UnverifiableReason::SpendRefused {
-        offset,
-        txid: display_hex(txid),
-        input: Some(input),
-        why,
-    };
     match cause {
         NotJudgedCause::WorkBudgetExceeded { .. }
         | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => {
@@ -977,18 +1092,13 @@ fn not_judged(
                 cause: format!("{cause:?}"),
             }
         }
-        NotJudgedCause::PreGenesisCoin { .. } | NotJudgedCause::SourceHeightOverflow { .. } => {
-            payers(format!("not judged at this host: {cause}"))
-        }
-        NotJudgedCause::PreGenesisSpend { .. }
-        | NotJudgedCause::TipHeightOverflow { .. }
-        | NotJudgedCause::ZeroActivationHeight(_) => UnverifiableReason::MiningContextUnavailable {
+        other => UnverifiableReason::NotJudged {
             offset,
             txid: display_hex(txid),
             input: Some(input),
-            check: format!("{cause:?}"),
+            cause: node_word::cause_of(&other),
+            detail: other.to_string(),
         },
-        other => payers(format!("not judged at this host: {other}")),
     }
 }
 
@@ -1057,6 +1167,8 @@ impl<S: AsyncByteSource, H: HeaderService + ?Sized> AsyncByteSource for TeeSourc
         // when finality or a coinbase spend needs it. The cached tip includes
         // its median-time-past ancestry, so no parent is fetched again.
         if self.tap.needs_context && !self.tip_read {
+            // Reached only where the bundle did not read whole (the reader
+            // then refuses it): the tip is the service's as it answers.
             let tip = self.service.mining_tip().await.unwrap_or(None);
             *self.context.0.lock().expect("mining context lock") = tip;
             self.tip_read = true;
@@ -1387,29 +1499,28 @@ mod tests {
     /// figure of the host's is the host's mining context, server-side. The same whether the reader
     /// answers `Verdict::NotJudged` or a `SpendRefusal::NotJudged`.
     #[test]
-    fn every_cause_of_an_input_not_judged_names_itself_and_its_side() {
+    fn every_cause_of_an_input_not_judged_names_itself_and_its_cause() {
         use bsv_sdk::block::ActivationHeightsError;
         use bsv_sdk::script::NotJudgedCause;
         let txid = "07".repeat(32);
-        let payers = |why: &str| UnverifiableReason::SpendRefused {
-            offset: 42,
-            txid: txid.clone(),
-            input: Some(3),
-            why: why.to_string(),
+        let not_judged = |word: &'static str| {
+            let txid = txid.clone();
+            move |cause: &NotJudgedCause| UnverifiableReason::NotJudged {
+                offset: 42,
+                txid: txid.clone(),
+                input: Some(3),
+                cause: word,
+                detail: cause.to_string(),
+            }
         };
-        let hosts = |cause: &NotJudgedCause| UnverifiableReason::MiningContextUnavailable {
-            offset: 42,
-            txid: txid.clone(),
-            input: Some(3),
-            check: format!("{cause:?}"),
-        };
+        let before_genesis = not_judged("beforeGenesis");
+        let other = not_judged("other");
         let work = |cause: &NotJudgedCause| UnverifiableReason::WorkNotJudged {
             offset: 42,
             txid: txid.clone(),
             input: Some(3),
             cause: format!("{cause:?}"),
         };
-        let coin = |cause: &NotJudgedCause| payers(&format!("not judged at this host: {cause}"));
         type Expected<'a> = &'a dyn Fn(&NotJudgedCause) -> UnverifiableReason;
         let cases: [(NotJudgedCause, Expected); 7] = [
             (
@@ -1433,25 +1544,25 @@ mod tests {
                     height: 600_000,
                     genesis_height: 620_538,
                 },
-                &coin,
+                &before_genesis,
             ),
             (
                 NotJudgedCause::SourceHeightOverflow {
                     height: u64::from(u32::MAX) + 1,
                 },
-                &coin,
+                &other,
             ),
             (
                 NotJudgedCause::PreGenesisSpend {
                     height: 600_001,
                     genesis_height: 620_538,
                 },
-                &hosts,
+                &before_genesis,
             ),
-            (NotJudgedCause::TipHeightOverflow { tip: u32::MAX }, &hosts),
+            (NotJudgedCause::TipHeightOverflow { tip: u32::MAX }, &other),
             (
                 NotJudgedCause::ZeroActivationHeight(ActivationHeightsError::ZeroGenesis),
-                &hosts,
+                &other,
             ),
         ];
         for (cause, expected) in cases {
@@ -1475,14 +1586,16 @@ mod tests {
                     .unwrap();
                 let reason = reason_of(&word);
                 assert_eq!(reason, &expected(&cause), "{cause:?}");
-                let hosts_side = matches!(
-                    cause,
-                    NotJudgedCause::PreGenesisSpend { .. }
-                        | NotJudgedCause::TipHeightOverflow { .. }
-                        | NotJudgedCause::ZeroActivationHeight(_)
-                );
-                assert_eq!(reason.is_server_side(), hosts_side, "{cause:?}");
+                // Never the server's side, never a refusal of the payer: a
+                // budget's NOT JUDGED or the node's word's.
+                assert!(!reason.is_server_side(), "{cause:?}");
                 assert!(!reason.is_memory_decline());
+                let answer = reason.node_answer().expect("a spend's answer");
+                assert_eq!(answer.code, "ERR_NOT_JUDGED", "{cause:?}");
+                assert_eq!(
+                    (answer.txid.as_str(), answer.input),
+                    (txid.as_str(), Some(3))
+                );
             }
         }
     }

@@ -41,6 +41,7 @@
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_work_decline()` (`WorkNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 [`ERR_PAYMENT_WORK`]: NOT JUDGED at this host's work bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
+//! | `Unverifiable { reason }`, `reason.is_not_judged()` (`NotJudged`: a spend this check did not settle under the node's word; the cause in `reason.node_answer()`) | `Err(Unverifiable { reason })` | 422 [`ERR_NOT_JUDGED`]: no verdict on the payment; not judged here means ask the wallet's door (`internalizeAction` judges it whole) |
 //! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
 //! | `Unverifiable { reason }`, `SubjectNotDetermined` (no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
 //! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
@@ -235,6 +236,14 @@ pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
 /// (`WorkNotJudged`): not judged, 422, the host's own answer.
 pub const ERR_PAYMENT_WORK: &str = "ERR_PAYMENT_WORK";
 
+/// The code of a spend this check did not judge under the node's word
+/// ([`UnverifiableReason::NotJudged`], the wallet server's `ERR_NOT_JUDGED`
+/// with its cause, [`UnverifiableReason::node_answer`]): no verdict on the
+/// payment, 422. Not judged here means ask the wallet's door: a host hands
+/// the payment to the storage server's `internalizeAction`, which judges it
+/// whole, and does not refuse its buyer on this answer.
+pub const ERR_NOT_JUDGED: &str = "ERR_NOT_JUDGED";
+
 /// The most every verifying function of this adapter reads of a payment
 /// unless the host names another figure: 614,400 bytes (600 KiB) of the
 /// payment itself, measured on the decoded transaction (the BEEF or
@@ -366,6 +375,7 @@ impl PaymentVerifyError {
             }
             Self::Unverifiable { reason } if reason.is_work_decline() => (422, ERR_PAYMENT_WORK),
             Self::Unverifiable { reason } if reason.is_size_decline() => (413, ERR_PAYMENT_SIZE),
+            Self::Unverifiable { reason } if reason.is_not_judged() => (422, ERR_NOT_JUDGED),
             Self::Unverifiable {
                 reason: UnverifiableReason::SubjectNotLast { .. },
             } => (400, ERR_SUBJECT_NOT_LAST),
@@ -387,6 +397,15 @@ impl PaymentVerifyError {
     /// misconfiguration, the host's 500, not a transient condition.
     pub fn is_server_side(&self) -> bool {
         matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_server_side())
+    }
+
+    /// `true` for [`Unverifiable`](Self::Unverifiable) with
+    /// [`UnverifiableReason::NotJudged`]: this check did not judge a spend
+    /// under the node's word (its cause in
+    /// [`UnverifiableReason::node_answer`]). Answered 422 [`ERR_NOT_JUDGED`];
+    /// not judged here means ask the wallet's door.
+    pub fn is_not_judged(&self) -> bool {
+        matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_not_judged())
     }
 
     /// `true` for [`Unverifiable`](Self::Unverifiable) with
@@ -953,6 +972,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlHeaderService {
     base_url: String,
+    chain: bsv_middleware_core::ChainParams,
 }
 
 impl UrlHeaderService {
@@ -964,7 +984,17 @@ impl UrlHeaderService {
         let base = resolve_header_service(header_url)?;
         Ok(Self {
             base_url: base.to_string(),
+            chain: bsv_middleware_core::ChainParams::mainnet(),
         })
+    }
+
+    /// This service on another chain than mainnet: the parameters the
+    /// payment check judges a payment's scripts under
+    /// ([`HeaderService::chain_params`]).
+    #[must_use]
+    pub fn with_chain_params(mut self, chain: bsv_middleware_core::ChainParams) -> Self {
+        self.chain = chain;
+        self
     }
 
     /// The base URL SPV queries: trimmed, without trailing slashes.
@@ -974,6 +1004,10 @@ impl UrlHeaderService {
 }
 
 impl HeaderService for UrlHeaderService {
+    fn chain_params(&self) -> bsv_middleware_core::ChainParams {
+        self.chain.clone()
+    }
+
     async fn mining_tip(&self) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
         fetch_mining_tip(&self.base_url).await
     }
@@ -2941,5 +2975,54 @@ mod mining_call_tests {
         assert!(calls.values().all(|count| *count == 1));
         assert_eq!(calls["findChainTipHeaderHex"], 1);
         println!("mining context GETs: tip=1, network=1, distinct parent headers=10 (each once)");
+    }
+}
+
+#[cfg(test)]
+mod node_word_tests {
+    use super::*;
+
+    /// A spend the check did not settle under the node's word: 422
+    /// `ERR_NOT_JUDGED`, neither the server's side nor a refusal of the
+    /// payer's bytes; its cause on the wallet server's wire.
+    #[test]
+    fn a_spend_not_judged_here_is_422_and_names_its_cause() {
+        let reason = UnverifiableReason::NotJudged {
+            offset: 0,
+            txid: "ab".repeat(32),
+            input: Some(1),
+            cause: "coinEraUnsettled",
+            detail: "the coin's readings differ".into(),
+        };
+        let error = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: reason.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(error.response_class(), (422, ERR_NOT_JUDGED));
+        assert!(error.is_not_judged() && !error.is_server_side());
+        let answer = reason.node_answer().unwrap();
+        assert_eq!(
+            answer.data(),
+            serde_json::json!({
+                "code": "ERR_NOT_JUDGED", "cause": "coinEraUnsettled",
+                "txid": "ab".repeat(32), "input": 1,
+            })
+        );
+    }
+
+    /// The URL header service is mainnet's unless the host names another
+    /// chain.
+    #[test]
+    fn the_url_service_names_its_chain() {
+        let service = UrlHeaderService::resolve(Some("https://headers.example.com")).unwrap();
+        assert_eq!(
+            service.chain_params(),
+            bsv_middleware_core::ChainParams::mainnet()
+        );
+        let test = service.with_chain_params(bsv_middleware_core::ChainParams::testnet());
+        assert_eq!(
+            test.chain_params(),
+            bsv_middleware_core::ChainParams::testnet()
+        );
     }
 }

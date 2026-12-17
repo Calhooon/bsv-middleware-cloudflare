@@ -99,6 +99,11 @@ async fn smallest_limit(p: &Payment) -> u64 {
     hi
 }
 
+
+/// The height every proven parent here is proven at: after Chronicle, so
+/// each payment's spend is of the latest era with or without a tip, and no
+/// door asks the header service for one.
+const PROVEN_AT: u32 = 950_000;
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap()
 }
@@ -261,7 +266,7 @@ fn honest(k: usize, hops: usize) -> Payment {
         prev_outputs = outputs;
         unproven.push(raw);
     }
-    let beef = beef(&parent, &unproven, 800_000, &root);
+    let beef = beef(&parent, &unproven, PROVEN_AT, &root);
     let mut shown = root;
     shown.reverse();
     Payment {
@@ -272,15 +277,15 @@ fn honest(k: usize, hops: usize) -> Payment {
         beef,
         output_index: 0,
         required: REQUIRED,
-        roots: HashMap::from([(800_000, to_hex(&shown))]),
+        roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
     }
 }
 
-fn beef(parent: &[u8], unproven: &[Vec<u8>], height: u64, root: &[u8; 32]) -> Vec<u8> {
+fn beef(parent: &[u8], unproven: &[Vec<u8>], height: u32, root: &[u8; 32]) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u32_le(0xefbe_0002)
         .write_var_int(1)
-        .write_var_int(height)
+        .write_var_int(u64::from(height))
         .write_bytes(&[1, 1, 0, 2])
         .write_bytes(root)
         .write_var_int(1 + unproven.len() as u64)
@@ -359,7 +364,7 @@ fn hostile(n: usize) -> (Payment, u64) {
     let mut unlock = Script::new();
     unlock.write_bin(&sig);
     let raw = serialize(2, &inputs, &[unlock.to_binary()], &outputs, 0);
-    let beef = beef(&parent, &[raw], 800_000, &root);
+    let beef = beef(&parent, &[raw], PROVEN_AT, &root);
     let mut shown = root;
     shown.reverse();
     (
@@ -371,7 +376,7 @@ fn hostile(n: usize) -> (Payment, u64) {
             beef,
             output_index: 0,
             required: REQUIRED,
-            roots: HashMap::from([(800_000, to_hex(&shown))]),
+            roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
         },
         work,
     )
@@ -736,7 +741,7 @@ async fn mining_refusals_reach_the_correct_class() {
     let mut w = Writer::new();
     w.write_u32_le(0xefbe_0002).write_var_int(2);
     for r in [root, second_root] {
-        w.write_var_int(800_000)
+        w.write_var_int(u64::from(PROVEN_AT))
             .write_bytes(&[1, 1, 0, 2])
             .write_bytes(&r);
     }
@@ -805,15 +810,16 @@ fn duplicating(element: u32) -> Payment {
         sender,
         prefix,
         suffix,
-        beef: beef(&parent, &[raw], 800_000, &root),
+        beef: beef(&parent, &[raw], PROVEN_AT, &root),
         output_index: 0,
         required: REQUIRED,
-        roots: HashMap::from([(800_000, to_hex(&shown))]),
+        roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
     }
 }
 
-/// Peak `2 * 500_001 = 1_000_002` bytes: past the default by two.
-const OVER_THE_DEFAULT: u32 = 500_001;
+/// Peak `2 * (499_969 + 32) = 1_000_002` bytes on the node's count (each
+/// element's bytes and 32 bytes of its own): past the default by two.
+const OVER_THE_DEFAULT: u32 = 499_969;
 
 const HEADERS: Option<&str> = Some("https://headers.example.com");
 
@@ -1178,8 +1184,8 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door() {
-    // Peak 1,000,000 bytes: at the budget, not past it.
-    let p = duplicating(500_000);
+    // Peak 1,000,000 bytes on the node's count: at the budget, not past it.
+    let p = duplicating(499_968);
     let lookup = |height: u32| {
         let answer = p
             .roots
@@ -1217,7 +1223,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
     let attempted = match resource {
         "Stack" => {
             lock.write_opcode(0x00)
-                .write_number(500_001)
+                .write_number(499_969)
                 .write_opcode(0x80)
                 .write_opcode(0x76)
                 .write_opcode(0x6d);
@@ -1226,7 +1232,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
         "AltStack" => {
             for _ in 0..2 {
                 lock.write_opcode(0x00)
-                    .write_number(500_001)
+                    .write_number(499_969)
                     .write_opcode(0x80)
                     .write_opcode(0x6b);
             }
@@ -1237,7 +1243,8 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
                 .write_number(1_000_001)
                 .write_opcode(0x80)
                 .write_opcode(0x75);
-            1_000_001
+            // The node's count: the element's bytes and 32 of its own.
+            1_000_033
         }
         "false" => {
             lock.write_opcode(0x00);
@@ -1325,10 +1332,10 @@ fn declining(lock: Vec<u8>, ancestor: bool) -> (Payment, String) {
             sender,
             prefix,
             suffix,
-            beef: beef(&parent, &unproven, 800_000, &root),
+            beef: beef(&parent, &unproven, PROVEN_AT, &root),
             output_index: 0,
             required: REQUIRED,
-            roots: HashMap::from([(800_000, to_hex(&shown))]),
+            roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
         },
         to_hex(&t_shown),
     )
@@ -1341,7 +1348,10 @@ fn memory_declines() -> Vec<(String, Payment, String, u64)> {
         for ancestor in [false, true] {
             let (lock, attempted) = memory_lock(resource);
             let (p, txid) = declining(lock, ancestor);
-            cases.push((resource.to_string(), p, txid, attempted));
+            // The node's count is one budget over both stacks and every
+            // element: each decline is reported as the stack's.
+            let reported = "Stack";
+            cases.push((reported.to_string(), p, txid, attempted));
         }
     }
     cases
@@ -1396,7 +1406,7 @@ fn padded_with(lock: Vec<u8>, len: usize) -> Payment {
             }],
             0,
         );
-        (beef(&parent, &[raw], 800_000, &root), root)
+        (beef(&parent, &[raw], PROVEN_AT, &root), root)
     };
     let (first, _) = build(len / 2);
     let filler = len / 2 + len - first.len();
@@ -1416,7 +1426,7 @@ fn padded_with(lock: Vec<u8>, len: usize) -> Payment {
         beef: bytes,
         output_index: 0,
         required: REQUIRED,
-        roots: HashMap::from([(800_000, to_hex(&shown))]),
+        roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
     }
 }
 

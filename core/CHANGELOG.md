@@ -3,6 +3,39 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## 0.5.2 (adapter 0.8.3, unreleased)
+
+The exported payment check judges a payment's scripts under the node's word of the spend's era, and settles an
+unproven coin's era by the stack's interval rule. No public signature moves; the bsv-rs requirement is unchanged
+(0.9.5 has every call used).
+
+- `verify_brc29_payment` and its family give the library's verifier the chain's parameters, the tip and each proven
+  coin's height: the node's standard word, resolved per input by the library. A transaction the payment proves is not
+  run. The spend's height is the greater of the tip plus one and the highest proven height plus one; with no tip, the
+  latest activation the parameters know.
+- `HeaderService::chain_params`, a provided method: mainnet unless a host on another chain says otherwise. A host's
+  code is unchanged.
+- An unproven coin's era is an interval, `coin_era` (public, the stack's rule): from the floor its proven ancestry
+  gives to the spend. Once every root is checked, each other era it touches is read by the library's one-input door:
+  all pass, taken; all fail, refused; they differ, not judged (`coinEraUnsettled`); one before Genesis, not judged
+  (`beforeGenesis`). A transaction's readings stop at its first input not taken.
+- `UnverifiableReason::NotJudged { offset, txid, input, cause, detail }` and `is_not_judged()`. Not judged here means
+  ask the wallet's door: hand the payment to the storage server's `internalizeAction`; it is not a refusal of the
+  buyer. `UnverifiableReason` is non-exhaustive: a host's match keeps its catch-all arm.
+- `UnverifiableReason::node_answer()` gives `NodeAnswer { code, cause, txid, input }` in the wallet server's words:
+  `ERR_SPEND_REFUSED`, `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, `ERR_NOT_JUDGED` with `beforeGenesis`,
+  `coinEraUnsettled`, `memoryBudget`, `workBudget`, `needsTip` or `other`; `NodeAnswer::data()` is the server's `data`.
+- What a host meets: a spend the node's standard word refuses is `SpendRefused` and one it takes is taken, in the
+  fork id, a failed signature check, the upgradable NOPs, and the Chronicle opcodes and hash type by the coin's era.
+  A coin before Genesis is `NotJudged` (`beforeGenesis`). The library's not-judged causes other than a work budget
+  are `NotJudged`.
+- The per-stack memory budget is counted as the node counts: each element's bytes and 32 of its own, one budget over
+  the main and the alt stack, a decline naming `Stack`. Arithmetic is held to the standard number length.
+- The tip is asked once per payment, where it can move the spend's era (every proof below the latest activation, the
+  output paying) or where a lock time or a coinbase's depth needs it.
+- With no header source the check is unchanged: `NoHeaderService` before the bytes are read, nothing judged.
+  `verify_brc29_payment_structural_only` runs no script, as before.
+
 ## 0.5.1 (adapter 0.8.2, unreleased)
 
 - A release frees only the attempt that took the claim. `PaymentPrefixStore` gains two provided methods:

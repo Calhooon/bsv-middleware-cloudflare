@@ -521,14 +521,19 @@ pub fn row_payment(row: &serde_json::Value) -> Option<(Built, Option<u32>)> {
     Some((build(&shape, coin, &Spend::plain(&lock)), tip))
 }
 
-/// The check's answer in this test's words.
+/// The check's answer in this test's words: the typed answer's code, and
+/// a NOT JUDGED's cause.
 pub fn class(answer: &Result<VerifiedPayment, PaymentVerdict>) -> String {
-    use bsv_middleware_core::UnverifiableReason as R;
     match answer {
         Ok(_) => "taken".into(),
-        Err(PaymentVerdict::Unverifiable {
-            reason: R::SpendRefused { .. },
-        }) => "refused".into(),
+        Err(PaymentVerdict::Unverifiable { reason }) => match reason.node_answer() {
+            Some(a) if a.code == "ERR_SPEND_REFUSED" => "refused".into(),
+            Some(a) if a.code == "ERR_NOT_JUDGED" => {
+                format!("not judged ({})", a.cause.unwrap_or("?"))
+            }
+            Some(a) => a.code.to_string(),
+            None => format!("{reason:?}"),
+        },
         Err(other) => format!("{other:?}"),
     }
 }

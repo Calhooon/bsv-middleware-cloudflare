@@ -284,6 +284,32 @@ pub enum UnverifiableReason {
         /// (`LastEntryUndetermined`, e.g. `RepeatedLastEntry`).
         reason: String,
     },
+    /// NOT JUDGED HERE: this check did not settle a spend of an input of an
+    /// unproven transaction in the payment's BEEF under the node's word of
+    /// the spend's era; `cause` says why, in the wallet server's word
+    /// ([`crate::node_word`]): `beforeGenesis` (the coin, the spend, or the
+    /// interval the coin's era can lie in, reaches before Genesis),
+    /// `coinEraUnsettled` (the coin's creator is not proven, and its
+    /// readings across the eras its height can lie in differ), `memoryBudget`,
+    /// `workBudget`, `needsTip` or `other`. No verdict on the payment: a host
+    /// does not refuse its buyer on it; it asks the wallet's door (the
+    /// storage server's `internalizeAction`, which judges the payment
+    /// whole). Never served, never server-side;
+    /// [`is_not_judged`](Self::is_not_judged) names it, and
+    /// [`node_answer`](Self::node_answer) carries its wire.
+    NotJudged {
+        /// The offset of the input in the payment's bytes, where the reader
+        /// named one; 0 where the settlement after the reading names it.
+        offset: u64,
+        /// The spending transaction (display hex).
+        txid: String,
+        /// The input.
+        input: Option<u32>,
+        /// The cause's word on the wire.
+        cause: &'static str,
+        /// The cause in words.
+        detail: String,
+    },
 }
 
 impl UnverifiableReason {
@@ -321,7 +347,70 @@ impl UnverifiableReason {
     pub fn is_size_decline(&self) -> bool {
         matches!(self, Self::SizeNotJudged { .. })
     }
+
+    /// `true` for [`NotJudged`](Self::NotJudged) alone: this check did not
+    /// settle a spend under the node's word. No verdict on the payment: a
+    /// host asks the wallet's door, and does not refuse its buyer on it.
+    pub fn is_not_judged(&self) -> bool {
+        matches!(self, Self::NotJudged { .. })
+    }
+
+    /// The spend's answer in the wallet server's words, where this reason is
+    /// one: `ERR_SPEND_REFUSED` for a spend the node's word refuses,
+    /// `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, or `ERR_NOT_JUDGED` with
+    /// its cause (this host's memory or work bound, a check only a tip
+    /// settles with no tip, an era not settled), each with the transaction
+    /// and the input; `None` for every reason that is not a spend's.
+    pub fn node_answer(&self) -> Option<crate::node_word::NodeAnswer> {
+        use crate::node_word as w;
+        let answer = |code, cause, txid: &String, input: &Option<u32>| {
+            Some(w::NodeAnswer {
+                code,
+                cause,
+                txid: txid.clone(),
+                input: *input,
+            })
+        };
+        match self {
+            Self::SpendRefused {
+                txid, input, why, ..
+            } => {
+                let (code, cause) = if why.starts_with("NonFinal") {
+                    (w::NOT_FINAL_CODE, None)
+                } else if why.starts_with("PrematureCoinbase") {
+                    (w::IMMATURE_COINBASE_CODE, None)
+                } else if why.starts_with(WORK_DECLINE) {
+                    (w::NOT_JUDGED_CODE, Some(w::WORK_BUDGET))
+                } else {
+                    (w::SPEND_REFUSED_CODE, None)
+                };
+                answer(code, cause, txid, input)
+            }
+            Self::MemoryNotJudged { txid, input, .. } => {
+                answer(w::NOT_JUDGED_CODE, Some(w::MEMORY_BUDGET), txid, input)
+            }
+            Self::WorkNotJudged { txid, input, .. } => {
+                answer(w::NOT_JUDGED_CODE, Some(w::WORK_BUDGET), txid, input)
+            }
+            Self::MiningContextUnavailable {
+                txid, input, check, ..
+            } => {
+                let cause = match check.as_str() {
+                    "Finality" | "CoinbaseMaturity" => w::NEEDS_TIP,
+                    _ => w::OTHER,
+                };
+                answer(w::NOT_JUDGED_CODE, Some(cause), txid, input)
+            }
+            Self::NotJudged {
+                txid, input, cause, ..
+            } => answer(w::NOT_JUDGED_CODE, Some(cause), txid, input),
+            _ => None,
+        }
+    }
 }
+
+/// How a spend refusal under a work resource bound begins its `why`.
+pub(crate) const WORK_DECLINE: &str = "script declined under a work resource bound";
 
 impl fmt::Display for UnverifiableReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -400,6 +489,23 @@ impl fmt::Display for UnverifiableReason {
                 write!(
                     f,
                     " Write each transaction once with the payment last, or name the payment with an Atomic prefix."
+                )
+            }
+            Self::NotJudged {
+                txid,
+                input,
+                cause,
+                detail,
+                ..
+            } => {
+                write!(f, "Not judged here ({cause}): ")?;
+                match input {
+                    Some(input) => write!(f, "input {input} of transaction {txid}")?,
+                    None => write!(f, "transaction {txid}")?,
+                }
+                write!(
+                    f,
+                    ": {detail}. No verdict on the payment: the wallet's door judges it."
                 )
             }
             Self::MalformedTransaction(e) => write!(f, "payment transaction unreadable: {e}"),

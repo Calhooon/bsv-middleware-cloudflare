@@ -78,7 +78,9 @@ pub mod auth;
 pub mod body_bound;
 pub mod brc104;
 pub mod brc29;
+pub mod coin_era;
 pub mod header_service;
+pub mod node_word;
 pub mod payment_verify;
 #[cfg(feature = "refund")]
 pub mod refund;
@@ -100,7 +102,10 @@ pub use brc29::{
     expected_locking_script, payment_subject_txid, verify_payment_output, BRC29_PROTOCOL_ID,
     PAYMENT_PARSE_OVERHEAD_MULTIPLE,
 };
-pub use header_service::{ChainTip, HeaderService, LookupFn, MerkleRoot, NoService, ServiceError};
+pub use header_service::{
+    ChainParams, ChainTip, HeaderService, LookupFn, MerkleRoot, NoService, ServiceError,
+};
+pub use node_word::NodeAnswer;
 pub use payment_verify::{
     verify_brc29_payment, verify_brc29_payment_stream, verify_brc29_payment_stream_with_limits,
     verify_brc29_payment_stream_with_memory_limit, verify_brc29_payment_structural_only,
