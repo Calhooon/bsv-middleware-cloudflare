@@ -3,7 +3,7 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Core 0.5.2 and adapter 0.8.3 (unreleased)
+## Core 0.5.2 and adapter 0.8.3 - 2026-12-17
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era and settles an
 unproven coin's era (core 0.5.2, its changelog). No public signature moves; the bsv-rs requirement is unchanged. The
@@ -36,19 +36,23 @@ adapter's own paying route, `process_payment_with_storage*`, is unchanged.
   (`core::verify_brc29_script_payment_stream_with_limits`), and the library's typed refusal travels beside the word
   (`PaymentRefusal`, `ReaderRefusal`, `TipAnswer`, re-exported beside `PaymentVerdict`). The adapter's own doors
   answer as before. The core names `getrandom` 0.4, as bsv-rs does; the adapter's own line is unchanged.
+- The core's payment cases, the stack's coin-era rows and the check's properties are one kit a host runs through its
+  own door (`core::conformance::payment`, feature `conformance`).
 - Correction to 0.8.2's line on the typed storage error. `Answered` is the storage server's verified word for this
-  call; whether a refusal is final is the meaning of its code at the server. For the wallet storage server's codes
-  (`bsv-wallet-infra-cloudflare` v0.8.4), from `internalizeAction`:
+  call. A host ends a payment's record only on a credit; a refusal's code chooses what the host tells its buyer, never
+  the record's end. For the wallet storage server's codes (`bsv-wallet-infra-cloudflare` v0.8.4), from
+  `internalizeAction`:
 
   | `data.code` | stored | a host |
   |---|---|---|
-  | `ERR_SPEND_REFUSED` | nothing | where the server's tip is not behind an activation, the transaction cannot be mined: a new payment is right |
+  | `ERR_SPEND_REFUSED` | nothing | the server judged the transaction under the network's relay rules, which refuse it as presented: ask for a new payment, and keep this payment's record (its txid) |
   | `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, `ERR_NOT_JUDGED` | nothing | the transaction may yet be mined, and a payer whose wallet broadcast it may already have paid the receiver's key: present THE SAME payment again, never ask for a new one |
-  | `ERR_TX_REFUSED`, and an internal error (`-32603`) | answered after the payment was stored | the payment may still be credited later: handle it as `NoAnswer` |
+  | `ERR_TX_REFUSED` | the payment, before the answer | it may still be credited later: handle it as `NoAnswer` |
+  | an internal error (`-32603`) | the payment may have been stored before the answer | handle it as `NoAnswer` |
 
   A code not in this table is handled as `NoAnswer` until its meaning at the server is read.
 
-## Adapter 0.8.2 (unreleased)
+## Adapter 0.8.2 - 2026-12-17
 
 A storage call's failure can be read typed, from a reply verified as the storage server's, and a claim's release is
 bound to the attempt that took it. No public signature, type, variant or field of 0.8.1 moves; the core is 0.5.1; the
