@@ -27,9 +27,11 @@
 //! payment within the figure is read ONCE through the streaming reader of
 //! bsv-rs 0.5 (0.5.0 at least) (`transaction::verify_stream`), the scripts
 //! run: every unproven transaction's inputs are executed against the parent
-//! outputs the BEEF carries, and an Atomic subject is held to its rule. A
-//! refusal of the bytes names the offset and the reader's kind. This crate
-//! carries no count bound.
+//! outputs the BEEF carries, and an Atomic subject is held to its rule; it is
+//! read whole once more by the library's in-memory reader under the
+//! proportional parse budget (at most 96 times its bytes) for the settlement
+//! of each unproven coin's era. A refusal of the bytes names the offset and
+//! the reader's kind. This crate carries no count bound.
 //!
 //! ## What the words map to (0.5.0)
 //!
@@ -185,6 +187,13 @@
 //! | service unreachable, HTTP error, unparseable answer, height not indexed | `Err(Unverifiable { reason: HeaderLookupFailed { height, .. } })`, warning logged (fail-closed; 503-class, the quote kept) |
 //! | the header at that height carries a different root | `Err(RootMismatch)` (fail-closed) |
 //! | the header carries the proof's root | `Ok(satoshis)` |
+//!
+//! **Mainnet unless told.** Every function here that takes a `header_url`
+//! builds a [`UrlHeaderService`] on mainnet's parameters, and the lookup
+//! closure's door judges under mainnet's activation heights with no tip: a
+//! host on another chain passes `UrlHeaderService::resolve(..)?.with_chain_params(..)`,
+//! or its own [`HeaderService`] naming its chain, to
+//! [`verify_brc29_payment_verdict`] or the core's doors.
 //!
 //! The configuration gate (`resolve_header_service`) is a pure function,
 //! pinned by table tests; the per-root decision is the core's
@@ -494,6 +503,33 @@ impl PaymentVerifyError {
             return None;
         };
         size_decline_json(reason)
+    }
+
+    /// The JSON body of an answer that carries the wallet server's wire
+    /// ([`UnverifiableReason::node_answer`]; `None` for every other error):
+    /// `status`, `code` (this answer's code, [`response_class`](Self::response_class)),
+    /// `description` (the reason's text) and `data`, the storage server's
+    /// `data` member for member: `code` (`ERR_SPEND_REFUSED`,
+    /// `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE` or `ERR_NOT_JUDGED`),
+    /// `cause` (NOT JUDGED alone), `txid`, `input`, and `lockTime` or
+    /// `coinbaseHeight` where they apply. A host that builds its own body
+    /// answers this one with the status [`response_class`](Self::response_class)
+    /// names:
+    ///
+    /// ```rust,ignore
+    /// e if e.node_answer_body().is_some() => (e.response_class().0, e.node_answer_body().unwrap()),
+    /// ```
+    pub fn node_answer_body(&self) -> Option<serde_json::Value> {
+        let PaymentVerifyError::Unverifiable { reason } = self else {
+            return None;
+        };
+        let answer = reason.node_answer()?;
+        Some(serde_json::json!({
+            "status": "error",
+            "code": self.response_class().1,
+            "description": reason.to_string(),
+            "data": answer.data(),
+        }))
     }
 
     /// The JSON body of the 400 [`ERR_SUBJECT_NOT_LAST`] answer, for
@@ -922,6 +958,21 @@ async fn fetch_mining_tip(
     mining_tip_from(|route| async move { fetch_chaintracks(base, &route).await }).await
 }
 
+async fn fetch_tip_height(base: &str) -> Result<Option<u32>, ServiceError> {
+    tip_height_from(|route| async move { fetch_chaintracks(base, &route).await }).await
+}
+
+/// The tip's height alone: one request, the tip's header.
+async fn tip_height_from<F, Fut>(fetch: F) -> Result<Option<u32>, ServiceError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, ServiceError>>,
+{
+    Ok(Some(
+        mining_header(fetch("findChainTipHeaderHex".into()).await?)?.height,
+    ))
+}
+
 async fn mining_tip_from<F, Fut>(
     fetch: F,
 ) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError>
@@ -1010,6 +1061,12 @@ impl HeaderService for UrlHeaderService {
 
     async fn mining_tip(&self) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
         fetch_mining_tip(&self.base_url).await
+    }
+
+    /// One request, `GET {base}/findChainTipHeaderHex`: the tip's height
+    /// alone, without the median time's further headers.
+    async fn tip_height(&self) -> Result<Option<u32>, ServiceError> {
+        fetch_tip_height(&self.base_url).await
     }
 
     async fn merkle_root(
@@ -1135,6 +1192,10 @@ pub async fn verify_brc29_payment_verdict<H: HeaderService + ?Sized>(
 /// [`verify_brc29_payment_structural_only`] instead. For a service binding,
 /// a cached header store, or a conformance runner
 /// (`conformance/brc29-payment-vectors.json`) that answers from a fixture.
+/// The closure names no chain and no tip: the payment is judged under
+/// mainnet's activation heights, each spend at the latest activation they
+/// know; a host on another chain implements [`HeaderService`] naming its
+/// chain and calls [`verify_brc29_payment_verdict`].
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_with_header_lookup<F, Fut>(
     server_key: &str,
@@ -2035,9 +2096,9 @@ mod tests {
         assert!(asked.is_empty());
     }
 
-    /// The scripts run (0.5.0): a payment spending a proven parent locked to
-    /// a key, with no signature, is `SpendRefused`; the lookup is not asked.
-    /// 0.4.x checked the structure alone and served it.
+    /// The scripts run: a payment spending a proven parent locked to a key,
+    /// with no signature, is `SpendRefused`, answered once the proof's root,
+    /// whose height the script's era rests on, is checked.
     #[tokio::test]
     async fn test_unsigned_spend_is_refused_by_the_reader() {
         let parent = spending(&rootless(&[(1, vec![0x52])]), &[(1000, p2pkh(&[7u8; 20]))]);
@@ -2053,7 +2114,7 @@ mod tests {
             "{err}"
         );
         assert!(!err.is_server_side());
-        assert!(asked.is_empty());
+        assert_eq!(asked, vec![PROOF_HEIGHT]);
 
         // Spendable (the parent is OP_TRUE): verified, one lookup.
         let parent = spending(&rootless(&[(1, vec![0x52])]), &[(1000, OP_TRUE.to_vec())]);
@@ -2975,6 +3036,61 @@ mod mining_call_tests {
         assert!(calls.values().all(|count| *count == 1));
         assert_eq!(calls["findChainTipHeaderHex"], 1);
         println!("mining context GETs: tip=1, network=1, distinct parent headers=10 (each once)");
+    }
+
+    /// The body of an answer in the wallet server's words: the answer's own
+    /// code and the server's `data`, its members those of the server.
+    #[test]
+    fn a_node_answer_body_carries_the_code_and_the_cause() {
+        let not_judged = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::NotJudged {
+                offset: 0,
+                txid: "ab".repeat(32),
+                input: Some(1),
+                cause: "coinEraUnsettled",
+                detail: "the readings differ".into(),
+            },
+        })
+        .unwrap_err();
+        let body = not_judged.node_answer_body().unwrap();
+        assert_eq!(body["code"], "ERR_NOT_JUDGED");
+        assert_eq!(
+            body["data"],
+            serde_json::json!({"code": "ERR_NOT_JUDGED", "cause": "coinEraUnsettled",
+                "txid": "ab".repeat(32), "input": 1})
+        );
+        let not_final = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::SpendRefused {
+                offset: 0,
+                txid: "cd".repeat(32),
+                input: None,
+                why: "NonFinal { lock_time: 800051 }".into(),
+            },
+        })
+        .unwrap_err();
+        let body = not_final.node_answer_body().unwrap();
+        assert_eq!(body["code"], "ERR_PAYMENT_INVALID");
+        assert_eq!(body["data"]["code"], "ERR_NOT_FINAL");
+        assert_eq!(body["data"]["lockTime"], 800_051);
+        assert_eq!(PaymentVerifyError::NoHeaderService.node_answer_body(), None);
+    }
+
+    /// Where only the spend's era is in question the check asks the tip's
+    /// height alone: one request, the tip's header.
+    #[tokio::test]
+    async fn the_tips_height_alone_is_one_request() {
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let height = tip_height_from(|route| {
+            calls.borrow_mut().push(route.clone());
+            async move {
+                Ok(serde_json::json!({"height": 967_896, "time": 1_765_000_000,
+                    "hash": "aa".repeat(32), "previousHash": "bb".repeat(32)}))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(height, Some(967_896));
+        assert_eq!(*calls.borrow(), vec!["findChainTipHeaderHex".to_string()]);
     }
 }
 

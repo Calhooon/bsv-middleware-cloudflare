@@ -16,7 +16,12 @@
 //! the figure. A payment within it is read ONCE through the streaming reader
 //! of bsv-rs 0.5 (0.5.0 at least) ([`bsv_sdk::transaction::verify_stream`]):
 //! the reader holds one element of the BEEF and its index; a tap beside it
-//! notes the subject's output as the bytes pass. A refusal of the bytes
+//! notes the subject's output as the bytes pass. Beside that pass the
+//! payment is read whole once by the library's in-memory reader, under the
+//! proportional parse budget the output check reads it under (at most
+//! [`PAYMENT_PARSE_OVERHEAD_MULTIPLE`](crate::PAYMENT_PARSE_OVERHEAD_MULTIPLE)
+//! times its bytes): its subject, its proofs' heights and the settlement of
+//! each unproven coin's era ([`crate::node_word`]). A refusal of the bytes
 //! names the offset and one of the reader's twenty-four kinds
 //! ([`UnverifiableReason::InvalidBeef`]), none of which is a count. The
 //! caller may set a local work bound per input. Every script run
@@ -91,7 +96,13 @@
 //! The roots are asked AFTER the output is judged (no header is asked for a
 //! payment the output already refuses), so the reader runs with every root
 //! granted (`RootsAskedAfter`) and step 4 is where a root is held to a
-//! header: nothing is `Verified` with a root unchecked.
+//! header: nothing is `Verified` with a root unchecked. A refusal or a NOT
+//! JUDGED of a spend can rest on a proof's height (the coin's era, a
+//! coinbase's depth, the spend above the highest proof), so before one is
+//! answered every proof's root is held to a header the same way: a root the
+//! headers do not carry is [`RootMismatch`](PaymentVerdict::RootMismatch)
+//! (or [`HeaderLookupFailed`](UnverifiableReason::HeaderLookupFailed) where
+//! they cannot answer), never an answer on that height.
 //!
 //! [`verify_brc29_payment_structural_only`] is the named opt-out: the
 //! reader's structure alone (no script is run), the output, the proof's
@@ -533,15 +544,18 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
         Err(reason) => return Ok(Err(PaymentVerdict::Unverifiable { reason })),
     };
 
-    // The bundle as the library's own reader holds it, whole: the heights
-    // its proofs give, and whether only a tip settles something, read before
-    // the verifier runs, so that the spend has one height for the whole
+    // The bundle as the library's own reader holds it, whole: its subject
+    // (the library's, the one the verifier judges), the heights its proofs
+    // give, and whether only a tip settles something, read before the
+    // verifier runs, so that the spend has one height for the whole
     // judgment. The tip is asked where it can move the spend's era or where
     // only a tip settles a check; it is never below a height the payment's
-    // proofs give.
+    // proofs give. No answer rests on one of those heights before its root
+    // is checked (below).
     let chain = service.chain_params();
     let bundle = Bundle::read(tx_bytes);
-    let highest = bundle.as_ref().and_then(Bundle::highest);
+    let held = bundle.as_ref().ok();
+    let highest = held.and_then(Bundle::highest);
     let latest = chain.genesis_height.max(chain.chronicle_height);
     // No header is asked for the era of a payment whose output already
     // fails: the subject's output is read from the bundle first.
@@ -558,14 +572,29 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
                 .is_ok()
             })
     };
-    let tip = match &bundle {
-        Some(b)
-            if b.needs_tip()
-                || (b.has_unproven()
-                    && highest.is_none_or(|h| h.saturating_add(1) < latest)
-                    && pays(b)) =>
-        {
+    let tip = match held {
+        // A lock time or a coinbase's depth: the tip and its median time.
+        Some(b) if b.needs_tip() => {
             no_older_than(service.mining_tip().await.unwrap_or(None), highest)
+        }
+        // Only the spend's era: the tip's height alone decides it. No lock
+        // time is in force and no proven coinbase is spent here (the bundle
+        // says so, by the tap's own rule), so the reader never reads a
+        // median time; it is set to 0, under which a time lock would read as
+        // not yet final: a refusal, never a taking.
+        Some(b)
+            if b.has_unproven()
+                && highest.is_none_or(|h| h.saturating_add(1) < latest)
+                && pays(b) =>
+        {
+            no_older_than(
+                service
+                    .tip_height()
+                    .await
+                    .unwrap_or(None)
+                    .map(|height| ChainTip::new(height, 0)),
+                highest,
+            )
         }
         _ => None,
     };
@@ -593,12 +622,92 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
                 tap: &mut tap,
                 service,
                 context: &context,
-                tip_read: bundle.is_some(),
+                tip_read: held.is_some(),
             },
             &context,
         )
         .await
         .map_err(|e| PaymentFault::Source(e.to_string()))?;
+    // A refusal or a NOT JUDGED can rest on a proof's height (a coin's era,
+    // a coinbase's depth, the spend lifted to the highest proof): every
+    // proof's root is held to the host's headers before it is answered, and
+    // a root they do not carry is answered as the check answers it for a
+    // payment it would take (`RootMismatch`, or `HeaderLookupFailed`).
+    // The answers that rest on a height: a script read in a coin's era, a
+    // lock time or a P2SH output judged at the spend's height, a coinbase's
+    // depth, a coin or a spend placed before Genesis. A value or a structure
+    // refused, and a run past the host's own work or memory bound (not
+    // judged, no verdict), rest on none.
+    let rests_on_heights = match &verdict {
+        Verdict::SpendRefused {
+            offset,
+            txid,
+            input,
+            why:
+                SpendRefusal::Script(_)
+                | SpendRefusal::NonFinal { .. }
+                | SpendRefusal::PrematureCoinbase { .. }
+                | SpendRefusal::P2shOutput { .. }
+                | SpendRefusal::NotJudged { .. },
+        } if !matches!(
+            &verdict,
+            Verdict::SpendRefused {
+                why: SpendRefusal::NotJudged {
+                    cause: bsv_sdk::script::NotJudgedCause::WorkBudgetExceeded { .. }
+                        | bsv_sdk::script::NotJudgedCause::TransactionWorkBudgetExceeded { .. },
+                    ..
+                },
+                ..
+            }
+        ) =>
+        {
+            Some((*offset, *txid, *input))
+        }
+        Verdict::NotJudged {
+            offset,
+            txid,
+            input,
+            cause,
+        } if !matches!(
+            cause,
+            bsv_sdk::script::NotJudgedCause::WorkBudgetExceeded { .. }
+                | bsv_sdk::script::NotJudgedCause::TransactionWorkBudgetExceeded { .. }
+        ) =>
+        {
+            Some((*offset, *txid, Some(*input)))
+        }
+        _ => None,
+    };
+    if let Some((offset, txid, input)) = rests_on_heights {
+        let roots = match held.map(Bundle::roots) {
+            Some(Some(roots)) => roots,
+            unread => {
+                return Ok(Err(PaymentVerdict::Unverifiable {
+                    reason: UnverifiableReason::NotJudged {
+                        offset,
+                        txid: display_hex(&txid),
+                        input,
+                        cause: bundle.as_ref().err().copied().unwrap_or(node_word::OTHER),
+                        detail: match unread {
+                            None => "the payment's bundle is not read whole".into(),
+                            Some(_) => "a proof's root does not compute".into(),
+                        },
+                    },
+                }))
+            }
+        };
+        match check_roots(roots, service).await {
+            RootsOutcome::AllMatched => {}
+            RootsOutcome::Mismatch { height, root } => {
+                return Ok(Err(PaymentVerdict::RootMismatch { height, root }))
+            }
+            RootsOutcome::Unanswered { height, reason } => {
+                return Ok(Err(PaymentVerdict::Unverifiable {
+                    reason: UnverifiableReason::HeaderLookupFailed { height, reason },
+                }))
+            }
+        }
+    }
     // A script the verifier refused under the one era it read: refused only
     // where every era the coin's height can lie in refuses it.
     if let Verdict::SpendRefused {
@@ -609,7 +718,7 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
     } = &verdict
     {
         if let Some(node_word::Settled::NotJudged { cause, detail }) =
-            node_word::settle_refused(&judgment, bundle.as_ref(), *txid, *input)
+            node_word::settle_refused(&judgment, held, *txid, *input)
         {
             return Ok(Err(PaymentVerdict::Unverifiable {
                 reason: UnverifiableReason::NotJudged {
@@ -635,7 +744,19 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
     // 4. Each distinct root, lowest height first, held to a header; then,
     //    every height checked, each unproven coin's era settled.
     Ok(match check_roots(&roots, service).await {
-        RootsOutcome::AllMatched => match node_word::settle(&judgment, bundle.as_ref(), &txid) {
+        RootsOutcome::AllMatched => match match &bundle {
+            Err(cause) => Some(node_word::Stop::not_judged(
+                &txid,
+                cause,
+                "the payment's bundle is not read whole",
+            )),
+            Ok(b) if !b.heights_within(&roots) => Some(node_word::Stop::not_judged(
+                &txid,
+                node_word::OTHER,
+                "a height the bundle gives is not among the roots checked",
+            )),
+            Ok(b) => node_word::settle(&judgment, Some(b), &txid),
+        } {
             None => Ok(VerifiedPayment { satoshis, txid }),
             Some(stop) => Err(PaymentVerdict::Unverifiable {
                 reason: match stop.settled {
@@ -1494,10 +1615,11 @@ mod tests {
     }
 
     /// Each of bsv-rs's seven causes of an input not judged, read by type:
-    /// a work bound is the host's `WorkNotJudged`; a coin of the payer's (its
-    /// era, its height) is the payer's 400 naming the cause; a tip or chain
-    /// figure of the host's is the host's mining context, server-side. The same whether the reader
-    /// answers `Verdict::NotJudged` or a `SpendRefusal::NotJudged`.
+    /// a work bound is the host's `WorkNotJudged`; every other cause (a coin
+    /// or a spend before Genesis, a height past its type, an activation of
+    /// zero) is `NotJudged` with its wire cause, never server-side. The same
+    /// whether the reader answers `Verdict::NotJudged` or a
+    /// `SpendRefusal::NotJudged`.
     #[test]
     fn every_cause_of_an_input_not_judged_names_itself_and_its_cause() {
         use bsv_sdk::block::ActivationHeightsError;
@@ -1735,10 +1857,10 @@ mod tests {
     /// transaction's inputs ARE executed against the parent outputs the
     /// BEEF carries. The parent is proven and locked to a key; the subject
     /// pays us correctly but offers no signature: `SpendRefused` naming the
-    /// subject and its input, and no header is asked. 0.1.0 checked the
-    /// structure alone (`Beef::verify_valid`) and answered `Verified` here.
+    /// subject and its input, answered once the proof's root is checked (the
+    /// script was read in the era the proof's height gives).
     #[tokio::test]
-    async fn an_unsigned_spend_of_a_proven_parent_is_spend_refused_and_asks_no_header() {
+    async fn an_unsigned_spend_of_a_proven_parent_is_spend_refused_once_its_root_is_checked() {
         let parent = proven_parent(p2pkh(&[7u8; 20]), 1000);
         let subject = spending(&parent, &[(1000, our_script_bytes())]);
         let (beef, root) = beef_of(&[&parent, &subject], true);
@@ -1755,9 +1877,10 @@ mod tests {
             }
             other => panic!("expected SpendRefused, got {other:?}"),
         }
-        assert!(
-            headers.asked().is_empty(),
-            "no header asked for a refused spend"
+        assert_eq!(
+            headers.asked(),
+            vec![PROOF_HEIGHT],
+            "the root a refusal's era rests on is asked first"
         );
         let shown = verdict.to_string();
         assert!(
@@ -3154,15 +3277,15 @@ mod tests {
         let creator = spending(&parent, &[(1000, OLDER_ONLY.to_vec())]);
         let subject = spending(&creator, &[(1000, our_script_bytes())]);
         let (bytes, root) = beef_written(&[&parent, &creator, &subject], 0);
-        let forged = EraStub::new(&"00".repeat(32), Some(967_896));
+        let uncarried = EraStub::new(&"00".repeat(32), Some(967_896));
         assert_eq!(
-            full_with(&bytes, &forged).await,
+            full_with(&bytes, &uncarried).await,
             PaymentVerdict::RootMismatch {
                 height: PROOF_HEIGHT,
                 root: root.clone()
             }
         );
-        assert_eq!(*forged.roots_asked.borrow(), vec![PROOF_HEIGHT]);
+        assert_eq!(*uncarried.roots_asked.borrow(), vec![PROOF_HEIGHT]);
         // The same payment with its root the header's: the era is settled on
         // the checked height.
         let honest = EraStub::new(&root, Some(967_896));
@@ -3175,5 +3298,80 @@ mod tests {
             "{answer:?}"
         );
         assert_eq!(*honest.roots_asked.borrow(), vec![PROOF_HEIGHT]);
+    }
+
+    /// A header service that answers the tip's height alone and counts the
+    /// requests of each kind.
+    struct HeightStub {
+        root: String,
+        heights_asked: std::cell::Cell<u32>,
+        tips_asked: std::cell::Cell<u32>,
+    }
+    impl HeaderService for HeightStub {
+        async fn mining_tip(&self) -> Result<Option<ChainTip>, ServiceError> {
+            self.tips_asked.set(self.tips_asked.get() + 1);
+            Ok(Some(ChainTip::new(967_896, 1_765_000_000)))
+        }
+        async fn tip_height(&self) -> Result<Option<u32>, ServiceError> {
+            self.heights_asked.set(self.heights_asked.get() + 1);
+            Ok(Some(967_896))
+        }
+        async fn merkle_root(&self, _height: u32) -> Result<Option<MerkleRoot>, ServiceError> {
+            Ok(Some(MerkleRoot::new(&self.root)))
+        }
+    }
+
+    /// Where only the spend's era is in question (an unproven payment over a
+    /// proof below the latest activation, no lock time, no coinbase), the
+    /// check asks the tip's height alone; a lock time asks the tip whole.
+    #[tokio::test]
+    async fn the_era_alone_asks_the_tips_height_and_a_lock_time_the_tip() {
+        let parent = proven_parent(OP_TRUE.to_vec(), 1000);
+        let subject = spending(&parent, &[(1000, our_script_bytes())]);
+        let (bytes, root) = beef_written(&[&parent, &subject], 0);
+        let stub = HeightStub {
+            root: root.clone(),
+            heights_asked: std::cell::Cell::new(0),
+            tips_asked: std::cell::Cell::new(0),
+        };
+        let answer = verify_brc29_payment(
+            SERVER_KEY,
+            &sender_identity(),
+            "prefix",
+            "suffix",
+            &bytes,
+            0,
+            1000,
+            Some(&stub),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, PaymentVerdict::Verified { satoshis: 1000 });
+        assert_eq!((stub.heights_asked.get(), stub.tips_asked.get()), (1, 0));
+        let mut timed = spending(&parent, &[(1000, our_script_bytes())]);
+        timed.set_lock_time(800_000);
+        timed.inputs_mut()[0].sequence = 0;
+        let (bytes, _) = beef_written(&[&parent, &timed], 0);
+        let stub = HeightStub {
+            root,
+            heights_asked: std::cell::Cell::new(0),
+            tips_asked: std::cell::Cell::new(0),
+        };
+        let answer = verify_brc29_payment(
+            SERVER_KEY,
+            &sender_identity(),
+            "prefix",
+            "suffix",
+            &bytes,
+            0,
+            1000,
+            Some(&stub),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, PaymentVerdict::Verified { satoshis: 1000 });
+        assert_eq!((stub.heights_asked.get(), stub.tips_asked.get()), (0, 1));
     }
 }

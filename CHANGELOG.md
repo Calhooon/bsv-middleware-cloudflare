@@ -9,13 +9,38 @@ The exported payment check judges a payment's scripts under the node's word of t
 unproven coin's era (core 0.5.2, its changelog). No public signature moves; the bsv-rs requirement is unchanged. The
 adapter's own paying route, `process_payment_with_storage*`, is unchanged.
 
-- `verify_brc29_payment` and its family answer as the core's check does: what the node's standard word refuses is
-  refused (400 `ERR_PAYMENT_INVALID`), what it takes is taken.
+- `verify_brc29_payment` and its family answer as the core's check does: the check never takes what the node's
+  standard word refuses (400 `ERR_PAYMENT_INVALID`). Where it cannot settle a coin's era (a coin whose height can lie
+  on both sides of an activation and whose readings differ there, or one whose height can lie before Genesis, such as
+  a coin proven before Genesis spent through an unproven parent) it answers not judged, 422 `ERR_NOT_JUDGED`, for a
+  payment the node may take: the host asks the wallet's door. A spend the node takes is otherwise taken.
 - `UnverifiableReason::NotJudged` is 422 `ERR_NOT_JUDGED` (`PaymentVerifyError::is_not_judged`; its cause in
   `UnverifiableReason::node_answer`). Not judged here means ask the wallet's door: hand the payment to
   `internalizeAction`, do not refuse the buyer on it.
-- `UrlHeaderService::with_chain_params` names another chain than mainnet, the default; a testnet host sets it.
+- `PaymentVerifyError::node_answer_body()`, additive: the JSON body of an answer that carries the wallet server's
+  wire: `status`, `code`, `description` and `data` (`code`, `cause`, `txid`, `input`, and `lockTime` for
+  `ERR_NOT_FINAL` or `coinbaseHeight` for `ERR_IMMATURE_COINBASE`, the server's members).
+- A refusal of a spend that rests on a proof's height (a script read in its coin's era, a lock time or a P2SH output
+  at the spend's height, a coinbase's depth, a coin placed before Genesis) is answered once every proof's root is
+  checked: the header service is asked for those roots first, and a root it does not carry is `RootMismatch` (400)
+  or, where it cannot answer, `HeaderLookupFailed` (503), as for a payment it would take.
+- `UrlHeaderService` answers the tip's height in one request (`findChainTipHeaderHex`) where only the spend's era is
+  in question; the tip with its median time (12 requests) is asked only for a lock time or a coinbase's depth.
+- `UrlHeaderService::with_chain_params` names another chain than mainnet, the default; a testnet host sets it. Every
+  function that takes a `header_url`, and the lookup closure's door, judges under mainnet's activation heights: a
+  host on another chain passes its own service to `verify_brc29_payment_verdict`.
 - A host with no header service meets no change: `NoHeaderService`, 500.
+- Correction to 0.8.2's line on the typed storage error. `Answered` is the storage server's verified word for this
+  call; whether a refusal is final is the meaning of its code at the server. For the wallet storage server's codes
+  (`bsv-wallet-infra-cloudflare` v0.8.4), from `internalizeAction`:
+
+  | `data.code` | stored | a host |
+  |---|---|---|
+  | `ERR_SPEND_REFUSED` | nothing | where the server's tip is not behind an activation, the transaction cannot be mined: a new payment is right |
+  | `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, `ERR_NOT_JUDGED` | nothing | the transaction may yet be mined, and a payer whose wallet broadcast it may already have paid the receiver's key: present THE SAME payment again, never ask for a new one |
+  | `ERR_TX_REFUSED`, and an internal error (`-32603`) | answered after the payment was stored | the payment may still be credited later: handle it as `NoAnswer` |
+
+  A code not in this table is handled as `NoAnswer` until its meaning at the server is read.
 
 ## Adapter 0.8.2 (unreleased)
 
@@ -39,7 +64,8 @@ token-less prefix take (below).
   whole), and reads `data_code()`, `data_cause()`, `data_refusal()`, `data_txid()`, `data_input()`; a code or a cause
   this crate has never seen, and `input: null`, are read. A host tells "refused, not taken" (`Answered`) from "no
   answer, may be taken" (`NoAnswer`) by the variant, never by an error's text: `NoAnswer`'s text may carry bytes of a
-  reply that was not verified.
+  reply that was not verified. (Corrected in 0.8.3: `Answered` is the server's verified word for this call; whether a
+  refusal is final is the meaning of its code at the server, tabled under 0.8.3.)
 - The untyped calls are unchanged: they read a reply as 0.8.1 does, verify nothing, and answer the same result and
   the same error, byte for byte; the typed calls are the verified ones. `AuthCloudflareError::from(StorageCallError)`
   gives the error the untyped call answers for the same reply (`NoAnswer` carries it; `Answered` is its

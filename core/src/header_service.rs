@@ -103,9 +103,23 @@ pub trait HeaderService {
     /// The chain whose headers this service holds: the parameters (the
     /// Genesis and Chronicle activations among them) the payment check
     /// judges a payment's scripts under, the node's word of the spend's era.
-    /// Mainnet's unless a host on another chain says otherwise.
+    /// Mainnet's unless a host on another chain says otherwise: a service of
+    /// another chain that does not say so is judged under mainnet's
+    /// activation heights.
     fn chain_params(&self) -> ChainParams {
         ChainParams::mainnet()
+    }
+
+    /// The active tip's height alone: what the payment check asks where only
+    /// the spend's era is in question (no lock time to judge, no coinbase
+    /// spent), so the tip's median time and the headers it needs are not
+    /// fetched. By default the height of [`mining_tip`](Self::mining_tip); a
+    /// service that can answer the height in fewer requests answers it here.
+    /// `Ok(None)` and `Err` are no tip: the spend's era is the latest
+    /// activation the chain's parameters know.
+    fn tip_height(&self) -> impl Future<Output = Result<Option<u32>, ServiceError>> {
+        let tip = self.mining_tip();
+        async move { tip.await.map(|tip| tip.map(|t| t.height)) }
     }
 }
 
@@ -124,10 +138,17 @@ impl<H: HeaderService + ?Sized> HeaderService for &H {
     fn chain_params(&self) -> ChainParams {
         (**self).chain_params()
     }
+
+    fn tip_height(&self) -> impl Future<Output = Result<Option<u32>, ServiceError>> {
+        (**self).tip_height()
+    }
 }
 
 /// A header service made of one lookup closure: `Fn(height) -> Future`. For a
-/// fixture, a cache, or a host whose lookup is a function already.
+/// fixture, a cache, or a host whose lookup is a function already. It has no
+/// tip and names no chain: it judges under mainnet's activation heights,
+/// each spend at the latest activation they know; a host on another chain,
+/// or one with a tip, implements [`HeaderService`] itself.
 pub struct LookupFn<F>(pub F);
 
 impl<F, Fut> HeaderService for LookupFn<F>

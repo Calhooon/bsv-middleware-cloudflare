@@ -826,6 +826,50 @@ const HEADERS: Option<&str> = Some("https://headers.example.com");
 /// Every adapter door, the existing ones with their signatures unchanged:
 /// the answer of each for `p` (the URL doors are never asked for a root
 /// here: a decline, an underpayment and a wrong script are answered first).
+/// The adapter doors that take a header service or a lookup closure: the
+/// answer of each for `p`, its roots answered from `p.roots`.
+async fn service_doors(
+    p: &Payment,
+) -> Vec<(
+    &'static str,
+    Result<u64, bsv_middleware_cloudflare::PaymentVerifyError>,
+)> {
+    use bsv_middleware_cloudflare as a;
+    let lookup = |height: u32| {
+        let answer = p
+            .roots
+            .get(&height)
+            .cloned()
+            .ok_or_else(|| "none".to_string());
+        async move { answer }
+    };
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    let (k, s, pre, suf, b, i, r) = (
+        p.server_key.as_str(),
+        p.sender.as_str(),
+        p.prefix.as_str(),
+        p.suffix.as_str(),
+        p.beef.as_slice(),
+        p.output_index,
+        p.required,
+    );
+    vec![
+        (
+            "verify_brc29_payment_with_header_lookup",
+            a::verify_brc29_payment_with_header_lookup(k, s, pre, suf, b, i, r, lookup).await,
+        ),
+        (
+            "verify_brc29_payment_verdict",
+            a::verify_brc29_payment_verdict(k, s, pre, suf, b, i, r, Some(&service))
+                .await
+                .and_then(a::accept_verdict),
+        ),
+    ]
+}
+
 async fn adapter_doors(
     p: &Payment,
 ) -> Vec<(
@@ -1081,7 +1125,11 @@ async fn a_script_that_judges_false_is_still_the_payers_400_at_every_adapter_doo
     for ancestor in [false, true] {
         let (lock, _) = memory_lock("false");
         let (p, txid) = declining(lock, ancestor);
-        for (door, answer) in adapter_doors(&p).await {
+        // A refused script rests on its coin's era, so every door asks the
+        // proof's root before it answers: the doors that take a service or a
+        // lookup answer it here; a URL door asks its header service over
+        // `fetch`, which a native test does not reach.
+        for (door, answer) in service_doors(&p).await {
             let error = answer.expect_err(door);
             assert!(
                 matches!(
@@ -1891,8 +1939,10 @@ async fn every_other_answer_is_unchanged_at_the_adapter() {
         );
         assert_eq!(error.size_decline_body(), None, "{door}");
     }
+    // A refused script: the doors that take a service or a lookup (a URL
+    // door asks its header service for the proof's root first, over `fetch`).
     let false_script = padded_with(vec![0x00], LIMIT);
-    for (door, answer) in adapter_doors(&false_script).await {
+    for (door, answer) in service_doors(&false_script).await {
         let error = answer.expect_err(door);
         assert_eq!(
             error.response_class(),

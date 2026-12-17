@@ -14,25 +14,43 @@ unproven coin's era by the stack's interval rule. No public signature moves; the
   run. The spend's height is the greater of the tip plus one and the highest proven height plus one; with no tip, the
   latest activation the parameters know.
 - `HeaderService::chain_params`, a provided method: mainnet unless a host on another chain says otherwise. A host's
-  code is unchanged.
+  code is unchanged. `LookupFn` names no chain: it judges under mainnet's activation heights.
+- `HeaderService::tip_height`, a provided method: the tip's height alone, asked where only the spend's era is in
+  question (no lock time, no coinbase spent); by default the height of `mining_tip`.
 - An unproven coin's era is an interval, `coin_era` (public, the stack's rule): from the floor its proven ancestry
-  gives to the spend. Once every root is checked, each other era it touches is read by the library's one-input door:
-  all pass, taken; all fail, refused; they differ, not judged (`coinEraUnsettled`); one before Genesis, not judged
-  (`beforeGenesis`). A transaction's readings stop at its first input not taken.
+  gives to the spend. Each other era it touches is read by the library's one-input door: all pass, taken; all fail,
+  refused; they differ, not judged (`coinEraUnsettled`); one before Genesis, not judged (`beforeGenesis`). A
+  transaction's readings stop at its first input not taken.
+- A height comes only from a root checked against the host's headers: the settlement of a coin's era, and every
+  refusal or not judged that rests on a proof's height, are answered once every proof's root is checked; a root the
+  headers do not carry is `RootMismatch` (or `HeaderLookupFailed` where they cannot answer).
+- The payment's subject is one, the library's: the Atomic prefix's, else the last transaction written in full (a
+  txid-only entry is none). The tip's question, the output and the settlement read the same transaction; a
+  settlement whose subject is not the verifier's is not judged (`other`).
+- The bundle is read whole once more by the library's in-memory reader under the proportional parse budget the
+  output check uses (`PAYMENT_PARSE_OVERHEAD_MULTIPLE`); past it, not judged (`memoryBudget`). One copy of each
+  transaction is held, the first written, as the stream verifier holds it.
+- The work limit a host names bounds each input's other reading and, as one figure, a transaction's total of them
+  (as at the wallet server); a reading past either is not judged (`workBudget`). With no limit named, the library's
+  defaults: neither bound.
 - `UnverifiableReason::NotJudged { offset, txid, input, cause, detail }` and `is_not_judged()`. Not judged here means
   ask the wallet's door: hand the payment to the storage server's `internalizeAction`; it is not a refusal of the
   buyer. `UnverifiableReason` is non-exhaustive: a host's match keeps its catch-all arm.
-- `UnverifiableReason::node_answer()` gives `NodeAnswer { code, cause, txid, input }` in the wallet server's words:
-  `ERR_SPEND_REFUSED`, `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, `ERR_NOT_JUDGED` with `beforeGenesis`,
-  `coinEraUnsettled`, `memoryBudget`, `workBudget`, `needsTip` or `other`; `NodeAnswer::data()` is the server's `data`.
-- What a host meets: a spend the node's standard word refuses is `SpendRefused` and one it takes is taken, in the
-  fork id, a failed signature check, the upgradable NOPs, and the Chronicle opcodes and hash type by the coin's era.
-  A coin before Genesis is `NotJudged` (`beforeGenesis`). The library's not-judged causes other than a work budget
-  are `NotJudged`.
+- `UnverifiableReason::node_answer()` gives a `NodeAnswer` (`code`, `cause`, `txid`, `input`, `lock_time`,
+  `coinbase_height`; non-exhaustive) in the wallet server's words: `ERR_SPEND_REFUSED`, `ERR_NOT_FINAL`,
+  `ERR_IMMATURE_COINBASE`, `ERR_NOT_JUDGED` with `beforeGenesis`, `coinEraUnsettled`, `memoryBudget`, `workBudget`,
+  `needsTip` or `other`; `NodeAnswer::data()` is the server's `data`, member for member (`lockTime` for not final,
+  with `input` null; `coinbaseHeight` for a coinbase not matured).
+- What a host meets: the check never takes what the node's standard word refuses (`SpendRefused`), in the fork id, a
+  failed signature check, the upgradable NOPs, and the Chronicle opcodes and hash type by the coin's era. Where it
+  cannot settle a coin's era it answers `NotJudged` for a payment the node may take (`coinEraUnsettled`; a coin before
+  Genesis, or one an unproven parent's interval places there, `beforeGenesis`): the host asks the wallet's door. The
+  library's not-judged causes other than a work budget are `NotJudged`.
 - The per-stack memory budget is counted as the node counts: each element's bytes and 32 of its own, one budget over
   the main and the alt stack, a decline naming `Stack`. Arithmetic is held to the standard number length.
-- The tip is asked once per payment, where it can move the spend's era (every proof below the latest activation, the
-  output paying) or where a lock time or a coinbase's depth needs it.
+- The tip is asked once per payment, where it can move the spend's era (an unproven transaction, every proof below
+  the latest activation, the subject's output paying) or where a lock time or a coinbase's depth needs it; for the era
+  alone, its height alone (`tip_height`).
 - With no header source the check is unchanged: `NoHeaderService` before the bytes are read, nothing judged.
   `verify_brc29_payment_structural_only` runs no script, as before.
 

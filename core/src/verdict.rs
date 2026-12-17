@@ -369,17 +369,44 @@ impl UnverifiableReason {
                 cause,
                 txid: txid.clone(),
                 input: *input,
+                lock_time: None,
+                coinbase_height: None,
             })
         };
         match self {
             Self::SpendRefused {
                 txid, input, why, ..
             } => {
-                let (code, cause) = if why.starts_with("NonFinal") {
-                    (w::NOT_FINAL_CODE, None)
-                } else if why.starts_with("PrematureCoinbase") {
-                    (w::IMMATURE_COINBASE_CODE, None)
-                } else if why.starts_with(WORK_DECLINE) {
+                // The reader's refusal as this crate words it (`{why:?}`):
+                // the figure after the field's name.
+                let figure = |field: &str| {
+                    why.split_once(field).map(|(_, rest)| {
+                        rest.chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect::<String>()
+                    })
+                };
+                if why.starts_with("NonFinal") {
+                    return Some(w::NodeAnswer {
+                        code: w::NOT_FINAL_CODE,
+                        cause: None,
+                        txid: txid.clone(),
+                        input: None,
+                        lock_time: figure("lock_time: ").and_then(|n| n.parse().ok()),
+                        coinbase_height: None,
+                    });
+                }
+                if why.starts_with("PrematureCoinbase") {
+                    return Some(w::NodeAnswer {
+                        code: w::IMMATURE_COINBASE_CODE,
+                        cause: None,
+                        txid: txid.clone(),
+                        input: *input,
+                        lock_time: None,
+                        coinbase_height: figure("height: ").and_then(|n| n.parse().ok()),
+                    });
+                }
+                let (code, cause) = if why.starts_with(WORK_DECLINE) {
                     (w::NOT_JUDGED_CODE, Some(w::WORK_BUDGET))
                 } else {
                     (w::SPEND_REFUSED_CODE, None)

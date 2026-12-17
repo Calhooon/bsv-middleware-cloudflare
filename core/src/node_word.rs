@@ -14,16 +14,27 @@
 //!
 //! An unproven creator was not necessarily unmined: its coin's era is an
 //! interval ([`crate::coin_era`]), from the floor its own proven ancestry
-//! gives up to the spend. Once the verifier has taken the payment and every
-//! root is checked against the host's headers, the check reads the bundle
-//! whole with the library's own reader (one copy of each transaction, proven
-//! where the reader says it is) and, for each input of each unproven
-//! transaction the payment rests on, runs the readings the verifier did not:
-//! each other era the interval touches, by the library's one-input door
-//! under that era's word, with the door's memory budget and work limit. Each
-//! input that passes is charged to its transaction's one total; the readings
-//! stop at the first input that is not taken. All pass: taken; all fail:
-//! refused; they differ, or the interval reaches before Genesis: NOT JUDGED.
+//! gives up to the spend. The check reads the bundle whole with the
+//! library's own reader, under the parse budget the output check reads a
+//! payment under ([`crate::PAYMENT_PARSE_OVERHEAD_MULTIPLE`]; a bundle past
+//! it is NOT JUDGED, `memoryBudget`): one copy of each transaction, the
+//! first written, as the stream verifier keeps it, proven where the reader
+//! says it is. Its subject is the library's: the Atomic prefix's, else the
+//! last transaction written in full, the one the stream verifier judges; a
+//! settlement whose subject is not the verifier's is NOT JUDGED (`other`).
+//! No height of a proof reaches an era or an answer before that proof's
+//! root is checked against the host's headers. Then, for each input of
+//! each unproven transaction the payment rests on, the check runs the
+//! readings the verifier did not: each other era the interval touches, by
+//! the library's one-input door under that era's word, with the door's
+//! memory budget and work bounds. The host's work limit bounds each input's
+//! reading and, as one figure (as at the wallet server), the transaction's
+//! total: each input that passes is charged to its transaction's one total,
+//! and a reading past either bound is NOT JUDGED (`workBudget`); with no
+//! work limit named, the library's defaults hold (neither bound). The
+//! readings stop at the first input that is not taken. All pass: taken; all
+//! fail: refused; they differ, or the interval reaches before Genesis: NOT
+//! JUDGED.
 //!
 //! NOT JUDGED here is no verdict on the payment: a host asks the wallet's
 //! door (the storage server's `internalizeAction`, which judges the payment
@@ -37,7 +48,8 @@ use std::collections::{HashMap, HashSet};
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::script::{NotJudgedCause, ScriptResource, Word};
 use bsv_sdk::transaction::{
-    Beef, InputRefusal, InputRules, SpendingTransaction, Transaction, Txid, WorkBudget,
+    Beef, BeefParseBudget, InputRefusal, InputRules, SpendingTransaction, Transaction, Txid,
+    WorkBudget,
 };
 
 use crate::coin_era::{self, Creator, Era};
@@ -67,8 +79,11 @@ pub const NEEDS_TIP: &str = "needsTip";
 pub const OTHER: &str = "other";
 
 /// A refusal or a NOT JUDGED in the wallet server's words: the code, the
-/// cause (NOT JUDGED alone), the transaction and the input it names.
+/// cause (NOT JUDGED alone), the transaction and the input it names, and
+/// the lock time of a payment not final or the height of a coinbase not
+/// matured.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NodeAnswer {
     /// [`SPEND_REFUSED_CODE`], [`NOT_FINAL_CODE`],
     /// [`IMMATURE_COINBASE_CODE`] or [`NOT_JUDGED_CODE`].
@@ -79,8 +94,13 @@ pub struct NodeAnswer {
     pub cause: Option<&'static str>,
     /// The transaction (display hex).
     pub txid: String,
-    /// The input, where one is named.
+    /// The input, where one is named (none for a payment not final: the
+    /// lock time is the transaction's).
     pub input: Option<u32>,
+    /// The transaction's lock time, for [`NOT_FINAL_CODE`] alone.
+    pub lock_time: Option<u32>,
+    /// The proven coinbase's height, for [`IMMATURE_COINBASE_CODE`] alone.
+    pub coinbase_height: Option<u64>,
 }
 
 impl NodeAnswer {
@@ -91,8 +111,9 @@ impl NodeAnswer {
         self.code == NOT_JUDGED_CODE
     }
 
-    /// The answer as the wallet server's `data` on the wire: `code`,
-    /// `cause` (NOT JUDGED alone), `txid`, `input`.
+    /// The answer as the wallet server's `data` on the wire, member for
+    /// member: `code`, `cause` (NOT JUDGED alone), `txid`, `input`, and
+    /// `lockTime` (not final) or `coinbaseHeight` (a coinbase not matured).
     #[must_use]
     pub fn data(&self) -> serde_json::Value {
         let mut data = serde_json::json!({
@@ -100,6 +121,12 @@ impl NodeAnswer {
         });
         if let Some(cause) = self.cause {
             data["cause"] = cause.into();
+        }
+        if let Some(lock_time) = self.lock_time {
+            data["lockTime"] = lock_time.into();
+        }
+        if let Some(height) = self.coinbase_height {
+            data["coinbaseHeight"] = height.into();
         }
         data
     }
@@ -124,10 +151,23 @@ thread_local! {
     static OTHER_READINGS: Cell<u64> = const { Cell::new(0) };
 }
 
+thread_local! {
+    /// The work the other readings this thread has run spent, in the work
+    /// budget's units: what a test reads to hold a transaction's readings to
+    /// its total.
+    static OTHER_WORK: Cell<u64> = const { Cell::new(0) };
+}
+
 /// How many other readings this thread has run ([`settle`]).
 #[cfg(test)]
 pub(crate) fn other_readings_run() -> u64 {
     OTHER_READINGS.with(Cell::get)
+}
+
+/// The work the other readings this thread has run spent ([`settle`]).
+#[cfg(test)]
+pub(crate) fn other_work_spent() -> u64 {
+    OTHER_WORK.with(Cell::get)
 }
 
 /// What the check settles on: the spend's height and era, and what the
@@ -141,10 +181,21 @@ pub(crate) struct Judgment {
     /// The highest height the payment's proofs give.
     pub(crate) highest: Option<u32>,
     pub(crate) memory_limit: usize,
+    /// The host's work limit: each input's reading, and each transaction's
+    /// total of its other readings, one figure for both.
     pub(crate) work_limit: Option<u64>,
 }
 
 impl Judgment {
+    /// The work budget of the other readings: the host's one figure for
+    /// each input and for each transaction's total, as at the wallet server;
+    /// with none named, the library's defaults (neither bound).
+    fn work_budget(&self) -> WorkBudget {
+        WorkBudget::new()
+            .with_per_input(self.work_limit)
+            .with_per_transaction(self.work_limit)
+    }
+
     /// The spend's height ([`coin_era::spend_height`]).
     fn spend(&self) -> u32 {
         coin_era::spend_height(self.tip, self.highest, &self.chain)
@@ -186,17 +237,61 @@ pub(crate) struct Held {
     raw: Vec<u8>,
 }
 
-/// The bundle read whole by the library's reader: one entry per txid, and
-/// the subject (the Atomic prefix's, else the entry written last).
-pub(crate) struct Bundle(HashMap<Txid, Held>, Option<Txid>);
+/// The bundle read whole by the library's reader: one entry per txid (the
+/// first written in full, as the stream verifier keeps it), the subject
+/// ([`subject_of`]), and each proof's height and root, lowest height first,
+/// each distinct pair once (`None` where a proof's root does not compute).
+pub(crate) struct Bundle(
+    HashMap<Txid, Held>,
+    Option<Txid>,
+    Option<Vec<(u32, String)>>,
+);
+
+/// The payment's subject in a bundle the library's reader holds: the Atomic
+/// prefix's transaction, else the last transaction written in full (a
+/// txid-only entry is no transaction), the one the library's stream verifier
+/// judges and `Beef::last_entry_spend` answers for. One rule, the library's,
+/// for the tip's question, the output read from the bundle and the
+/// settlement.
+pub(crate) fn subject_of(beef: &Beef) -> Option<Txid> {
+    beef.atomic_txid.or_else(|| {
+        beef.txs()
+            .iter()
+            .rev()
+            .find(|t| t.tx().is_some())
+            .map(|t| t.txid())
+    })
+}
 
 impl Bundle {
-    /// The bundle `bytes` hold, by the library's own reader; `None` where it
-    /// does not read them.
-    pub(crate) fn read(bytes: &[u8]) -> Option<Self> {
-        let beef = Beef::from_binary(bytes).ok()?;
+    /// The bundle `bytes` hold, by the library's own reader under the parse
+    /// budget the output check reads a payment under
+    /// ([`crate::PAYMENT_PARSE_OVERHEAD_MULTIPLE`], at most that multiple of
+    /// the payment's bytes, which the door's figure bounds); else the cause
+    /// of a NOT JUDGED: [`MEMORY_BUDGET`] past the budget, [`OTHER`] where
+    /// the reader does not read them.
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self, &'static str> {
+        Self::read_under(
+            bytes,
+            &BeefParseBudget::per_element_overhead_multiple(
+                crate::brc29::PAYMENT_PARSE_OVERHEAD_MULTIPLE,
+            ),
+        )
+    }
+
+    fn read_under(bytes: &[u8], budget: &BeefParseBudget) -> Result<Self, &'static str> {
+        let beef = match Beef::from_binary_with_parse_budget(bytes, budget) {
+            Ok(beef) => beef,
+            Err(
+                bsv_sdk::Error::BeefResourceLimit(_) | bsv_sdk::Error::BeefElementResourceLimit(_),
+            ) => return Err(MEMORY_BUDGET),
+            Err(_) => return Err(OTHER),
+        };
         let mut held = HashMap::new();
         for entry in beef.txs() {
+            if held.contains_key(&entry.txid()) {
+                continue;
+            }
             let Some(raw) = entry.raw_tx_or_compute() else {
                 continue;
             };
@@ -209,10 +304,37 @@ impl Bundle {
                 .map(|b| b.block_height);
             held.insert(entry.txid(), Held { proven, tx, raw });
         }
-        let subject = beef
-            .atomic_txid
-            .or_else(|| beef.txs().last().map(|t| t.txid()));
-        Some(Self(held, subject))
+        let roots: Option<Vec<(u32, String)>> = beef
+            .bumps()
+            .iter()
+            .map(|b| {
+                b.compute_root(None)
+                    .ok()
+                    .map(|root| (b.block_height, root.to_string()))
+            })
+            .collect();
+        let roots = roots.map(|mut roots| {
+            roots.sort_unstable();
+            roots.dedup();
+            roots
+        });
+        Ok(Self(held, subject_of(&beef), roots))
+    }
+
+    /// Each proof's height and root, lowest height first, to hold to the
+    /// host's headers before any of the heights is used; `None` where a
+    /// proof's root does not compute.
+    pub(crate) fn roots(&self) -> Option<&[(u32, String)]> {
+        self.2.as_deref()
+    }
+
+    /// Whether every height the bundle's entries are proven at is among
+    /// `checked`, the heights whose roots the host's headers carry.
+    pub(crate) fn heights_within(&self, checked: &[(u32, String)]) -> bool {
+        self.0
+            .values()
+            .filter_map(|h| h.proven)
+            .all(|h| checked.iter().any(|(c, _)| *c == h))
     }
 
     /// The subject's output `index`: its amount, its script, and how many
@@ -347,7 +469,7 @@ fn settle_input(
     };
     let lock = output.locking_script.to_binary();
     let sats = output.satoshis.unwrap_or(0);
-    let budget = WorkBudget::new().with_per_input(j.work_limit);
+    let budget = j.work_budget();
     let mut passed: Vec<Era> = Vec::new();
     if ran {
         passed.push(ran_era);
@@ -360,6 +482,7 @@ fn settle_input(
         OTHER_READINGS.with(|n| n.set(n.get() + 1));
         match prepared.verify_input(vin, &lock, sats, &rules) {
             Ok(done) => {
+                OTHER_WORK.with(|n| n.set(n.get().saturating_add(done.work_spent)));
                 if let Err(cause) = budget.charge(total, vin as u32, done.work_spent) {
                     return not_judged(cause_of(&cause), cause.to_string());
                 }
@@ -396,6 +519,21 @@ pub(crate) struct Stop {
     pub(crate) settled: Settled,
 }
 
+impl Stop {
+    /// NOT JUDGED with `cause` at the subject `txid` (display hex), input 0:
+    /// a settlement that cannot place the payment.
+    pub(crate) fn not_judged(txid: &str, cause: &'static str, detail: &str) -> Self {
+        Self {
+            txid: txid.to_string(),
+            input: 0,
+            settled: Settled::NotJudged {
+                cause,
+                detail: detail.to_string(),
+            },
+        }
+    }
+}
+
 fn display(txid: &Txid) -> String {
     hex::encode(txid.to_display_bytes())
 }
@@ -423,6 +561,11 @@ pub(crate) fn settle(j: &Judgment, bundle: Option<&Bundle>, subject: &str) -> Op
     else {
         return Some(other("the payment's bundle does not hold the subject"));
     };
+    if bundle.1 != Some(subject_id) {
+        return Some(other(
+            "the bundle's subject is not the transaction the verifier judged",
+        ));
+    }
     let creators = bundle.creators();
     // The unproven transactions the subject rests on, creators first.
     let mut order: Vec<Txid> = Vec::new();
@@ -665,6 +808,122 @@ mod tests {
         assert!(
             matches!(stop.settled, Settled::NotJudged { cause, .. } if cause == WORK_BUDGET),
             "{stop:?}"
+        );
+    }
+
+    /// A transaction's other readings spend at most its work total in the
+    /// inputs that pass and one input's bound in the input that ends them.
+    #[test]
+    fn a_transactions_other_readings_spend_at_most_its_total_and_one_input() {
+        let judgment = Judgment {
+            chain: ChainParams::mainnet(),
+            tip: Some(967_896),
+            highest: Some(900_000),
+            memory_limit: 1_000_000,
+            work_limit: None,
+        };
+        let (bytes, subject) = payment(&[SOME_WORK; 6]);
+        let bundle = Bundle::read(&bytes).expect("the reader reads it");
+        let w = one_readings_work(&judgment, &bundle, &subject);
+        for limit in [w, w + w / 2, 2 * w, 3 * w + 1, 6 * w] {
+            let bounded = Judgment {
+                work_limit: Some(limit),
+                ..judgment.clone()
+            };
+            let before = other_work_spent();
+            let settled = settle(&bounded, Some(&bundle), &subject);
+            let spent = other_work_spent() - before;
+            assert!(spent <= 2 * limit, "limit {limit}: spent {spent}");
+            match settled {
+                None => assert!(6 * w <= limit, "limit {limit}"),
+                Some(stop) => {
+                    assert_eq!(u64::from(stop.input), limit / w, "limit {limit}");
+                    assert!(
+                        matches!(stop.settled, Settled::NotJudged { cause, .. } if cause == WORK_BUDGET)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Over a payment with a txid-only entry written at every position, the
+    /// bundle's subject is the last transaction written in full: the one the
+    /// stream verifier judges.
+    #[test]
+    fn the_bundles_subject_is_the_last_transaction_written_in_full() {
+        let (bytes, subject) = payment(&[ANY_ERA]);
+        let subject = Txid::from_hex(&subject).unwrap();
+        let parent_id = sha256d(&raw(&[([0xA0; 32], 0)], &[ANY_ERA, ANY_ERA]));
+        // The entries begin after the version, the BUMP and the count.
+        let entries_at = 4 + 1 + to_var_int(900_000).len() + 4 + 32;
+        let bundle = Bundle::read(&bytes).unwrap();
+        assert_eq!(bundle.1, Some(subject));
+        // Each entry's length: the parent (format, BUMP index, bytes), then
+        // the creator and the subject (format, bytes), in order.
+        let parent = raw(&[([0xA0; 32], 0)], &[ANY_ERA, ANY_ERA]);
+        let creator = raw(&[(parent_id, 0)], &[ANY_ERA]);
+        let held_subject = bundle.0.get(&subject).unwrap().raw.len();
+        let mut starts = vec![entries_at + 1];
+        for len in [2 + parent.len(), 1 + creator.len(), 1 + held_subject] {
+            starts.push(starts.last().unwrap() + len);
+        }
+        assert_eq!(*starts.last().unwrap(), bytes.len());
+        for position in starts {
+            let mut with = bytes.clone();
+            with[entries_at] += 1;
+            let mut id_only = vec![2u8];
+            id_only.extend_from_slice(&parent_id);
+            with.splice(position..position, id_only);
+            let bundle = Bundle::read(&with).unwrap();
+            assert_eq!(bundle.1, Some(subject), "id-only entry at byte {position}");
+        }
+    }
+
+    /// The bundle's whole read is bounded: past its parse budget it is
+    /// not read, and the cause is `memoryBudget`; within the budget the door
+    /// applies (the output check's) every payment here reads.
+    #[test]
+    fn a_bundle_past_its_parse_budget_is_not_judged_memory_budget() {
+        let (bytes, _) = payment(&[ANY_ERA, ANY_ERA]);
+        assert!(Bundle::read(&bytes).is_ok());
+        assert_eq!(
+            Bundle::read_under(&bytes, &BeefParseBudget::per_element_overhead_multiple(1)).err(),
+            Some(MEMORY_BUDGET)
+        );
+        assert_eq!(Bundle::read(&bytes[..bytes.len() - 1]).err(), Some(OTHER));
+    }
+
+    /// The wire of a payment not final and of a coinbase not matured carries
+    /// the wallet server's members, `lockTime` and `coinbaseHeight`.
+    #[test]
+    fn not_final_and_an_immature_coinbase_carry_the_servers_members() {
+        use crate::verdict::UnverifiableReason;
+        let refused = |why: &str| UnverifiableReason::SpendRefused {
+            offset: 7,
+            txid: "ab".repeat(32),
+            input: Some(2),
+            why: why.into(),
+        };
+        let not_final = refused("NonFinal { lock_time: 800051 }")
+            .node_answer()
+            .unwrap();
+        assert_eq!(
+            not_final.data(),
+            serde_json::json!({"code": NOT_FINAL_CODE, "txid": "ab".repeat(32),
+                "input": null, "lockTime": 800_051})
+        );
+        let immature = refused("PrematureCoinbase { height: 800000 }")
+            .node_answer()
+            .unwrap();
+        assert_eq!(
+            immature.data(),
+            serde_json::json!({"code": IMMATURE_COINBASE_CODE, "txid": "ab".repeat(32),
+                "input": 2, "coinbaseHeight": 800_000})
+        );
+        let script = refused("Script(\"x\")").node_answer().unwrap();
+        assert_eq!(
+            script.data(),
+            serde_json::json!({"code": SPEND_REFUSED_CODE, "txid": "ab".repeat(32), "input": 2})
         );
     }
 
