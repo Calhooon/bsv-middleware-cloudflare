@@ -911,6 +911,8 @@ impl Report {
 ///   creator the payment does not prove can have, the door never takes
 ///   what the node at one of those heights refuses, and takes where every
 ///   height passes.
+/// - `found`: forms the property over every form has drawn, judged again:
+///   a spend above every proof the payment carries.
 pub async fn run<D, F>(mut door: D) -> Report
 where
     D: FnMut(Case) -> F,
@@ -951,6 +953,7 @@ where
     report.push("root", name, got, "header lookup failed".into());
     settled_eras(&mut door, &mut report).await;
     unsettled_eras(&mut door, &mut report).await;
+    forms::found(&mut door, &mut report).await;
     report
 }
 

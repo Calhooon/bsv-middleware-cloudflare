@@ -342,9 +342,12 @@ impl Bundle {
         ))
     }
 
-    /// The highest height the bundle's proofs give.
+    /// The highest height the bundle's proofs give: every proof it carries,
+    /// each root held to the host's headers before a height is used.
     pub(crate) fn highest(&self) -> Option<u32> {
-        self.0.values().filter_map(|h| h.proven).max()
+        let held = self.0.values().filter_map(|h| h.proven).max();
+        let carried = self.2.as_ref().and_then(|roots| roots.last()).map(|r| r.0);
+        held.max(carried)
     }
 
     /// Whether it holds a transaction it does not prove.

@@ -344,17 +344,28 @@ const HEIGHTS: [u32; 8] = [
 ];
 
 /// A small random set, as the wallet server's property draws one: one to
-/// three proven roots; one to four transactions over them in chains and
+/// three proven roots; zero to four transactions over them in chains and
 /// fans, some mined, each with one to three outputs and now and then a coin
 /// from outside the payment as well; the subject over every transaction no
 /// other spends, paying the server's script (one in eight: not). Each
-/// output is spent once in the set. Locks: one that passes in every era,
+/// output is spent once in the set (in one set of two, three locks in four
+/// pass in every era and the rest after Chronicle alone). Locks: one that passes in every era,
 /// one that fails in every era, one for the older era only, one for the
 /// newer only, and one for the newer only with work in it; a transaction
 /// of one input and one output now and then 64 bytes long. Heights keep
 /// the chain's order: none is below a mined transaction it rests on.
 fn draw_set(r: &mut Rng) -> Vec<T> {
-    let lock = |r: &mut Rng| -> Vec<u8> {
+    // One set in two is gentle: three locks in four pass in every era, the
+    // rest after Chronicle alone, so the spend's era alone decides it.
+    let gentle = r.below(2) == 0;
+    let lock = move |r: &mut Rng| -> Vec<u8> {
+        if gentle {
+            return if r.below(4) == 0 {
+                NEWER_ONLY.to_vec()
+            } else {
+                ANY_ERA.to_vec()
+            };
+        }
         match r.below(13) {
             0..=4 => ANY_ERA.to_vec(),
             5 => NO_ERA.to_vec(),
@@ -405,7 +416,7 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
             outside: false,
         });
     }
-    for _ in 0..1 + r.below(4) {
+    for _ in 0..r.below(5) {
         let k = set.len();
         let mut spends = Vec::new();
         for _ in 0..1 + r.below(2) {
@@ -446,7 +457,7 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         _ => vec![server_script()],
     };
     set.push(T {
-        version: 1 + u32::from(r.below(3) == 0),
+        version: 1 + u32::from(r.below(2) == 0),
         spends,
         locks,
         mined,
@@ -488,7 +499,10 @@ const TIPS: [Option<u32>; 7] = [
 /// carried proof or not, now and then naming a BUMP that does not carry
 /// it; in V2 now and then a transaction's id alone, any transaction; the
 /// copies in any order; in one of two forms with no prefix, a copy of the
-/// subject moved to be the last written in full.
+/// subject moved to be the last written in full, and in one of two V2
+/// forms with no prefix, the id alone of a proven transaction written
+/// after every entry. The tip: now, a block or two behind the newest
+/// proof (a header source that lags its own roots), or one of [`TIPS`].
 fn draw_form(set: Vec<T>, r: &mut Rng, salt: u32) -> Form {
     let version = if r.below(4) == 0 { V1 } else { V2 };
     let atomic = r.below(2) == 0;
@@ -562,14 +576,35 @@ fn draw_form(set: Vec<T>, r: &mut Rng, salt: u32) -> Form {
             copies.swap(last, s);
         }
     }
-    let tip = match r.below(10) {
-        0..=3 => Some(NOW),
-        k => TIPS[(k - 4) as usize % TIPS.len()],
-    };
-    let tip = if r.below(7) == 0 {
-        TIPS[r.below(TIPS.len() as u64) as usize]
-    } else {
-        tip
+    // In V2 with no prefix, one form in two ends with the id alone of a
+    // transaction the payment carries a proof of: three times in four, one
+    // no unproven transaction spends, where there is one.
+    let carried: Vec<usize> = (0..set.len())
+        .filter(|k| set[*k].mined.is_some() && set[*k].carried)
+        .collect();
+    let unspent_by_unproven: Vec<usize> = carried
+        .iter()
+        .copied()
+        .filter(|k| {
+            set.iter()
+                .all(|t| t.mined.is_some() || t.spends.iter().all(|(p, _)| p != k))
+        })
+        .collect();
+    if version == V2 && !atomic && !carried.is_empty() && r.below(2) == 0 {
+        let from = if !unspent_by_unproven.is_empty() && r.below(4) != 0 {
+            &unspent_by_unproven
+        } else {
+            &carried
+        };
+        copies.push((from[r.below(from.len() as u64) as usize], Name::IdOnly));
+    }
+    // Now one time in three; one in six, a header source a block or two
+    // behind the payment's newest proof; any other tip, or none, otherwise.
+    let newest = set.iter().filter_map(|t| t.mined).max();
+    let tip = match (r.below(6), newest) {
+        (0 | 1, _) => Some(NOW),
+        (2, Some(h)) => Some(h - 1 - r.below(2) as u32),
+        _ => TIPS[r.below(TIPS.len() as u64) as usize],
     };
     let mut form = Form {
         set,
@@ -935,6 +970,17 @@ where
                 wrong.push(format!("taken where a reading the rule owes fails: {why}"));
             }
         }
+        // The check places every payment the verifier alone takes: it is
+        // never its own `other` there.
+        if verdict.is_valid()
+            && pays
+            && got
+                == (Class::NotJudged {
+                    cause: crate::node_word::OTHER.to_string(),
+                })
+        {
+            wrong.push("not judged (other) where the verifier alone takes".into());
+        }
         if matches!(got_none, Class::Taken { .. }) {
             wrong.push("taken with no root confirmed".into());
         }
@@ -973,4 +1019,66 @@ where
     }
     report.differ.sort_by_key(|d| d.bytes.len());
     report
+}
+
+/// Forms the property has drawn, judged again on every run: a payment
+/// whose proof is carried and named only by a later copy of its
+/// transaction, with a header source a block below that proof. The spend is
+/// above every proof the payment carries; the transaction the check reads as
+/// unproven leaves its coin's era unsettled, never taken.
+const FOUND: &[(&str, &str, u32, &str)] = &[(
+    "a spend above every proof the payment carries",
+    concat!(
+        "010101017e8ab71d72fa1deafdf525db0202917834d727c70b06bc9451d113727d36a947",
+        "0100beef02fefa77090001010002c2eb45ea17aed665b014cb0592d5cf461c82aef98a39",
+        "f543d6458cbb8f336bbcfec8660e000101000259bedc33e690b80e2b8530cb6072562e20",
+        "41cf04a10fd9f28a1aba27b5952ee7050100000001fb39040000a0a0a0a0a0a0a0a0a0a0",
+        "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a00000000000ffffffff02881300000000000005",
+        "006365685188130000000000000500636568510000000001000100000002c2eb45ea17ae",
+        "d665b014cb0592d5cf461c82aef98a39f543d6458cbb8f336bbc0000000000ffffffffc2",
+        "eb45ea17aed665b014cb0592d5cf461c82aef98a39f543d6458cbb8f336bbc0100000000",
+        "ffffffff01102700000000000004528d548700000000000100000002c2eb45ea17aed665",
+        "b014cb0592d5cf461c82aef98a39f543d6458cbb8f336bbc0000000000ffffffffc2eb45",
+        "ea17aed665b014cb0592d5cf461c82aef98a39f543d6458cbb8f336bbc0100000000ffff",
+        "ffff01102700000000000004528d5487000000000101020000000159bedc33e690b80e2b",
+        "8530cb6072562e2041cf04a10fd9f28a1aba27b5952ee70000000000ffffffff03050d00",
+        "0000000000050063656851050d00000000000004528d5487050d00000000000001510000",
+        "0000000200000001c0638ef8f3ee0cc90b1fb0034f101beaea30e309769ec4461b6c8845",
+        "6b7a98090000000000ffffffff01050d0000000000001976a914adf6b682d4883fbbcd3e",
+        "9c28afe87a048cc03e2688ac0000000000",
+    ),
+    GENESIS - 1,
+    "not judged (coinEraUnsettled)",
+)];
+
+/// The forms in [`FOUND`] through `door`, each answered as it names.
+pub(crate) async fn found<D, F>(door: &mut D, report: &mut super::Report)
+where
+    D: FnMut(Case) -> F,
+    F: Future<Output = Class>,
+{
+    for (name, bytes, tip, want) in FOUND {
+        let bytes = hex::decode(bytes).expect("a found form's hex");
+        let beef = bsv_sdk::transaction::Beef::from_binary(&bytes).expect("a found form's BEEF");
+        let roots = beef
+            .bumps()
+            .iter()
+            .map(|b| {
+                let root = b.compute_root(None).expect("a found form's root");
+                (b.block_height, root.to_string())
+            })
+            .collect();
+        let case = Case {
+            name: (*name).to_string(),
+            bytes,
+            output_index: 0,
+            price: PRICE,
+            expected_script: expected_script(),
+            roots,
+            tip: Some(*tip),
+            chain: ChainParams::mainnet(),
+        };
+        let got = door(case).await;
+        report.push("found", (*name).to_string(), got, (*want).to_string());
+    }
 }

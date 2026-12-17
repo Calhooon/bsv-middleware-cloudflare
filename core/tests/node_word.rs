@@ -94,6 +94,7 @@ fn assert_clean(door: &str, report: &payment::Report) {
     assert_eq!(report.count("row"), 9 * 4);
     assert_eq!(report.count("root"), 3);
     assert_eq!(report.count("settled"), 8 * 4 * 3);
+    assert_eq!(report.count("found"), 1);
 }
 
 /// The kit through every door, compared payment by payment: every rule of

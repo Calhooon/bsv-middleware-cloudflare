@@ -11,8 +11,8 @@ unproven coin's era by the stack's interval rule. No public signature moves; the
 
 - `verify_brc29_payment` and its family give the library's verifier the chain's parameters, the tip and each proven
   coin's height: the node's standard word, resolved per input by the library. A transaction the payment proves is not
-  run. The spend's height is the greater of the tip plus one and the highest proven height plus one; with no tip, the
-  latest activation the parameters know.
+  run. The spend's height is the greater of the tip plus one and the highest height of any proof the payment carries
+  plus one; with no tip, the latest activation the parameters know.
 - `HeaderService::chain_params`, a provided method: mainnet unless a host on another chain says otherwise. A host's
   code is unchanged. `LookupFn` names no chain: it judges under mainnet's activation heights.
 - `HeaderService::tip_height`, a provided method: the tip's height alone, asked where only the spend's era is in
@@ -76,9 +76,9 @@ unproven coin's era by the stack's interval rule. No public signature moves; the
   cause, a root mismatch, a header lookup failure, other). Each row is held to its verdict, the eras its coin is read
   under and the spend height judged at. `every_form` draws bundles in every form the library's reader admits (V1, V2,
   Atomic; an id alone anywhere; a transaction written more than once; a proven child ahead of its parent; 64-byte
-  transactions; coins and tips on both sides of each activation) and holds that a door takes a payment only where the
-  library's verifier alone takes it, of the transaction the verifier judged, every unproven transaction it rests on
-  passing under every era its coins can lie in. No dependency is added.
+  transactions; coins and tips on both sides of each activation; a tip a block or two behind the newest proof) and
+  holds that a door takes a payment only where the library's verifier alone takes it, of the transaction the verifier
+  judged, every unproven transaction it rests on passing under every era its coins can lie in. No dependency is added.
 
 ## 0.5.1 (adapter 0.8.2) - 2026-12-17
 
