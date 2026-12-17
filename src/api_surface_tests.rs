@@ -207,6 +207,19 @@ fn the_auth_and_payment_types_keep_their_paths_and_fields() {
             assert_eq!(crate::ATTEMPT_SEPARATOR, '#');
         }
     }
+
+    // 0.8.3: the payment check's answers in the node's words; a header
+    // service's chain.
+    {
+        use crate::core::{ChainParams, HeaderService, NodeAnswer, UnverifiableReason};
+        assert_eq!(crate::ERR_NOT_JUDGED, "ERR_NOT_JUDGED");
+        let _: fn(&crate::PaymentVerifyError) -> bool = crate::PaymentVerifyError::is_not_judged;
+        let _: fn(&UnverifiableReason) -> Option<NodeAnswer> = UnverifiableReason::node_answer;
+        let service = crate::UrlHeaderService::resolve(Some("https://h.example.com"))
+            .unwrap()
+            .with_chain_params(ChainParams::mainnet());
+        assert_eq!(service.chain_params(), ChainParams::mainnet());
+    }
 }
 
 /// The transport and lane re-exports are the core's items at the 0.3 paths.
@@ -285,6 +298,6 @@ fn the_adapter_names_its_core_exactly() {
         .collect();
     assert_eq!(core_lines.len(), 2, "{core_lines:?}");
     for line in core_lines {
-        assert!(line.contains("version = \"=0.5.1\""), "{line}");
+        assert!(line.contains("version = \"=0.5.2\""), "{line}");
     }
 }

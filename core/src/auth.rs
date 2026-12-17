@@ -225,7 +225,7 @@ pub fn message_identity_is_sessions(message: &AuthMessage, session: &SessionBind
 /// `Err(AuthError::Config(..))`, and the message that needed the nonce is
 /// not built.
 pub fn generate_random_nonce() -> Result<String, AuthError> {
-    random_nonce_from(getrandom::getrandom)
+    random_nonce_from(getrandom::fill)
 }
 
 /// A nonce of 32 bytes drawn by `fill`, or `fill`'s failure.

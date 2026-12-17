@@ -163,8 +163,8 @@ pub use bsv_middleware_core::body_bound::{
 };
 pub use bsv_middleware_core::{
     payment_subject_txid, AttemptToken, HeaderService, HoldRelease, PaymentFault,
-    PaymentPrefixStore, PaymentVerdict, PrefixClaim, PrefixHold, PrefixTake, UnverifiableReason,
-    VerifiedPayment,
+    PaymentPrefixStore, PaymentRefusal, PaymentVerdict, PrefixClaim, PrefixHold, PrefixTake,
+    ReaderRefusal, TipAnswer, UnverifiableReason, VerifiedPayment,
 };
 pub use client::{ClientSessionSnapshot, ErrorAnswer, StorageCallError, WorkerStorageClient};
 pub use env::payment_work_limit;
@@ -204,8 +204,8 @@ pub use payment_verify::{
     verify_brc29_payment_verdict, verify_brc29_payment_verified,
     verify_brc29_payment_with_header_lookup, PaymentVerifyError, UrlHeaderService,
     DEFAULT_CHAINTRACKS_URL, DEFAULT_PAYMENT_BYTES_LIMIT, DEFAULT_STACK_MEMORY_LIMIT,
-    ERR_PAYMENT_MEMORY, ERR_PAYMENT_SIZE, ERR_PAYMENT_WORK, ERR_SUBJECT_NOT_DETERMINED,
-    ERR_SUBJECT_NOT_LAST,
+    ERR_NOT_JUDGED, ERR_PAYMENT_MEMORY, ERR_PAYMENT_SIZE, ERR_PAYMENT_WORK,
+    ERR_SUBJECT_NOT_DETERMINED, ERR_SUBJECT_NOT_LAST,
 };
 pub use storage::do_session::{AuthSessionStore, DoSessionStorage};
 pub use storage::{

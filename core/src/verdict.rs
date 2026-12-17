@@ -284,6 +284,32 @@ pub enum UnverifiableReason {
         /// (`LastEntryUndetermined`, e.g. `RepeatedLastEntry`).
         reason: String,
     },
+    /// NOT JUDGED HERE: this check did not settle a spend of an input of an
+    /// unproven transaction in the payment's BEEF under the node's word of
+    /// the spend's era; `cause` says why, in the wallet server's word
+    /// ([`crate::node_word`]): `beforeGenesis` (the coin, the spend, or the
+    /// interval the coin's era can lie in, reaches before Genesis),
+    /// `coinEraUnsettled` (the coin's creator is not proven, and its
+    /// readings across the eras its height can lie in differ), `memoryBudget`,
+    /// `workBudget`, `needsTip` or `other`. No verdict on the payment: a host
+    /// does not refuse its buyer on it; it asks the wallet's door (the
+    /// storage server's `internalizeAction`, which judges the payment
+    /// whole). Never served, never server-side;
+    /// [`is_not_judged`](Self::is_not_judged) names it, and
+    /// [`node_answer`](Self::node_answer) carries its wire.
+    NotJudged {
+        /// The offset of the input in the payment's bytes, where the reader
+        /// named one; 0 where the settlement after the reading names it.
+        offset: u64,
+        /// The spending transaction (display hex).
+        txid: String,
+        /// The input.
+        input: Option<u32>,
+        /// The cause's word on the wire.
+        cause: &'static str,
+        /// The cause in words.
+        detail: String,
+    },
 }
 
 impl UnverifiableReason {
@@ -321,7 +347,97 @@ impl UnverifiableReason {
     pub fn is_size_decline(&self) -> bool {
         matches!(self, Self::SizeNotJudged { .. })
     }
+
+    /// `true` for [`NotJudged`](Self::NotJudged) alone: this check did not
+    /// settle a spend under the node's word. No verdict on the payment: a
+    /// host asks the wallet's door, and does not refuse its buyer on it.
+    pub fn is_not_judged(&self) -> bool {
+        matches!(self, Self::NotJudged { .. })
+    }
+
+    /// The spend's answer in the wallet server's words, where this reason is
+    /// one: `ERR_SPEND_REFUSED` for a spend the node's word refuses,
+    /// `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, or `ERR_NOT_JUDGED` with
+    /// its cause (this host's memory or work bound, a check only a tip
+    /// settles with no tip, an era not settled), each with the transaction
+    /// and the input; `None` for every reason that is not a spend's.
+    pub fn node_answer(&self) -> Option<crate::node_word::NodeAnswer> {
+        use crate::node_word as w;
+        let answer = |code, cause, txid: &String, input: &Option<u32>| {
+            Some(w::NodeAnswer {
+                code,
+                cause,
+                txid: txid.clone(),
+                input: *input,
+                lock_time: None,
+                coinbase_height: None,
+            })
+        };
+        match self {
+            Self::SpendRefused {
+                txid, input, why, ..
+            } => {
+                // The reader's refusal as this crate words it (`{why:?}`):
+                // the figure after the field's name.
+                let figure = |field: &str| {
+                    why.split_once(field).map(|(_, rest)| {
+                        rest.chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect::<String>()
+                    })
+                };
+                if why.starts_with("NonFinal") {
+                    return Some(w::NodeAnswer {
+                        code: w::NOT_FINAL_CODE,
+                        cause: None,
+                        txid: txid.clone(),
+                        input: None,
+                        lock_time: figure("lock_time: ").and_then(|n| n.parse().ok()),
+                        coinbase_height: None,
+                    });
+                }
+                if why.starts_with("PrematureCoinbase") {
+                    return Some(w::NodeAnswer {
+                        code: w::IMMATURE_COINBASE_CODE,
+                        cause: None,
+                        txid: txid.clone(),
+                        input: *input,
+                        lock_time: None,
+                        coinbase_height: figure("height: ").and_then(|n| n.parse().ok()),
+                    });
+                }
+                let (code, cause) = if why.starts_with(WORK_DECLINE) {
+                    (w::NOT_JUDGED_CODE, Some(w::WORK_BUDGET))
+                } else {
+                    (w::SPEND_REFUSED_CODE, None)
+                };
+                answer(code, cause, txid, input)
+            }
+            Self::MemoryNotJudged { txid, input, .. } => {
+                answer(w::NOT_JUDGED_CODE, Some(w::MEMORY_BUDGET), txid, input)
+            }
+            Self::WorkNotJudged { txid, input, .. } => {
+                answer(w::NOT_JUDGED_CODE, Some(w::WORK_BUDGET), txid, input)
+            }
+            Self::MiningContextUnavailable {
+                txid, input, check, ..
+            } => {
+                let cause = match check.as_str() {
+                    "Finality" | "CoinbaseMaturity" => w::NEEDS_TIP,
+                    _ => w::OTHER,
+                };
+                answer(w::NOT_JUDGED_CODE, Some(cause), txid, input)
+            }
+            Self::NotJudged {
+                txid, input, cause, ..
+            } => answer(w::NOT_JUDGED_CODE, Some(cause), txid, input),
+            _ => None,
+        }
+    }
 }
+
+/// How a spend refusal under a work resource bound begins its `why`.
+pub(crate) const WORK_DECLINE: &str = "script declined under a work resource bound";
 
 impl fmt::Display for UnverifiableReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -402,6 +518,23 @@ impl fmt::Display for UnverifiableReason {
                     " Write each transaction once with the payment last, or name the payment with an Atomic prefix."
                 )
             }
+            Self::NotJudged {
+                txid,
+                input,
+                cause,
+                detail,
+                ..
+            } => {
+                write!(f, "Not judged here ({cause}): ")?;
+                match input {
+                    Some(input) => write!(f, "input {input} of transaction {txid}")?,
+                    None => write!(f, "transaction {txid}")?,
+                }
+                write!(
+                    f,
+                    ": {detail}. No verdict on the payment: the wallet's door judges it."
+                )
+            }
             Self::MalformedTransaction(e) => write!(f, "payment transaction unreadable: {e}"),
             Self::NoTransaction => write!(f, "BEEF carries no raw transaction: nothing pays"),
             Self::OutputMissing {
@@ -437,6 +570,126 @@ pub struct VerifiedPayment {
     pub satoshis: u64,
     /// The subject transaction's txid (display hex).
     pub txid: String,
+}
+
+/// A refusal of the full check, as
+/// [`verify_brc29_script_payment_stream_with_limits`](crate::verify_brc29_script_payment_stream_with_limits)
+/// answers it: the word, exactly as the doors that take the server's key
+/// answer it, and beside it the value bsv-rs's reader answered with, typed,
+/// where the word carries that value as text.
+///
+/// The text in `verdict` is rendered from `typed` in one place
+/// ([`ReaderRefusal::reason`]): where `typed` is `Some(t)`, `verdict` is
+/// `Unverifiable { reason: t.reason() }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PaymentRefusal {
+    /// The word: never [`PaymentVerdict::Verified`].
+    pub verdict: PaymentVerdict,
+    /// The reader's own value behind the word; `None` where the word
+    /// carries none of the reader's values as text (a wrong script, an
+    /// underpayment, a root the headers do not carry, a lookup that failed,
+    /// a size decline, an era not settled, ...).
+    pub typed: Option<ReaderRefusal>,
+}
+
+/// The reader's refusal of a payment in bsv-rs's own types: what
+/// [`UnverifiableReason`] carries as text. Each value renders to the reason
+/// the word carries with [`reason`](Self::reason). Transaction ids are the
+/// reader's 32 bytes in wire order (their display hex is the word's).
+///
+/// Non-exhaustive: a value may be added in a minor release, so a match on
+/// it carries a catch-all arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReaderRefusal {
+    /// The bytes are invalid: [`UnverifiableReason::InvalidBeef`].
+    Invalid(bsv_sdk::transaction::Refusal),
+    /// The reader refused a spend: [`UnverifiableReason::SpendRefused`].
+    Spend {
+        /// The offset of the input (or of the transaction).
+        offset: u64,
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// Why, as the reader answered.
+        why: bsv_sdk::transaction::beef_stream::SpendRefusal,
+    },
+    /// The verifier took the input under the era it read, and the stack's
+    /// rule refused it under every era the coin's height can lie in
+    /// ([`crate::node_word`]): [`UnverifiableReason::SpendRefused`] at
+    /// offset 0. `first` is the interpreter's refusal under the first of
+    /// those eras read.
+    EveryEra {
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input.
+        input: u32,
+        /// The refusal under the first era read.
+        first: bsv_sdk::transaction::beef_stream::SpendRefusal,
+    },
+    /// A check that only a mining tip settles, with no tip in hand:
+    /// [`UnverifiableReason::MiningContextUnavailable`].
+    Context {
+        /// The offset of the check.
+        offset: u64,
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// The check.
+        check: bsv_sdk::transaction::beef_stream::MiningCheck,
+        /// What the header source answered when the check asked it for the
+        /// tip. The check's answer is the same either way.
+        tip: TipAnswer,
+    },
+    /// The interpreter declined memory under this host's per-stack budget:
+    /// [`UnverifiableReason::MemoryNotJudged`].
+    Memory {
+        /// The offset of the input.
+        offset: u64,
+        /// The transaction whose script was running.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// The interpreter's limit as it reported it.
+        limit: bsv_sdk::script::ScriptResourceLimit,
+        /// The budget in force at the door, in bytes (the word's `budget`).
+        budget: u64,
+    },
+    /// The reader did not judge an input:
+    /// [`UnverifiableReason::WorkNotJudged`] under the host's work bound,
+    /// else [`UnverifiableReason::NotJudged`].
+    NotJudged {
+        /// The offset of the input.
+        offset: u64,
+        /// The transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input.
+        input: u32,
+        /// The reader's cause.
+        cause: bsv_sdk::script::NotJudgedCause,
+    },
+}
+
+/// What the header source answered when the check asked it for the mining
+/// tip ([`HeaderService::mining_tip`](crate::HeaderService::mining_tip), or
+/// [`HeaderService::tip_height`](crate::HeaderService::tip_height) where only
+/// the spend's era needed the tip). Both "named no tip" and "could not
+/// answer" leave the check with no tip, and the check answers alike; the
+/// difference is the host's to report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TipAnswer {
+    /// The check did not ask for the tip.
+    NotAsked,
+    /// The source named a tip.
+    Named,
+    /// The source answered that it names no tip (`Ok(None)`).
+    NotNamed,
+    /// The source could not answer (`Err`).
+    Unanswered,
 }
 
 impl PaymentVerdict {

@@ -1,0 +1,335 @@
+//! The exported payment check judges a payment's scripts under the node's
+//! word of the spend's era, and settles an unproven coin's era by the
+//! interval its creator's height can lie in.
+//!
+//! The cases, the stack's ten rows and the properties are the crate's
+//! conformance kit (`conformance::payment`), run here through every door
+//! of the check: the doors that take the server's key and the door that
+//! takes the expected script (`doors::every_door` compares them payment by
+//! payment), and the script door alone as a host calls it.
+
+#![cfg(feature = "conformance")]
+
+#[path = "support/doors.rs"]
+mod doors;
+
+use bsv_middleware_core::conformance::payment::{
+    self, build, class_of, every_form, node_word_rules, Case, Class, Spend, Tx, EVERY_FORM_SEED,
+    PRICE, VECTORS,
+};
+use bsv_middleware_core::{
+    verify_brc29_payment_stream_with_limits, verify_brc29_script_payment_stream_with_limits,
+    SliceSource,
+};
+use doors::{every_door, DOORS_COMPARED, TYPED_SEEN};
+
+/// A case through every door, compared ([`every_door`]): the slice door's
+/// class.
+async fn through_every_door(case: Case) -> Class {
+    class_of(
+        &every_door(
+            &case.bytes,
+            case.output_index,
+            case.price,
+            &case.roots,
+            Ok(case.tip),
+            None,
+        )
+        .await,
+    )
+}
+
+/// A case through the script door, as a host that holds the expected
+/// script calls it, over the case's own header source.
+async fn through_the_script_door(case: Case) -> Class {
+    let headers = case.headers();
+    let answer = verify_brc29_script_payment_stream_with_limits(
+        &case.expected_script,
+        &mut SliceSource::new(&case.bytes),
+        case.output_index,
+        case.price,
+        Some(&headers),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("a slice is no fault");
+    class_of(&answer.map_err(|r| r.verdict))
+}
+
+/// A case through the widest door that takes the server's key.
+async fn through_the_key_door(case: Case) -> Class {
+    let headers = case.headers();
+    let answer = verify_brc29_payment_stream_with_limits(
+        payment::SERVER_KEY,
+        &payment::sender(),
+        payment::PREFIX,
+        payment::SUFFIX,
+        &mut SliceSource::new(&case.bytes),
+        case.output_index,
+        case.price,
+        Some(&headers),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the server's key derives");
+    class_of(&answer)
+}
+
+fn assert_clean(door: &str, report: &payment::Report) {
+    println!("{door}:\n{}", report.table());
+    assert!(
+        report.wrong().is_empty(),
+        "{door}: {} of {} cases off",
+        report.wrong().len(),
+        report.outcomes.len()
+    );
+    assert_eq!(report.count("rule"), 8);
+    assert_eq!(report.count("lock"), 4);
+    // Nine rows a payment, each its verdict, the eras its coin is read
+    // under and two lock times about its spend height.
+    assert_eq!(report.count("row"), 9 * 4);
+    assert_eq!(report.count("root"), 3);
+    assert_eq!(report.count("settled"), 8 * 4 * 3);
+    assert_eq!(report.count("found"), 1);
+}
+
+/// The kit through every door, compared payment by payment: every rule of
+/// the node's word that decides a spend by the era or the forks; the two
+/// era locks; the stack's ten rows (each row's verdict, the eras its coin
+/// is read under and the spend height judged at); a proof's root not
+/// carried, carried and not answered; properties (i) and (ii).
+#[tokio::test]
+async fn the_payment_kit_through_every_door() {
+    let before = DOORS_COMPARED.with(|n| n.get());
+    let report = payment::run(through_every_door).await;
+    assert_clean("every door", &report);
+    let compared = DOORS_COMPARED.with(|n| n.get()) - before;
+    let seen = TYPED_SEEN.with(|s| s.borrow().clone());
+    println!(
+        "{} cases, {compared} payments through every door; typed values beside the word: {}",
+        report.outcomes.len(),
+        seen.len()
+    );
+    assert_eq!(compared, report.outcomes.len());
+}
+
+/// The kit through the key door and through the script door, each as a
+/// host calls it over the case's own header source: the same answers.
+#[tokio::test]
+async fn the_payment_kit_through_the_key_door_and_the_script_door() {
+    let by_key = payment::run(through_the_key_door).await;
+    let by_script = payment::run(through_the_script_door).await;
+    assert_clean("key door", &by_key);
+    assert_clean("script door", &by_script);
+    let classes =
+        |r: &payment::Report| r.outcomes.iter().map(|o| o.got.clone()).collect::<Vec<_>>();
+    assert_eq!(classes(&by_key), classes(&by_script));
+}
+
+/// Each rule's payment with no tip named and with a tip the source cannot
+/// answer: every door answers alike and asks alike.
+#[tokio::test]
+async fn with_no_tip_and_an_unanswered_tip_every_door_answers_alike() {
+    let before = DOORS_COMPARED.with(|n| n.get());
+    for tip in [Ok(None), Err(())] {
+        for d in node_word_rules() {
+            let b = build(&[Tx::proven(d.coin)], 0, &d.spend);
+            let _ = every_door(&b.bytes, 0, PRICE, &b.roots, tip, None).await;
+        }
+    }
+    assert_eq!(DOORS_COMPARED.with(|n| n.get()) - before, 16);
+}
+
+/// Property (iv): with no header source, no payment is judged at all: every
+/// one, an unproven coin's among them, is `NoHeaderService`, never taken.
+#[tokio::test]
+async fn with_no_header_source_nothing_is_taken() {
+    let mut cases = 0;
+    let mut spends: Vec<Spend> = node_word_rules().into_iter().map(|d| d.spend).collect();
+    for lock in [
+        &payment::NEWER_ONLY[..],
+        &payment::OLDER_ONLY,
+        &payment::ANY_ERA,
+    ] {
+        spends.push(Spend::plain(lock));
+    }
+    for spend in spends {
+        for floor in [900_000, 950_000] {
+            let b = build(&[Tx::proven(floor), Tx::over(&[0])], 1, &spend);
+            let answer = bsv_middleware_core::verify_brc29_payment_verified(
+                payment::SERVER_KEY,
+                &payment::sender(),
+                payment::PREFIX,
+                payment::SUFFIX,
+                &b.bytes,
+                0,
+                PRICE,
+                None::<&payment::CaseHeaders>,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                answer,
+                Err(bsv_middleware_core::PaymentVerdict::NoHeaderService)
+            );
+            cases += 1;
+        }
+    }
+    println!("no header source: {cases} payments, none taken");
+}
+
+/// The property over every form of bundle the library's reader admits
+/// (`conformance::payment::every_form`), through the key door and the
+/// script door, which answer alike form by form: the check answers taken
+/// only where the library's verifier alone answers valid, of the
+/// transaction it judged, and every unproven transaction that transaction
+/// rests on passes under every era its coins' intervals touch; with no
+/// root confirmed, nothing is taken. `EVERY_FORM_COUNT` sets how many forms
+/// are drawn (8,000 by default, within a minute of the hosted test job), `EVERY_FORM_SEED` the seed (hex).
+#[tokio::test]
+async fn every_form_against_the_librarys_own_verdict() {
+    let count = std::env::var("EVERY_FORM_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(8_000);
+    let seed = std::env::var("EVERY_FORM_SEED")
+        .ok()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(EVERY_FORM_SEED);
+    let started = std::time::Instant::now();
+    let report = every_form(count, seed, |case: Case| async move {
+        let by_key = through_the_key_door(case.clone()).await;
+        let by_script = through_the_script_door(case.clone()).await;
+        assert_eq!(by_key, by_script, "the doors differ on {}", case.name);
+        by_key
+    })
+    .await;
+    println!(
+        "{count} forms, seed {seed:#x}, in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    println!("the check's classes: {:?}", report.classes);
+    println!("the verifier's alone: {:?}", report.library);
+    println!(
+        "the verifier alone takes, the check does not: {:?}",
+        report.strict
+    );
+    println!(
+        "  of them written as an ordinary payment: {:?}",
+        report.strict_plain
+    );
+    println!("forms drawing each dimension: {:?}", report.dimensions);
+    println!("{} of {count} forms differ", report.differ.len());
+    for d in report.differ.iter().take(10) {
+        println!(
+            "form {} (tip {:?}): {}\n  door {}\n  library {}\n  bytes {}",
+            d.n, d.tip, d.why, d.door, d.library, d.bytes
+        );
+    }
+    assert!(
+        report.differ.is_empty(),
+        "{} of {count} forms differ",
+        report.differ.len()
+    );
+}
+
+/// The rule alone, carried with the rule's file: this crate's floor,
+/// interval, readings and verdict for each row's shape at the row's tip
+/// equal the row's.
+#[test]
+fn the_rule_itself_on_every_row_of_the_stacks_coin_era_vectors() {
+    use bsv_middleware_core::coin_era::{self, Creator, Era};
+    use bsv_middleware_core::ChainParams;
+    let chain = ChainParams::mainnet();
+    let era = |name: &str| match name {
+        "before_genesis" => Era::BeforeGenesis,
+        "after_genesis" => Era::AfterGenesis,
+        "after_chronicle" => Era::AfterChronicle,
+        other => panic!("an era this test does not name: {other}"),
+    };
+    let file: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    let rows = file["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 10);
+    let mut wrong = Vec::new();
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let shape = row["beef"].as_array().unwrap();
+        let highest = shape
+            .iter()
+            .filter_map(|t| t["checked_height"].as_u64())
+            .max()
+            .map(|h| h as u32);
+        let mut creators: Vec<Creator> = Vec::new();
+        for t in shape {
+            let creator = match t["checked_height"].as_u64() {
+                Some(h) => Creator::Proven(h as u32),
+                None => Creator::Unproven {
+                    floor: coin_era::floor_of(
+                        t["inputs"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|i| i.as_u64().map(|p| creators[p as usize])),
+                    ),
+                },
+            };
+            creators.push(creator);
+        }
+        let coin = creators[row["coin"].as_u64().unwrap() as usize];
+        let tip = row["door_tip"].as_u64().map(|t| t as u32);
+        let spend = coin_era::spend_height(tip, highest, &chain);
+        let interval = coin_era::interval(coin, spend);
+        let readings = coin_era::readings(interval, &chain);
+        let judgment: Vec<Era> = row["judgment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| era(e.as_str().unwrap()))
+            .collect();
+        let verdict = coin_era::verdict(&readings, |e| judgment.contains(&e));
+        let ours = (
+            spend,
+            match coin {
+                Creator::Proven(h) => Some(h),
+                Creator::Unproven { floor } => floor,
+            },
+            interval.low,
+            interval.high,
+            readings.clone(),
+            match verdict {
+                coin_era::Verdict::Taken => ("taken", None),
+                coin_era::Verdict::Refused => ("refused", None),
+                coin_era::Verdict::NotJudged(c) if c == coin_era::COIN_ERA_UNSETTLED => {
+                    ("not_judged", Some("eras_differ"))
+                }
+                coin_era::Verdict::NotJudged(_) => ("not_judged", Some("before_genesis")),
+            },
+        );
+        let theirs = (
+            row["spend_height"].as_u64().unwrap() as u32,
+            row["floor"].as_u64().map(|f| f as u32),
+            row["low_end"].as_u64().unwrap() as u32,
+            row["high_end"].as_u64().unwrap() as u32,
+            row["readings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| era(e.as_str().unwrap()))
+                .collect::<Vec<_>>(),
+            (
+                row["rule_verdict"]["verdict"].as_str().unwrap(),
+                row["rule_verdict"]["cause"].as_str(),
+            ),
+        );
+        println!("{name}: {ours:?}");
+        if ours != theirs {
+            wrong.push(format!("{name}: ours {ours:?}, the row's {theirs:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -9,7 +9,7 @@ Port of [`auth-express-middleware`](https://github.com/bitcoin-sv/auth-express-m
 - **`process_auth`** / **`process_auth_with_storage`** - BRC-103/104 mutual identity handshake, session verification, certificate exchange, and per-request replay protection (each `x-bsv-auth-nonce` is single-use per session). Returns the authenticated identity key, a reusable session handle, and the raw request body. Every authentication refusal is a 401 response from the middleware itself (0.4.1), with CORS, unsigned; an `Err` is a fault (storage, the server's key, the transport).
 - **`process_payment_with_storage`** - BRC-29 payment verification. Emits `402 Payment Required` with derivation prefix, accepts `x-bsv-payment` header, reads output 0 of the payment and refuses it (`400 ERR_INVALID_PAYMENT`, the quote kept) unless it pays this server's BRC-29 derived key at least the price (0.3.8; 400 since 0.4.0), internalizes via a remote wallet storage endpoint, gates on the wallet's `accepted` flag, and enforces single-use derivation prefixes. `satoshis_paid` is the amount read from the output. The prefix binds its first txid permanently (M14). A host that keeps the header-only entry point (`process_payment_with_storage` or `process_payment_with_storage_signed`) on this release advertises the header alone on its 402 (that entry point reads no body): to keep offering multipart, call the `_and_body` entry point (`process_payment_with_storage_and_body` or `process_payment_with_storage_signed_and_body`).
 - **`sign_json_response`** - signs outbound JSON responses so BRC-103/104 clients (e.g. `AuthFetch`) can verify server identity and message integrity. Equivalent to Express's `res.json` hijacking, but explicit.
-- **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows. Its `*_typed` calls answer a `StorageCallError`: `Answered` (its `code`, `message` and `data` as sent) only for the storage server's verified answer to this call (HTTP 200, a JSON-RPC 2.0 response with this call's `id`, its BRC-104 signature verified under the session's server key and nonces), `NoAnswer` for everything else (the call may have been carried out). A host decides by the variant, never by an error's text: `NoAnswer`'s text may carry bytes of a reply that was not verified. The untyped calls are unchanged and verify nothing.
+- **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows. Its `*_typed` calls answer a `StorageCallError`: `Answered` (its `code`, `message` and `data` as sent) only for the storage server's verified answer to this call (HTTP 200, a JSON-RPC 2.0 response with this call's `id`, its BRC-104 signature verified under the session's server key and nonces), `NoAnswer` for everything else (the call may have been carried out). A host decides by the variant, never by an error's text: `NoAnswer`'s text may carry bytes of a reply that was not verified. `Answered` is the storage server's verified word for this call. A host ends a payment's record only on a credit; a refusal's code chooses what it tells its buyer, never the record's end. At the wallet storage server (v0.8.4), from `internalizeAction`: `ERR_SPEND_REFUSED`, nothing stored: the server's relay rules refuse the transaction as presented, so ask for a new payment and keep this payment's record; `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, `ERR_NOT_JUDGED`, nothing stored: present the same payment again, never ask for a new one; `ERR_TX_REFUSED` (the payment stored before the answer) and an internal error (`-32603`, the payment may have been stored): it may still be credited later, so handle them as `NoAnswer` (this corrects the 0.8.2 changelog's "refused, not taken"). The untyped calls are unchanged and verify nothing.
 - **Optional `refund` feature** - BRC-41 refund transaction builder for partial-refund scenarios (e.g. AI agents that pre-charge and refund on failure). Not present in the Express reference.
 - **`verify_brc29_payment`** / **`verify_brc29_payment_output`** (0.3.6) - checks, before anything is internalized, that a BRC-29 payment output pays *this* server's derived key at least the quoted amount inside a structurally complete BEEF, with merkle roots checked against a header service you run (required: no service, no verdict; `verify_brc29_payment_structural_only` is the named opt-out without SPV). For callers with their own payment flow; the stock middleware runs `verify_brc29_payment_output` itself (0.3.8).
 - **Optional `d1-claims` feature** - `D1PrefixStore` is the exact payment prefix backend. `payment_prefix_gate_hold` / `release_payment_hold` support custom doors (a release frees only the attempt that took the claim); the separate nonce-named helpers are for idempotency keys only.
@@ -22,7 +22,7 @@ Since 0.4.0 the rules live in a runtime-free crate, [`bsv-middleware-core`](core
 | the core (`bsv-middleware-core`, no runtime) | this crate (`bsv-middleware-cloudflare`, Workers) |
 |---|---|
 | BRC-103 message build and verify over a `SessionBinding` (sign, verify against the SESSION's identity, the handshake replies, response signing) | reading a `worker::Request` into those messages, the session records, the replay guard, the HTTP answers, CORS |
-| BRC-29 derivation, the output check, the streaming reader's validity and spends (bsv-rs 0.4.0, the scripts run), the proof's presence and the SPV decision, answered in six words (`PaymentVerdict`: `Verified`, `Underpaid`, `WrongScript`, `NoHeaderService`, `RootMismatch`, `Unverifiable { reason }`) | `verify_brc29_payment` and friends with their 0.3 signatures, `PaymentVerifyError`, and `accept_verdict`, the one visible match from the words to it |
+| BRC-29 derivation, the output check, the streaming reader's validity and spends (bsv-rs 0.4.0, the scripts run; since core 0.5.2 under the node's standard word of the spend's era, an unproven coin's era settled by the stack's interval rule, `NotJudged` meaning ask the wallet's door), the proof's presence and the SPV decision, answered in six words (`PaymentVerdict`: `Verified`, `Underpaid`, `WrongScript`, `NoHeaderService`, `RootMismatch`, `Unverifiable { reason }`) | `verify_brc29_payment` and friends with their 0.3 signatures, `PaymentVerifyError`, and `accept_verdict`, the one visible match from the words to it |
 | the `HeaderService` trait (no URL type in the core; `None` fails closed) | `UrlHeaderService`: Workers `fetch` to a ChainTracks-compatible base URL behind the 0.3.6 configuration gate |
 | the `PaymentNonceStore` and `ClaimStore` traits | KV, Durable Object and D1 implementations (`SessionNonceStore`, `D1ClaimStore`) |
 | the session lane's rules, the refund key derivation and the template signer, the context types | the lane's door and store, `issue_refund` over the storage client |
@@ -655,18 +655,20 @@ proves, before any wallet call, that the payment *pays this server correctly* an
 `verify_brc29_payment_verified(..)` (0.5.0) answers the same with the subject's txid beside the amount
 (`VerifiedPayment { satoshis, txid }`), so a host records the payment without parsing the BEEF a second time.
 
-**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read once through the streaming
-reader of bsv-rs 0.5 (0.5.0 at least), one element in hand, and a refusal of the bytes names the offset and the
-reader's kind; a longer one is not judged, 413 `ERR_PAYMENT_SIZE` (above). This crate carries no count bound.
+**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read through the streaming
+reader of bsv-rs twice, for its structure alone and then with its scripts run, one element in hand (and since 0.8.3
+read whole once more by the library's in-memory reader under the proportional parse budget, at most 96 times its
+bytes, for its proofs' roots and the settlement of each unproven coin's era), and a refusal of the bytes names the
+offset and the reader's kind; a longer one is not judged, 413 `ERR_PAYMENT_SIZE` (above). This crate carries no count
+bound.
 
 The check runs, in order:
 
 1. **Configuration**: `header_url` must name a header service (below), else `NoHeaderService` before the bytes are read.
-2. **The bytes** (the core's reader, `bsv_middleware_core`): the BEEF is valid (V1, V2 or Atomic) and the scripts
-   run: every unproven transaction's inputs name earlier transactions and spend them (each unlocking script is
-   executed against the parent output the BEEF carries; no transaction creates value); an Atomic subject is the tip of
-   its ancestry. Invalid bytes are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, a refused spend
-   `SpendRefused { txid, input, .. }`, at the soonest fault in stream order. 0.4.x checked the structure alone.
+2. **The bytes** (the core's reader, `bsv_middleware_core`, its structure alone): the BEEF is valid (V1, V2 or
+   Atomic): every unproven transaction's inputs name earlier transactions; an Atomic subject is the tip of its
+   ancestry. Invalid bytes are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, at the soonest fault in stream
+   order.
 3. **Script + amount** (`verify_brc29_payment_output` runs this alone, offline): the subject's output's locking script
    equals the P2PKH script of the BRC-29 key derived from (server identity, sender identity, prefix, suffix) via
    `expected_brc29_locking_script`, and carries at least `required_satoshis`. One byte-compare rejects underpayment,
@@ -678,11 +680,16 @@ The check runs, in order:
    valid with no root and this check refused it). The payer's side either way (ruled 2026-10-09): the server never
    fetches a missing proof; the payer sends a proven BEEF.
 5. **SPV**: each distinct merkle root, lowest height first, is checked against block headers from a
-   ChainTracks-compatible service (`GET {header_url}/findHeaderHexForHeight?height=N`). Fail-closed both ways: a root
+   ChainTracks-compatible service (`GET {header_url}/findHeaderHexForHeight?height=N`), before any script is run and
+   before any height of a proof is used. Fail-closed both ways: a root
    the service cannot answer for (outage, timeout, HTTP error, height not yet indexed) is `Unverifiable` with
    `HeaderLookupFailed { height, .. }` (the server's own condition: 503-class, the quote kept, the client retries the
    same payment), and a root that differs from the header is `RootMismatch` (a fraud signal). 0.3.x accepted the first
    case with a logged warning; 0.4.0 fails closed: an unchecked root is not evidence.
+6. **The scripts**: every unproven transaction's inputs spend the outputs they name (each unlocking script is executed
+   against the parent output the BEEF carries, under the node's word of the spend's era; no transaction creates
+   value). A refused spend is `SpendRefused { txid, input, .. }`; a script past this host's memory or work bound is
+   not judged (422); a coin's era not settled is `NotJudged` (422).
 
 > **Warning: a header service URL is required.** The crate ships no header service and never skips SPV silently.
 > Pass the base URL of your own ChainTracks-compatible service as `header_url` (for example a ChainTracks deployment

@@ -24,12 +24,15 @@
 //! BEEF or transaction as bytes, never the length of the header's value or
 //! the multipart part that carried them) unless the host names another figure, and
 //! refuses a longer one before it parses or verifies any of it (below). A
-//! payment within the figure is read ONCE through the streaming reader of
-//! bsv-rs 0.5 (0.5.0 at least) (`transaction::verify_stream`), the scripts
-//! run: every unproven transaction's inputs are executed against the parent
-//! outputs the BEEF carries, and an Atomic subject is held to its rule. A
-//! refusal of the bytes names the offset and the reader's kind. This crate
-//! carries no count bound.
+//! payment within the figure is read through the streaming reader of bsv-rs
+//! (`transaction::verify_stream`) twice, for its structure alone and then
+//! with the scripts run: every unproven transaction's inputs are executed
+//! against the parent outputs the BEEF carries, and an Atomic subject is held
+//! to its rule; between the two it is read whole once more by the library's
+//! in-memory reader under the proportional parse budget (at most 96 times its
+//! bytes), and every proof's root is asked of the header service before any
+//! script runs. A refusal of the bytes names the offset and
+//! the reader's kind. This crate carries no count bound.
 //!
 //! ## What the words map to (0.5.0)
 //!
@@ -41,6 +44,7 @@
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_work_decline()` (`WorkNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 [`ERR_PAYMENT_WORK`]: NOT JUDGED at this host's work bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
+//! | `Unverifiable { reason }`, `reason.is_not_judged()` (`NotJudged`: a spend this check did not settle under the node's word; the cause in `reason.node_answer()`) | `Err(Unverifiable { reason })` | 422 [`ERR_NOT_JUDGED`]: no verdict on the payment; not judged here means ask the wallet's door (`internalizeAction` judges it whole) |
 //! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
 //! | `Unverifiable { reason }`, `SubjectNotDetermined` (no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
 //! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
@@ -185,6 +189,13 @@
 //! | the header at that height carries a different root | `Err(RootMismatch)` (fail-closed) |
 //! | the header carries the proof's root | `Ok(satoshis)` |
 //!
+//! **Mainnet unless told.** Every function here that takes a `header_url`
+//! builds a [`UrlHeaderService`] on mainnet's parameters, and the lookup
+//! closure's door judges under mainnet's activation heights with no tip: a
+//! host on another chain passes `UrlHeaderService::resolve(..)?.with_chain_params(..)`,
+//! or its own [`HeaderService`] naming its chain, to
+//! [`verify_brc29_payment_verdict`] or the core's doors.
+//!
 //! The configuration gate (`resolve_header_service`) is a pure function,
 //! pinned by table tests; the per-root decision is the core's
 //! (`bsv_middleware_core::spv::decide_root`), pinned there.
@@ -234,6 +245,14 @@ pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
 /// The code of a script this host declined work for under its work bound
 /// (`WorkNotJudged`): not judged, 422, the host's own answer.
 pub const ERR_PAYMENT_WORK: &str = "ERR_PAYMENT_WORK";
+
+/// The code of a spend this check did not judge under the node's word
+/// ([`UnverifiableReason::NotJudged`], the wallet server's `ERR_NOT_JUDGED`
+/// with its cause, [`UnverifiableReason::node_answer`]): no verdict on the
+/// payment, 422. Not judged here means ask the wallet's door: a host hands
+/// the payment to the storage server's `internalizeAction`, which judges it
+/// whole, and does not refuse its buyer on this answer.
+pub const ERR_NOT_JUDGED: &str = "ERR_NOT_JUDGED";
 
 /// The most every verifying function of this adapter reads of a payment
 /// unless the host names another figure: 614,400 bytes (600 KiB) of the
@@ -366,6 +385,7 @@ impl PaymentVerifyError {
             }
             Self::Unverifiable { reason } if reason.is_work_decline() => (422, ERR_PAYMENT_WORK),
             Self::Unverifiable { reason } if reason.is_size_decline() => (413, ERR_PAYMENT_SIZE),
+            Self::Unverifiable { reason } if reason.is_not_judged() => (422, ERR_NOT_JUDGED),
             Self::Unverifiable {
                 reason: UnverifiableReason::SubjectNotLast { .. },
             } => (400, ERR_SUBJECT_NOT_LAST),
@@ -387,6 +407,15 @@ impl PaymentVerifyError {
     /// misconfiguration, the host's 500, not a transient condition.
     pub fn is_server_side(&self) -> bool {
         matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_server_side())
+    }
+
+    /// `true` for [`Unverifiable`](Self::Unverifiable) with
+    /// [`UnverifiableReason::NotJudged`]: this check did not judge a spend
+    /// under the node's word (its cause in
+    /// [`UnverifiableReason::node_answer`]). Answered 422 [`ERR_NOT_JUDGED`];
+    /// not judged here means ask the wallet's door.
+    pub fn is_not_judged(&self) -> bool {
+        matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_not_judged())
     }
 
     /// `true` for [`Unverifiable`](Self::Unverifiable) with
@@ -475,6 +504,33 @@ impl PaymentVerifyError {
             return None;
         };
         size_decline_json(reason)
+    }
+
+    /// The JSON body of an answer that carries the wallet server's wire
+    /// ([`UnverifiableReason::node_answer`]; `None` for every other error):
+    /// `status`, `code` (this answer's code, [`response_class`](Self::response_class)),
+    /// `description` (the reason's text) and `data`, the storage server's
+    /// `data` member for member: `code` (`ERR_SPEND_REFUSED`,
+    /// `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE` or `ERR_NOT_JUDGED`),
+    /// `cause` (NOT JUDGED alone), `txid`, `input`, and `lockTime` or
+    /// `coinbaseHeight` where they apply. A host that builds its own body
+    /// answers this one with the status [`response_class`](Self::response_class)
+    /// names:
+    ///
+    /// ```rust,ignore
+    /// e if e.node_answer_body().is_some() => (e.response_class().0, e.node_answer_body().unwrap()),
+    /// ```
+    pub fn node_answer_body(&self) -> Option<serde_json::Value> {
+        let PaymentVerifyError::Unverifiable { reason } = self else {
+            return None;
+        };
+        let answer = reason.node_answer()?;
+        Some(serde_json::json!({
+            "status": "error",
+            "code": self.response_class().1,
+            "description": reason.to_string(),
+            "data": answer.data(),
+        }))
     }
 
     /// The JSON body of the 400 [`ERR_SUBJECT_NOT_LAST`] answer, for
@@ -903,6 +959,21 @@ async fn fetch_mining_tip(
     mining_tip_from(|route| async move { fetch_chaintracks(base, &route).await }).await
 }
 
+async fn fetch_tip_height(base: &str) -> Result<Option<u32>, ServiceError> {
+    tip_height_from(|route| async move { fetch_chaintracks(base, &route).await }).await
+}
+
+/// The tip's height alone: one request, the tip's header.
+async fn tip_height_from<F, Fut>(fetch: F) -> Result<Option<u32>, ServiceError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, ServiceError>>,
+{
+    Ok(Some(
+        mining_header(fetch("findChainTipHeaderHex".into()).await?)?.height,
+    ))
+}
+
 async fn mining_tip_from<F, Fut>(
     fetch: F,
 ) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError>
@@ -953,6 +1024,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlHeaderService {
     base_url: String,
+    chain: bsv_middleware_core::ChainParams,
 }
 
 impl UrlHeaderService {
@@ -964,7 +1036,17 @@ impl UrlHeaderService {
         let base = resolve_header_service(header_url)?;
         Ok(Self {
             base_url: base.to_string(),
+            chain: bsv_middleware_core::ChainParams::mainnet(),
         })
+    }
+
+    /// This service on another chain than mainnet: the parameters the
+    /// payment check judges a payment's scripts under
+    /// ([`HeaderService::chain_params`]).
+    #[must_use]
+    pub fn with_chain_params(mut self, chain: bsv_middleware_core::ChainParams) -> Self {
+        self.chain = chain;
+        self
     }
 
     /// The base URL SPV queries: trimmed, without trailing slashes.
@@ -974,8 +1056,18 @@ impl UrlHeaderService {
 }
 
 impl HeaderService for UrlHeaderService {
+    fn chain_params(&self) -> bsv_middleware_core::ChainParams {
+        self.chain.clone()
+    }
+
     async fn mining_tip(&self) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
         fetch_mining_tip(&self.base_url).await
+    }
+
+    /// One request, `GET {base}/findChainTipHeaderHex`: the tip's height
+    /// alone, without the median time's further headers.
+    async fn tip_height(&self) -> Result<Option<u32>, ServiceError> {
+        fetch_tip_height(&self.base_url).await
     }
 
     async fn merkle_root(
@@ -1101,6 +1193,10 @@ pub async fn verify_brc29_payment_verdict<H: HeaderService + ?Sized>(
 /// [`verify_brc29_payment_structural_only`] instead. For a service binding,
 /// a cached header store, or a conformance runner
 /// (`conformance/brc29-payment-vectors.json`) that answers from a fixture.
+/// The closure names no chain and no tip: the payment is judged under
+/// mainnet's activation heights, each spend at the latest activation they
+/// know; a host on another chain implements [`HeaderService`] naming its
+/// chain and calls [`verify_brc29_payment_verdict`].
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_with_header_lookup<F, Fut>(
     server_key: &str,
@@ -2001,9 +2097,9 @@ mod tests {
         assert!(asked.is_empty());
     }
 
-    /// The scripts run (0.5.0): a payment spending a proven parent locked to
-    /// a key, with no signature, is `SpendRefused`; the lookup is not asked.
-    /// 0.4.x checked the structure alone and served it.
+    /// The scripts run: a payment spending a proven parent locked to a key,
+    /// with no signature, is `SpendRefused`, answered once the proof's root,
+    /// whose height the script's era rests on, is checked.
     #[tokio::test]
     async fn test_unsigned_spend_is_refused_by_the_reader() {
         let parent = spending(&rootless(&[(1, vec![0x52])]), &[(1000, p2pkh(&[7u8; 20]))]);
@@ -2019,7 +2115,7 @@ mod tests {
             "{err}"
         );
         assert!(!err.is_server_side());
-        assert!(asked.is_empty());
+        assert_eq!(asked, vec![PROOF_HEIGHT]);
 
         // Spendable (the parent is OP_TRUE): verified, one lookup.
         let parent = spending(&rootless(&[(1, vec![0x52])]), &[(1000, OP_TRUE.to_vec())]);
@@ -2941,5 +3037,109 @@ mod mining_call_tests {
         assert!(calls.values().all(|count| *count == 1));
         assert_eq!(calls["findChainTipHeaderHex"], 1);
         println!("mining context GETs: tip=1, network=1, distinct parent headers=10 (each once)");
+    }
+
+    /// The body of an answer in the wallet server's words: the answer's own
+    /// code and the server's `data`, its members those of the server.
+    #[test]
+    fn a_node_answer_body_carries_the_code_and_the_cause() {
+        let not_judged = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::NotJudged {
+                offset: 0,
+                txid: "ab".repeat(32),
+                input: Some(1),
+                cause: "coinEraUnsettled",
+                detail: "the readings differ".into(),
+            },
+        })
+        .unwrap_err();
+        let body = not_judged.node_answer_body().unwrap();
+        assert_eq!(body["code"], "ERR_NOT_JUDGED");
+        assert_eq!(
+            body["data"],
+            serde_json::json!({"code": "ERR_NOT_JUDGED", "cause": "coinEraUnsettled",
+                "txid": "ab".repeat(32), "input": 1})
+        );
+        let not_final = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::SpendRefused {
+                offset: 0,
+                txid: "cd".repeat(32),
+                input: None,
+                why: "NonFinal { lock_time: 800051 }".into(),
+            },
+        })
+        .unwrap_err();
+        let body = not_final.node_answer_body().unwrap();
+        assert_eq!(body["code"], "ERR_PAYMENT_INVALID");
+        assert_eq!(body["data"]["code"], "ERR_NOT_FINAL");
+        assert_eq!(body["data"]["lockTime"], 800_051);
+        assert_eq!(PaymentVerifyError::NoHeaderService.node_answer_body(), None);
+    }
+
+    /// Where only the spend's era is in question the check asks the tip's
+    /// height alone: one request, the tip's header.
+    #[tokio::test]
+    async fn the_tips_height_alone_is_one_request() {
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let height = tip_height_from(|route| {
+            calls.borrow_mut().push(route.clone());
+            async move {
+                Ok(serde_json::json!({"height": 967_896, "time": 1_765_000_000,
+                    "hash": "aa".repeat(32), "previousHash": "bb".repeat(32)}))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(height, Some(967_896));
+        assert_eq!(*calls.borrow(), vec!["findChainTipHeaderHex".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod node_word_tests {
+    use super::*;
+
+    /// A spend the check did not settle under the node's word: 422
+    /// `ERR_NOT_JUDGED`, neither the server's side nor a refusal of the
+    /// payer's bytes; its cause on the wallet server's wire.
+    #[test]
+    fn a_spend_not_judged_here_is_422_and_names_its_cause() {
+        let reason = UnverifiableReason::NotJudged {
+            offset: 0,
+            txid: "ab".repeat(32),
+            input: Some(1),
+            cause: "coinEraUnsettled",
+            detail: "the coin's readings differ".into(),
+        };
+        let error = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: reason.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(error.response_class(), (422, ERR_NOT_JUDGED));
+        assert!(error.is_not_judged() && !error.is_server_side());
+        let answer = reason.node_answer().unwrap();
+        assert_eq!(
+            answer.data(),
+            serde_json::json!({
+                "code": "ERR_NOT_JUDGED", "cause": "coinEraUnsettled",
+                "txid": "ab".repeat(32), "input": 1,
+            })
+        );
+    }
+
+    /// The URL header service is mainnet's unless the host names another
+    /// chain.
+    #[test]
+    fn the_url_service_names_its_chain() {
+        let service = UrlHeaderService::resolve(Some("https://headers.example.com")).unwrap();
+        assert_eq!(
+            service.chain_params(),
+            bsv_middleware_core::ChainParams::mainnet()
+        );
+        let test = service.with_chain_params(bsv_middleware_core::ChainParams::testnet());
+        assert_eq!(
+            test.chain_params(),
+            bsv_middleware_core::ChainParams::testnet()
+        );
     }
 }

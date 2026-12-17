@@ -1063,9 +1063,16 @@ impl WorkerStorageClient {
     }
 
     /// [`internalize_action`](Self::internalize_action), its failure typed:
-    /// a refusal (`Answered`, with `data.code` such as `ERR_TX_REFUSED`:
-    /// the payment was not taken) told from no answer (`NoAnswer`: it may
-    /// have been taken).
+    /// the server's verified answer (`Answered`, its `data.code`) told from
+    /// no answer (`NoAnswer`: it may have been taken). A host ends a
+    /// payment's record only on a credit; a refusal's code chooses what it
+    /// tells its buyer, never the record's end. At the wallet storage server,
+    /// `ERR_SPEND_REFUSED` (the server's relay rules refuse the transaction
+    /// as presented: ask for a new payment, keep this payment's record),
+    /// `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE` and `ERR_NOT_JUDGED` (present
+    /// the same payment again) come before anything is stored, while
+    /// `ERR_TX_REFUSED` and `-32603` can come after the payment was stored
+    /// and may still be credited: a host handles those as `NoAnswer`.
     pub async fn internalize_action_typed(
         &mut self,
         auth: Value,

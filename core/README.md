@@ -223,8 +223,15 @@ pub enum PaymentVerdict {
 }
 ```
 
-**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read once through the
-streaming reader of bsv-rs 0.5 (0.5.0 at least; `transaction::verify_stream`), one element in hand, the scripts run; a
+**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read through the streaming
+reader of bsv-rs (`transaction::verify_stream`) twice, for its structure alone and then with its scripts run, one
+element in hand (and since 0.5.2 read whole once more by the library's in-memory reader, under the proportional parse
+budget the output check uses, at most `PAYMENT_PARSE_OVERHEAD_MULTIPLE` times its bytes, for its proofs' roots, every
+one asked of the header service before any script runs, and the settlement of each unproven coin's era), the scripts run
+under the node's standard word of the spend's era (since 0.5.2: the chain's parameters from
+`HeaderService::chain_params`, mainnet unless the host says otherwise, the tip and each proven coin's height; an
+unproven coin's era settled by the stack's interval rule, `coin_era`, an era not settled being `NotJudged`: ask the
+wallet's door); a
 refusal of the bytes names the offset and the reader's kind. A longer one is `SizeNotJudged` (above). No count bound
 lives here; the caller may bound work per input.
 

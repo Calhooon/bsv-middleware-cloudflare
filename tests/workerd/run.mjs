@@ -130,6 +130,17 @@ try {
   const refused = 'refused: the agent label must not end in \'#\' and 32 lowercase hex characters (it would be read as carrying an attempt token)'
   assert.deepEqual(plain.words, [[refused, 'Ok(())', refused], ['Won', 'Ok(())', 'Retaken']], JSON.stringify(plain))
   lines.push(`labels: one ending in '#' and 32 hex refused at the token-less take; 'host#1' Won, released, Retaken`)
+
+  // 6. The exported payment check under the node's word, in the isolate,
+  //    every payment through the key doors and the script door alike.
+  const word = await call('GET', '/node-word')
+  assert.ok(word.cases.length >= 4, JSON.stringify(word))
+  for (const c of word.cases) console.log(`node-word ${c.group}: ${c.name}: ${c.got} (wanted ${c.want})`)
+  const off = word.cases.filter(c => !c.holds)
+  assert.deepEqual(off, [], `node-word: ${off.length} of ${word.cases.length} cases off`)
+  lines.push(`node-word: ${word.cases.length} payments judged in the isolate, each as wanted`)
+  assert.equal(word.doors, word.cases.length, `node-word: ${word.doors} of ${word.cases.length} cases answered alike by the key door and the script door`)
+  lines.push(`script door: ${word.doors} cases answered in the isolate as the key door answers them`)
 } catch (e) {
   console.error('FAIL', e?.message ?? e)
   process.exitCode = 1

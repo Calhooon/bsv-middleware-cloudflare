@@ -99,6 +99,11 @@ async fn smallest_limit(p: &Payment) -> u64 {
     hi
 }
 
+
+/// The height every proven parent here is proven at: after Chronicle, so
+/// each payment's spend is of the latest era with or without a tip, and no
+/// door asks the header service for one.
+const PROVEN_AT: u32 = 950_000;
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap()
 }
@@ -261,7 +266,7 @@ fn honest(k: usize, hops: usize) -> Payment {
         prev_outputs = outputs;
         unproven.push(raw);
     }
-    let beef = beef(&parent, &unproven, 800_000, &root);
+    let beef = beef(&parent, &unproven, PROVEN_AT, &root);
     let mut shown = root;
     shown.reverse();
     Payment {
@@ -272,15 +277,15 @@ fn honest(k: usize, hops: usize) -> Payment {
         beef,
         output_index: 0,
         required: REQUIRED,
-        roots: HashMap::from([(800_000, to_hex(&shown))]),
+        roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
     }
 }
 
-fn beef(parent: &[u8], unproven: &[Vec<u8>], height: u64, root: &[u8; 32]) -> Vec<u8> {
+fn beef(parent: &[u8], unproven: &[Vec<u8>], height: u32, root: &[u8; 32]) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u32_le(0xefbe_0002)
         .write_var_int(1)
-        .write_var_int(height)
+        .write_var_int(u64::from(height))
         .write_bytes(&[1, 1, 0, 2])
         .write_bytes(root)
         .write_var_int(1 + unproven.len() as u64)
@@ -359,7 +364,7 @@ fn hostile(n: usize) -> (Payment, u64) {
     let mut unlock = Script::new();
     unlock.write_bin(&sig);
     let raw = serialize(2, &inputs, &[unlock.to_binary()], &outputs, 0);
-    let beef = beef(&parent, &[raw], 800_000, &root);
+    let beef = beef(&parent, &[raw], PROVEN_AT, &root);
     let mut shown = root;
     shown.reverse();
     (
@@ -371,7 +376,7 @@ fn hostile(n: usize) -> (Payment, u64) {
             beef,
             output_index: 0,
             required: REQUIRED,
-            roots: HashMap::from([(800_000, to_hex(&shown))]),
+            roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
         },
         work,
     )
@@ -627,10 +632,13 @@ async fn mining_refusals_reach_the_correct_class() {
     refusal(
         &shaped(
             std::slice::from_ref(&spending),
-            &[TxOutput {
-                satoshis: 1000,
-                script: p2sh,
-            }],
+            &[
+                output.clone(),
+                TxOutput {
+                    satoshis: 0,
+                    script: p2sh,
+                },
+            ],
             0,
         ),
         tip,
@@ -732,14 +740,22 @@ async fn mining_refusals_reach_the_correct_class() {
         &[output],
         0,
     );
-    // Two one-leaf BUMPs, two proven parents, one subject.
+    // Two one-leaf BUMPs, two proven parents, one subject; the headers
+    // carry both roots.
     let mut w = Writer::new();
     w.write_u32_le(0xefbe_0002).write_var_int(2);
-    for r in [root, second_root] {
-        w.write_var_int(800_000)
+    for (height, r) in [(PROVEN_AT, root), (PROVEN_AT + 1, second_root)] {
+        w.write_var_int(u64::from(height))
             .write_bytes(&[1, 1, 0, 2])
             .write_bytes(&r);
     }
+    p.roots = [(PROVEN_AT, root), (PROVEN_AT + 1, second_root)]
+        .into_iter()
+        .map(|(height, mut shown)| {
+            shown.reverse();
+            (height, to_hex(&shown))
+        })
+        .collect();
     w.write_var_int(3)
         .write_bytes(&[1, 0])
         .write_bytes(&parent)
@@ -805,21 +821,66 @@ fn duplicating(element: u32) -> Payment {
         sender,
         prefix,
         suffix,
-        beef: beef(&parent, &[raw], 800_000, &root),
+        beef: beef(&parent, &[raw], PROVEN_AT, &root),
         output_index: 0,
         required: REQUIRED,
-        roots: HashMap::from([(800_000, to_hex(&shown))]),
+        roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
     }
 }
 
-/// Peak `2 * 500_001 = 1_000_002` bytes: past the default by two.
-const OVER_THE_DEFAULT: u32 = 500_001;
+/// Peak `2 * (499_969 + 32) = 1_000_002` bytes on the node's count (each
+/// element's bytes and 32 bytes of its own): past the default by two.
+const OVER_THE_DEFAULT: u32 = 499_969;
 
 const HEADERS: Option<&str> = Some("https://headers.example.com");
 
 /// Every adapter door, the existing ones with their signatures unchanged:
 /// the answer of each for `p` (the URL doors are never asked for a root
 /// here: a decline, an underpayment and a wrong script are answered first).
+/// The adapter doors that take a header service or a lookup closure: the
+/// answer of each for `p`, its roots answered from `p.roots`.
+async fn service_doors(
+    p: &Payment,
+) -> Vec<(
+    &'static str,
+    Result<u64, bsv_middleware_cloudflare::PaymentVerifyError>,
+)> {
+    use bsv_middleware_cloudflare as a;
+    let lookup = |height: u32| {
+        let answer = p
+            .roots
+            .get(&height)
+            .cloned()
+            .ok_or_else(|| "none".to_string());
+        async move { answer }
+    };
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    let (k, s, pre, suf, b, i, r) = (
+        p.server_key.as_str(),
+        p.sender.as_str(),
+        p.prefix.as_str(),
+        p.suffix.as_str(),
+        p.beef.as_slice(),
+        p.output_index,
+        p.required,
+    );
+    vec![
+        (
+            "verify_brc29_payment_with_header_lookup",
+            a::verify_brc29_payment_with_header_lookup(k, s, pre, suf, b, i, r, lookup).await,
+        ),
+        (
+            "verify_brc29_payment_verdict",
+            a::verify_brc29_payment_verdict(k, s, pre, suf, b, i, r, Some(&service))
+                .await
+                .and_then(a::accept_verdict),
+        ),
+    ]
+}
+
 async fn adapter_doors(
     p: &Payment,
 ) -> Vec<(
@@ -926,13 +987,16 @@ async fn adapter_doors(
 }
 
 #[tokio::test]
-async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_every_adapter_door() {
+async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_the_service_doors() {
     assert_eq!(
         bsv_middleware_cloudflare::DEFAULT_STACK_MEMORY_LIMIT,
         1_000_000
     );
     let p = duplicating(OVER_THE_DEFAULT);
-    for (door, answer) in adapter_doors(&p).await {
+    // Every door asks each proof's root before a script runs: the doors
+    // that take a service or a lookup answer it here; a URL door asks its
+    // header service over `fetch`, which a native test does not reach.
+    for (door, answer) in service_doors(&p).await {
         let error = answer.expect_err(door);
         assert!(
             matches!(
@@ -1014,11 +1078,14 @@ fn assert_not_judged_422(
 }
 
 #[tokio::test]
-async fn each_memory_resource_is_not_judged_422_with_its_body_at_every_adapter_door() {
+async fn each_memory_resource_is_not_judged_422_with_its_body_at_the_service_doors() {
     let mut shown = false;
     for (resource, p, txid, attempted) in memory_declines() {
-        let doors = adapter_doors(&p).await;
-        assert_eq!(doors.len(), 9);
+        // Every door asks each proof's root before a script runs: the doors
+        // that take a service or a lookup answer it here; a URL door asks its
+        // header service over `fetch`, which a native test does not reach.
+        let doors = service_doors(&p).await;
+        assert_eq!(doors.len(), 2);
         for (door, answer) in doors {
             let error = answer.expect_err(door);
             assert_not_judged_422(door, &error, &txid, &resource, attempted);
@@ -1042,7 +1109,7 @@ fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
 
 /// One description whether the transaction named is the payment itself (its
 /// own input 1 ran the script) or an unproven ancestor of it: the 422 body at
-/// every adapter door carries the same sentence, naming that transaction.
+/// every door carries the same sentence, naming that transaction.
 #[tokio::test]
 async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ancestor() {
     for ancestor in [false, true] {
@@ -1053,8 +1120,11 @@ async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ances
         } else {
             "the payment itself"
         };
-        let doors = adapter_doors(&p).await;
-        assert_eq!(doors.len(), 9);
+        // Every door asks each proof's root before a script runs: the doors
+        // that take a service or a lookup answer it here; a URL door asks its
+        // header service over `fetch`, which a native test does not reach.
+        let doors = service_doors(&p).await;
+        assert_eq!(doors.len(), 2);
         let mut shown = Value::Null;
         for (door, answer) in doors {
             let error = answer.expect_err(door);
@@ -1075,7 +1145,11 @@ async fn a_script_that_judges_false_is_still_the_payers_400_at_every_adapter_doo
     for ancestor in [false, true] {
         let (lock, _) = memory_lock("false");
         let (p, txid) = declining(lock, ancestor);
-        for (door, answer) in adapter_doors(&p).await {
+        // A refused script rests on its coin's era, so every door asks the
+        // proof's root before it answers: the doors that take a service or a
+        // lookup answer it here; a URL door asks its header service over
+        // `fetch`, which a native test does not reach.
+        for (door, answer) in service_doors(&p).await {
             let error = answer.expect_err(door);
             assert!(
                 matches!(
@@ -1104,9 +1178,10 @@ async fn a_script_that_judges_false_is_still_the_payers_400_at_every_adapter_doo
 #[tokio::test]
 async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
     use bsv_middleware_cloudflare::PaymentVerifyError;
-    // One satoshi short of the quote: a spend the budget admits runs its
-    // scripts to the end and is answered on its output before any root is
-    // asked; a spend the budget declines is answered at the decline.
+    // One satoshi short of the quote: the output's word, from the bytes
+    // alone, before any root is asked or any script run, whatever the
+    // budget; at the quote, a spend the budget declines is answered at the
+    // decline and one it admits runs to the end.
     let mut p = duplicating(OVER_THE_DEFAULT);
     p.required += 1;
     for limit in [1_000_002, 8_000_000] {
@@ -1149,11 +1224,21 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
     }
     for (door, answer) in adapter_doors(&p).await {
         let error = answer.expect_err(door);
+        assert!(
+            matches!(error, PaymentVerifyError::Underpaid { .. }),
+            "{door}: {error:?}"
+        );
+    }
+    p.required -= 1;
+    // Every door asks each proof's root before a script runs: the doors
+    // that take a service or a lookup answer it here; a URL door asks its
+    // header service over `fetch`, which a native test does not reach.
+    for (door, answer) in service_doors(&p).await {
+        let error = answer.expect_err(door);
         assert!(error.is_memory_decline(), "{door}: {error:?}");
     }
     // At the quote, through the lookup the adapter's slice doors share with the
     // core: Verified under a larger budget.
-    p.required -= 1;
     let service = LookupFn(|height| {
         let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
         async move { Ok(answer) }
@@ -1178,8 +1263,8 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door() {
-    // Peak 1,000,000 bytes: at the budget, not past it.
-    let p = duplicating(500_000);
+    // Peak 1,000,000 bytes on the node's count: at the budget, not past it.
+    let p = duplicating(499_968);
     let lookup = |height: u32| {
         let answer = p
             .roots
@@ -1217,7 +1302,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
     let attempted = match resource {
         "Stack" => {
             lock.write_opcode(0x00)
-                .write_number(500_001)
+                .write_number(499_969)
                 .write_opcode(0x80)
                 .write_opcode(0x76)
                 .write_opcode(0x6d);
@@ -1226,7 +1311,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
         "AltStack" => {
             for _ in 0..2 {
                 lock.write_opcode(0x00)
-                    .write_number(500_001)
+                    .write_number(499_969)
                     .write_opcode(0x80)
                     .write_opcode(0x6b);
             }
@@ -1237,7 +1322,8 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
                 .write_number(1_000_001)
                 .write_opcode(0x80)
                 .write_opcode(0x75);
-            1_000_001
+            // The node's count: the element's bytes and 32 of its own.
+            1_000_033
         }
         "false" => {
             lock.write_opcode(0x00);
@@ -1325,10 +1411,10 @@ fn declining(lock: Vec<u8>, ancestor: bool) -> (Payment, String) {
             sender,
             prefix,
             suffix,
-            beef: beef(&parent, &unproven, 800_000, &root),
+            beef: beef(&parent, &unproven, PROVEN_AT, &root),
             output_index: 0,
             required: REQUIRED,
-            roots: HashMap::from([(800_000, to_hex(&shown))]),
+            roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
         },
         to_hex(&t_shown),
     )
@@ -1341,7 +1427,10 @@ fn memory_declines() -> Vec<(String, Payment, String, u64)> {
         for ancestor in [false, true] {
             let (lock, attempted) = memory_lock(resource);
             let (p, txid) = declining(lock, ancestor);
-            cases.push((resource.to_string(), p, txid, attempted));
+            // The node's count is one budget over both stacks and every
+            // element: each decline is reported as the stack's.
+            let reported = "Stack";
+            cases.push((reported.to_string(), p, txid, attempted));
         }
     }
     cases
@@ -1396,7 +1485,7 @@ fn padded_with(lock: Vec<u8>, len: usize) -> Payment {
             }],
             0,
         );
-        (beef(&parent, &[raw], 800_000, &root), root)
+        (beef(&parent, &[raw], PROVEN_AT, &root), root)
     };
     let (first, _) = build(len / 2);
     let filler = len / 2 + len - first.len();
@@ -1416,7 +1505,7 @@ fn padded_with(lock: Vec<u8>, len: usize) -> Payment {
         beef: bytes,
         output_index: 0,
         required: REQUIRED,
-        roots: HashMap::from([(800_000, to_hex(&shown))]),
+        roots: HashMap::from([(PROVEN_AT, to_hex(&shown))]),
     }
 }
 
@@ -1872,7 +1961,10 @@ async fn every_other_answer_is_unchanged_at_the_adapter() {
         .write_opcode(0x6d)
         .write_opcode(0x51);
     let declining = padded_with(lock.to_binary(), LIMIT);
-    for (door, answer) in adapter_doors(&declining).await {
+    // Every door asks each proof's root before a script runs: the doors
+    // that take a service or a lookup answer it here; a URL door asks its
+    // header service over `fetch`, which a native test does not reach.
+    for (door, answer) in service_doors(&declining).await {
         let error = answer.expect_err(door);
         assert_eq!(
             error.response_class(),
@@ -1881,8 +1973,10 @@ async fn every_other_answer_is_unchanged_at_the_adapter() {
         );
         assert_eq!(error.size_decline_body(), None, "{door}");
     }
+    // A refused script: the doors that take a service or a lookup (a URL
+    // door asks its header service for the proof's root first, over `fetch`).
     let false_script = padded_with(vec![0x00], LIMIT);
-    for (door, answer) in adapter_doors(&false_script).await {
+    for (door, answer) in service_doors(&false_script).await {
         let error = answer.expect_err(door);
         assert_eq!(
             error.response_class(),
