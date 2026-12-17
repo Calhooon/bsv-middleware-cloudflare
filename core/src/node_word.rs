@@ -616,4 +616,94 @@ mod tests {
         let stop = settle(&judgment, Some(&bundle), &"11".repeat(32)).expect("not taken");
         assert!(matches!(stop.settled, Settled::NotJudged { cause, .. } if cause == OTHER));
     }
+
+    /// Runs in every era, with some work: `OP_1 OP_DROP` five times, `OP_1`.
+    const SOME_WORK: &[u8] = &[
+        0x51, 0x75, 0x51, 0x75, 0x51, 0x75, 0x51, 0x75, 0x51, 0x75, 0x51,
+    ];
+
+    /// The work one other reading of `SOME_WORK` spends, by the library's
+    /// one-input door under the era before Chronicle.
+    fn one_readings_work(judgment: &Judgment, bundle: &Bundle, subject: &str) -> u64 {
+        let id = Txid::from_hex(subject).unwrap();
+        let held = bundle.0.get(&id).unwrap();
+        let prepared = SpendingTransaction::from_bytes(&held.raw).unwrap();
+        let rules = judgment.rules(Era::AfterGenesis).unwrap();
+        prepared
+            .verify_input(0, SOME_WORK, 10_000, &rules)
+            .unwrap()
+            .work_spent
+    }
+
+    /// A transaction's other readings are held to its one work total: each
+    /// input's reading inside the per-input bound, three together past the
+    /// transaction's, and the input whose reading crosses it is not judged
+    /// (`workBudget`), naming that input.
+    #[test]
+    fn a_transactions_other_readings_stop_at_its_work_total() {
+        let unbounded = Judgment {
+            chain: ChainParams::mainnet(),
+            tip: Some(967_896),
+            highest: Some(900_000),
+            memory_limit: 1_000_000,
+            work_limit: None,
+        };
+        let (bytes, subject) = payment(&[SOME_WORK, SOME_WORK, SOME_WORK]);
+        let bundle = Bundle::read(&bytes).expect("the reader reads it");
+        assert!(settle(&unbounded, Some(&bundle), &subject).is_none());
+        let w = one_readings_work(&unbounded, &bundle, &subject);
+        assert!(w > 1, "{w}");
+        // Each reading within the bound; two together past it.
+        let limit = w + w / 2;
+        let bounded = Judgment {
+            work_limit: Some(limit),
+            ..unbounded
+        };
+        let stop = settle(&bounded, Some(&bundle), &subject).expect("not taken");
+        assert_eq!(stop.txid, subject);
+        assert_eq!(stop.input, 1);
+        assert!(
+            matches!(stop.settled, Settled::NotJudged { cause, .. } if cause == WORK_BUDGET),
+            "{stop:?}"
+        );
+    }
+
+    /// The bundle holds one copy of each transaction, the first written, as
+    /// the stream verifier does: a payment with a transaction written again
+    /// settles as the same payment written once.
+    #[test]
+    fn a_repeated_transaction_settles_as_the_bundle_without_the_repeat() {
+        let judgment = Judgment {
+            chain: ChainParams::mainnet(),
+            tip: Some(967_896),
+            highest: Some(900_000),
+            memory_limit: 1_000_000,
+            work_limit: None,
+        };
+        for locks in [&[ANY_ERA][..], &[NEWER_ONLY][..]] {
+            let (once, subject) = payment(locks);
+            // The proven parent written again, raw, with no proof, before the
+            // subject: entries 0 (parent), 1 (creator), then the repeat.
+            let parent = raw(&[([0xA0; 32], 0)], &[ANY_ERA, ANY_ERA]);
+            let mut twice = once.clone();
+            // The entry count is the byte after the BUMP: 3 entries become 4.
+            let count_at = 4 + 1 + bsv_sdk::primitives::to_var_int(900_000).len() + 4 + 32;
+            assert_eq!(twice[count_at], 3);
+            twice[count_at] = 4;
+            let subject_raw = {
+                let b = Bundle::read(&once).unwrap();
+                b.0.get(&Txid::from_hex(&subject).unwrap())
+                    .unwrap()
+                    .raw
+                    .clone()
+            };
+            let at = twice.len() - subject_raw.len() - 1;
+            let mut repeat = vec![0u8];
+            repeat.extend_from_slice(&parent);
+            twice.splice(at..at, repeat);
+            let a = settle(&judgment, Some(&Bundle::read(&once).unwrap()), &subject);
+            let b = settle(&judgment, Some(&Bundle::read(&twice).unwrap()), &subject);
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "{locks:?}");
+        }
+    }
 }

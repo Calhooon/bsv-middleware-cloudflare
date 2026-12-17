@@ -2984,4 +2984,196 @@ mod tests {
             "the forged root at the honest height is held to the header"
         );
     }
+
+    /// A header service answering `root` at every height and `tip` as its
+    /// mining tip, recording the heights asked and counting the tips.
+    struct EraStub {
+        root: String,
+        tip: Option<u32>,
+        roots_asked: RefCell<Vec<u32>>,
+        tips_asked: std::cell::Cell<u32>,
+    }
+    impl EraStub {
+        fn new(root: &str, tip: Option<u32>) -> Self {
+            Self {
+                root: root.to_string(),
+                tip,
+                roots_asked: RefCell::new(Vec::new()),
+                tips_asked: std::cell::Cell::new(0),
+            }
+        }
+    }
+    impl HeaderService for EraStub {
+        async fn mining_tip(&self) -> Result<Option<ChainTip>, ServiceError> {
+            self.tips_asked.set(self.tips_asked.get() + 1);
+            Ok(self.tip.map(|h| {
+                ChainTip::new(h, 1_700_000_000)
+                    .with_genesis_height(620_538)
+                    .with_csv_height(419_328)
+            }))
+        }
+        async fn merkle_root(&self, height: u32) -> Result<Option<MerkleRoot>, ServiceError> {
+            self.roots_asked.borrow_mut().push(height);
+            Ok(Some(MerkleRoot::new(&self.root)))
+        }
+    }
+
+    async fn full_with(beef: &[u8], service: &EraStub) -> PaymentVerdict {
+        verify_brc29_payment(
+            SERVER_KEY,
+            &sender_identity(),
+            "prefix",
+            "suffix",
+            beef,
+            0,
+            1000,
+            Some(service),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// `beef` (a V2 BEEF as `beef_written` writes it, or the same under an
+    /// Atomic prefix) with a txid-only entry of `id` written at entry
+    /// `position`.
+    fn with_id_only_at(
+        txs: &[&Transaction],
+        proven: usize,
+        id: &Transaction,
+        position: usize,
+    ) -> Vec<u8> {
+        use bsv_sdk::primitives::{sha256d, to_var_int};
+        let mut v = bsv_sdk::transaction::BEEF_V2.to_le_bytes().to_vec();
+        v.push(1);
+        v.extend(to_var_int(u64::from(PROOF_HEIGHT)));
+        v.extend_from_slice(&[1, 1, 0, 2]);
+        v.extend_from_slice(&sha256d(&txs[proven].to_binary()));
+        v.extend(to_var_int(txs.len() as u64 + 1));
+        for (i, tx) in txs.iter().enumerate() {
+            if i == position {
+                v.push(2);
+                v.extend_from_slice(&sha256d(&id.to_binary()));
+            }
+            v.extend_from_slice(if i == proven { &[1, 0][..] } else { &[0][..] });
+            v.extend_from_slice(&tx.to_binary());
+        }
+        if position >= txs.len() {
+            v.push(2);
+            v.extend_from_slice(&sha256d(&id.to_binary()));
+        }
+        v
+    }
+
+    /// A version-2 spend of a proven `OP_TRUE` coin whose unlocking script
+    /// is not push-only (`OP_NOP`), paying the price: refused under the
+    /// node's word below Chronicle, taken at or past it.
+    fn era_sensitive_payment() -> (Transaction, Transaction) {
+        let parent = proven_parent(OP_TRUE.to_vec(), 1000);
+        let mut subject = rootless(&[(1000, our_script_bytes())]);
+        subject.set_version(2);
+        let mut input = bsv_sdk::transaction::TransactionInput::new(parent.txid(), 0);
+        input.unlocking_script =
+            Some(bsv_sdk::script::UnlockingScript::from_binary(&[0x61]).unwrap());
+        subject.inputs_mut().push(input);
+        (parent, subject)
+    }
+
+    /// `verdict` with the byte offset it names set to zero: an entry written
+    /// before the refused one moves it.
+    fn sans_offset(verdict: PaymentVerdict) -> PaymentVerdict {
+        match verdict {
+            PaymentVerdict::Unverifiable {
+                reason:
+                    UnverifiableReason::SpendRefused {
+                        txid, input, why, ..
+                    },
+            } => PaymentVerdict::Unverifiable {
+                reason: UnverifiableReason::SpendRefused {
+                    offset: 0,
+                    txid,
+                    input,
+                    why,
+                },
+            },
+            other => other,
+        }
+    }
+
+    /// The subject is the transaction the verifier judges, whatever entry
+    /// is written after it: a txid-only entry anywhere in the bundle, after
+    /// the payment included, leaves the tip's question and the answer as
+    /// they are for the same payment without it.
+    #[tokio::test]
+    async fn an_id_only_entry_anywhere_leaves_the_tip_and_the_answer_as_without_it() {
+        let (parent, subject) = era_sensitive_payment();
+        let (plain, root) = beef_written(&[&parent, &subject], 0);
+        let without = EraStub::new(&root, Some(900_000));
+        let answer = sans_offset(full_with(&plain, &without).await);
+        assert!(
+            matches!(reason_of(&answer), UnverifiableReason::SpendRefused { .. }),
+            "{answer:?}"
+        );
+        assert_eq!(without.tips_asked.get(), 1);
+        for position in 0..=2 {
+            let bytes = with_id_only_at(&[&parent, &subject], 0, &parent, position);
+            let with = EraStub::new(&root, Some(900_000));
+            assert_eq!(
+                sans_offset(full_with(&bytes, &with).await),
+                answer,
+                "id-only entry at {position}"
+            );
+            assert_eq!(
+                with.tips_asked.get(),
+                1,
+                "the tip asked, id-only entry at {position}"
+            );
+            let named = atomic(&subject, &bytes);
+            let with = EraStub::new(&root, Some(900_000));
+            assert_eq!(
+                sans_offset(full_with(&named, &with).await),
+                answer,
+                "atomic, id-only entry at {position}"
+            );
+            assert_eq!(
+                with.tips_asked.get(),
+                1,
+                "atomic: the tip asked, id-only entry at {position}"
+            );
+        }
+    }
+
+    /// No height decides an answer before its root is checked: a refused
+    /// spend whose coin's era rests on a proof's height has that proof's
+    /// root asked first, and a root the header does not carry is the
+    /// mismatch, whatever the height would have made of the spend.
+    #[tokio::test]
+    async fn a_refusal_resting_on_a_proofs_height_asks_its_root_first() {
+        const OLDER_ONLY: &[u8] = &[0x00, 0x63, 0x65, 0x68, 0x51];
+        let parent = proven_parent(OP_TRUE.to_vec(), 1000);
+        let creator = spending(&parent, &[(1000, OLDER_ONLY.to_vec())]);
+        let subject = spending(&creator, &[(1000, our_script_bytes())]);
+        let (bytes, root) = beef_written(&[&parent, &creator, &subject], 0);
+        let forged = EraStub::new(&"00".repeat(32), Some(967_896));
+        assert_eq!(
+            full_with(&bytes, &forged).await,
+            PaymentVerdict::RootMismatch {
+                height: PROOF_HEIGHT,
+                root: root.clone()
+            }
+        );
+        assert_eq!(*forged.roots_asked.borrow(), vec![PROOF_HEIGHT]);
+        // The same payment with its root the header's: the era is settled on
+        // the checked height.
+        let honest = EraStub::new(&root, Some(967_896));
+        let answer = full_with(&bytes, &honest).await;
+        assert!(
+            matches!(
+                reason_of(&answer),
+                UnverifiableReason::NotJudged { cause, .. } if *cause == crate::coin_era::COIN_ERA_UNSETTLED
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(*honest.roots_asked.borrow(), vec![PROOF_HEIGHT]);
+    }
 }
