@@ -272,11 +272,21 @@ a fixture (`LookupFn` wraps a closure).
 **The stores are traits.** `PaymentPrefixStore` binds a derivation prefix to its first subject txid
 permanently (M14, BRC-105). `claim_prefix` returns `PrefixClaim::{Won, Retaken, SameTransaction,
 OtherTransaction, Unknown}`. Only `Won` and `Retaken` proceed to the wallet. A released record can be
-re-taken only by its own txid; held and served records refuse even that txid. `release_prefix`
-retains the binding forever. `Retaken` is a re-take of a released attempt answered by a store whose
+re-taken only by its own txid; held and served records refuse even that txid. Every release
+retains the binding forever. Since 0.5.1 a release frees only the attempt that took the claim:
+`take_prefix` hands back a `PrefixHold` (prefix, txid, `AttemptToken`) for `Won` or `Retaken`, and
+`release_hold(hold)` consumes it, answering `HoldRelease::Freed`, or `Unchanged` when the hold is not
+that attempt's any more (released already, re-taken by another attempt). Both are provided methods:
+a store that implements only `claim_prefix` and `release_prefix` (now deprecated) still compiles, its
+holds carry no token and its release answers `Unbound`, and the conformance kit's
+`LAW_PREFIX_ATTEMPT` fails it. `Retaken` is a re-take of a released attempt answered by a store whose
 re-take is exact, used by every door that shares the wallet identity: on it alone a door serves a
 wallet answer of `accepted: true, isMerge: true`. Any other store answers a re-take `Won`. The adapter
 provides `D1PrefixStore` (D1, answers `Retaken`) and `KvPrefixStore` (KV, answers `Won`).
+`D1PrefixStore` and `MemoryStore` bind a release to its attempt; `KvPrefixStore` keeps the provided
+methods (its holds carry no token, its release frees by prefix and transaction and answers `Unbound`):
+a host that needs the binding keeps its payment prefixes in `D1PrefixStore`. The adapter's repository
+does not run this kit on `KvPrefixStore`.
 
 **What a backend must offer.** A claim is one indivisible step against the backend: a
 compare-and-set, an upsert under a unique key read back in the same transaction, or a

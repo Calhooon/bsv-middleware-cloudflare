@@ -7,7 +7,13 @@
 //! A store that never lets two claims win but answers `Err` after waiting
 //! keeps every law at the defaults and fails at a raised bound.
 
+// These stores implement and call `release_prefix`, the release with no
+// attempt, as hosts did before 0.5.1.
+#![allow(deprecated)]
 #![cfg(feature = "conformance")]
+
+#[path = "support/attempts.rs"]
+mod attempts;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -158,8 +164,12 @@ impl PaymentNonceStore for RacyRetake {
 fn a_store_whose_retake_is_read_await_write_is_caught_by_the_retake_law_of_each_trait() {
     let store = RacyRetake::default();
     let fail = |on: bool| store.fail.set(on);
-    let v = conformance::block_on(conformance::prefix_store(&store, "rt").fault(&fail).run())
-        .unwrap_err();
+    let v = conformance::block_on(
+        conformance::prefix_store(&attempts::bound(&store), "rt")
+            .fault(&fail)
+            .run(),
+    )
+    .unwrap_err();
     eprintln!("prefix: {v}");
     assert_eq!(
         (v.law, v.n, v.schedule),
@@ -223,7 +233,7 @@ fn memory_store_keeps_the_retake_law_of_each_trait_at_raised_bounds() {
         conformance::block_on(conformance::nonce_retake(&store, "mem", n)).unwrap();
     }
     let report = conformance::block_on(
-        conformance::prefix_store(&store, "mem-raised")
+        conformance::prefix_store(&attempts::bound(&store), "mem-raised")
             .sizes(&sizes)
             .held_passes(256)
             .run(),
@@ -292,13 +302,18 @@ fn a_store_that_races_only_above_33_claims_is_caught_once_the_sizes_are_raised()
     let store = RacesAbove33::default();
     let fail = |on: bool| store.fail.set(on);
     // At the default sizes (2 to 33) it keeps every law ...
-    conformance::block_on(conformance::prefix_store(&store, "d").fault(&fail).run()).unwrap();
+    conformance::block_on(
+        conformance::prefix_store(&attempts::bound(&store), "d")
+            .fault(&fail)
+            .run(),
+    )
+    .unwrap();
     // ... and at N = 34 it is caught.
     let store = RacesAbove33::default();
     let fail = |on: bool| store.fail.set(on);
     let raised: Vec<usize> = (2..=64).collect();
     let v = conformance::block_on(
-        conformance::prefix_store(&store, "r")
+        conformance::prefix_store(&attempts::bound(&store), "r")
             .fault(&fail)
             .sizes(&raised)
             .run(),
@@ -380,6 +395,7 @@ impl PaymentPrefixStore for StolenLease {
 fn lease_run(steal_after: usize, held: Option<usize>) -> Result<conformance::Report, Violation> {
     let store = StolenLease::new(steal_after);
     let fail = |on: bool| store.fail.set(on);
+    let store = attempts::bound(&store);
     let kit = conformance::prefix_store(&store, "lease").fault(&fail);
     let kit = match held {
         Some(passes) => kit.held_passes(passes),
@@ -505,6 +521,7 @@ fn busy_run(
 ) -> Result<conformance::Report, Violation> {
     let store = Busy::new(400);
     let fail = |on: bool| store.fail.set(on);
+    let store = attempts::bound(&store);
     let kit = conformance::prefix_store(&store, "busy").fault(&fail);
     let kit = match sizes {
         Some(sizes) => kit.sizes(sizes),
@@ -521,7 +538,7 @@ fn busy_run(
 fn a_store_that_answers_err_after_waiting_keeps_the_defaults_and_fails_a_raised_bound() {
     // At the defaults its waits stay under 400 polls: every law.
     let report = busy_run(None, None).unwrap();
-    assert_eq!(report.checked.len(), 6 * conformance::SIZES.len() + 1);
+    assert_eq!(report.checked.len(), 6 * conformance::SIZES.len() + 2);
     // With N up to 128, the claims queued behind the lock wait more than
     // 400 polls, and one gives up: an `Err` under contention, a violation.
     let raised: Vec<usize> = (2..=128).collect();

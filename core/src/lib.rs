@@ -110,8 +110,8 @@ pub use payment_verify::{
 pub use spv::{check_roots, decide_root, RootDecision, RootsOutcome};
 #[allow(deprecated)]
 pub use store::{
-    ClaimStore, MemoryStore, PaymentNonceStore, PaymentPrefixStore, PrefixClaim, StoreError,
-    PAYMENT_NONCE_SCOPE,
+    AttemptToken, ClaimStore, HoldRelease, MemoryStore, PaymentNonceStore, PaymentPrefixStore,
+    PrefixClaim, PrefixHold, PrefixTake, StoreError, PAYMENT_NONCE_SCOPE,
 };
 pub use types::{AuthContext, BsvPayment, PaymentContext};
 pub use verdict::{PaymentFault, PaymentVerdict, UnverifiableReason, VerifiedPayment};

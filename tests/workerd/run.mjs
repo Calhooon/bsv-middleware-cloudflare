@@ -11,6 +11,14 @@
 //      the rest SameTransaction); one prefix and N txids (one Won, the rest
 //      OtherTransaction, then the winner bound for every later claim); one
 //      idempotency key (one true).
+//   4. A release frees only the attempt that took the claim: take, release,
+//      a re-take by a second attempt, the first attempt's release again
+//      (Unchanged), and the second still holds; `agent` on a row the
+//      token-carrying take wrote (`<label>#<32 hex>`) and on a plain nonce
+//      row (as its caller gave it, untouched by a take of that key).
+//   5. A label ending in `#` and 32 lowercase hex characters is refused at
+//      the token-less take; one holding `#` elsewhere is taken, released
+//      by the release with no token, and taken again.
 // Nothing leaves this process; Miniflare is disposed on every exit path.
 //
 //   worker-build --release        (worker-build 0.8.4; writes build/)
@@ -52,7 +60,8 @@ try {
   const kit = await call('GET', `/kit?ns=${ns}`)
   assert.equal(kit.prefix.pass, true, JSON.stringify(kit.prefix))
   assert.deepEqual(kit.prefix.skipped, [])
-  assert.equal(kit.prefix.checked.length, 6 * KIT_SIZES.length + 2)
+  assert.equal(kit.prefix.checked.length, 6 * KIT_SIZES.length + 3)
+  assert.deepEqual(kit.prefix.checked.at(-1), ['prefix: a release frees only its own attempt', 1])
   assert.equal(kit.claim.pass, true, JSON.stringify(kit.claim))
   assert.deepEqual(kit.claim.skipped, [])
   assert.equal(kit.claim.checked.length, 5 * KIT_SIZES.length + 1)
@@ -101,6 +110,26 @@ try {
     assert.equal(keys.filter(a => a.won === false).length, n - 1, JSON.stringify(keys))
     lines.push(`N=${n} requests: one txid 1 Won + ${n - 1} SameTransaction; ${n} txids 1 Won + ${n - 1} OtherTransaction, winner bound after; one key 1 true + ${n - 1} false`)
   }
+
+  // 4. A release frees only the attempt that took the claim.
+  const late = await call('POST', `/late-release?prefix=${encodeURIComponent(`${ns}/late`)}&txid=${hex64()}`)
+  assert.deepEqual(late.words, ['Won', 'Freed', 'Retaken', 'Unchanged', 'SameTransaction'], JSON.stringify(late))
+  const agents = await call('POST', `/agents?prefix=${encodeURIComponent(`${ns}/gate`)}&key=${encodeURIComponent(`${ns}/key`)}`)
+  assert.match(agents.token, /^[0-9a-f]{32}$/)
+  assert.equal(agents.onPlain, 'Unknown')
+  assert.deepEqual(agents.rows, [
+    { nonce: `${ns}/gate`, agent: `door-label#${agents.token}` },
+    { nonce: `${ns}/key`, agent: 'host:own-state#1' },
+  ])
+  lines.push(`attempt: take Won, release Freed, re-take Retaken, the first attempt's release again Unchanged, then SameTransaction; agent on a take's row door-label#<32 hex>, on a plain nonce row as given`)
+
+  // 5. One rule tells a label from a token: a label that would read as
+  //    carrying one is refused at the token-less take; one holding `#`
+  //    elsewhere is taken and freed by the release with no token.
+  const plain = await call('POST', `/plain-labels?prefix=${encodeURIComponent(`${ns}/plain`)}&txid=${hex64()}`)
+  const refused = 'refused: the agent label must not end in \'#\' and 32 lowercase hex characters (it would be read as carrying an attempt token)'
+  assert.deepEqual(plain.words, [[refused, 'Ok(())', refused], ['Won', 'Ok(())', 'Retaken']], JSON.stringify(plain))
+  lines.push(`labels: one ending in '#' and 32 hex refused at the token-less take; 'host#1' Won, released, Retaken`)
 } catch (e) {
   console.error('FAIL', e?.message ?? e)
   process.exitCode = 1

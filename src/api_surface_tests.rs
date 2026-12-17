@@ -187,6 +187,26 @@ fn the_auth_and_payment_types_keep_their_paths_and_fields() {
             let _: (&Vec<String>, &String) = (txids, debug);
         }
     }
+
+    // 0.8.2: a storage call's failure, typed; a claim's hold.
+    {
+        use crate::{ErrorAnswer, HoldRelease, PrefixHold, PrefixTake, StorageCallError};
+        let answer = ErrorAnswer::from_error_object(serde_json::json!({"code": -32602}));
+        let typed = StorageCallError::Answered(Box::new(answer));
+        assert_eq!(typed.answer().and_then(|a| a.code), Some(-32602));
+        let _: crate::AuthCloudflareError = typed.into();
+        let hold = PrefixHold::unbound("p", "t");
+        let take = PrefixTake::of(crate::PrefixClaim::Won, hold);
+        assert_eq!(take.claim(), crate::PrefixClaim::Won);
+        let _ = HoldRelease::Freed;
+        #[cfg(feature = "d1-claims")]
+        {
+            let _ = crate::payment_prefix_gate_hold;
+            let _ = crate::release_payment_hold;
+            let _ = crate::take_payment_prefix;
+            assert_eq!(crate::ATTEMPT_SEPARATOR, '#');
+        }
+    }
 }
 
 /// The transport and lane re-exports are the core's items at the 0.3 paths.
@@ -265,6 +285,6 @@ fn the_adapter_names_its_core_exactly() {
         .collect();
     assert_eq!(core_lines.len(), 2, "{core_lines:?}");
     for line in core_lines {
-        assert!(line.contains("version = \"=0.5.0\""), "{line}");
+        assert!(line.contains("version = \"=0.5.1\""), "{line}");
     }
 }

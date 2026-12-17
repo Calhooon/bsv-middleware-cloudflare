@@ -3,6 +3,65 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## Adapter 0.8.2 (unreleased)
+
+A storage call's failure can be read typed, from a reply verified as the storage server's, and a claim's release is
+bound to the attempt that took it. No public signature, type, variant or field of 0.8.1 moves; the core is 0.5.1; the
+bsv-rs requirement is unchanged. One behaviour a 0.8.1 host can meet changes: a label it would misread is refused at the
+token-less prefix take (below).
+
+- `WorkerStorageClient`'s calls each have a `*_typed` form (`internalize_action_typed`,
+  `internalize_action_with_tx_typed`, `rpc_call_typed`, and the same for `make_available`, `find_or_insert_user`,
+  `list_outputs`, `create_action`, `process_action`, `relinquish_output`) whose error is the new `StorageCallError`.
+  `Answered(Box<ErrorAnswer>)` is given only for a reply that is the storage server's answer to this call: HTTP 200
+  (the status at which the wallet storage server signs its JSON-RPC answers, a result or a refusal; an answer too large
+  for its response bound comes signed as 413 `-32005` and reads as `NoAnswer`), a JSON-RPC 2.0 response whose `id`
+  is this call's with an `error` object and no `result`, and its BRC-104 signature (over the request ID, the status, the
+  signed headers and the body, as bsv-rs writes a response's payload) verified under the session's server identity
+  key and nonces. A typed call's success is likewise only such a reply with a `result`. Everything else is
+  `NoAnswer(AuthCloudflareError)`: no answer was read, or what was read is not the server's verified answer (another
+  status, another id or shape, no signature or one that does not verify), and the call may have been carried out.
+  `ErrorAnswer` carries the answer as sent: `code`, `message`, `data` (whole), `name`, `parameter`, `error` (the object
+  whole), and reads `data_code()`, `data_cause()`, `data_refusal()`, `data_txid()`, `data_input()`; a code or a cause
+  this crate has never seen, and `input: null`, are read. A host tells "refused, not taken" (`Answered`) from "no
+  answer, may be taken" (`NoAnswer`) by the variant, never by an error's text: `NoAnswer`'s text may carry bytes of a
+  reply that was not verified.
+- The untyped calls are unchanged: they read a reply as 0.8.1 does, verify nothing, and answer the same result and
+  the same error, byte for byte; the typed calls are the verified ones. `AuthCloudflareError::from(StorageCallError)`
+  gives the error the untyped call answers for the same reply (`NoAnswer` carries it; `Answered` is its
+  `TransportError("RPC error: ...")`), except for a success reply that does not verify, where the untyped call
+  answers the result and `NoAnswer` carries a `TransportError` that says why.
+- A release frees only the attempt that took the claim. `payment_prefix_gate_hold(env, prefix, txid, agent)` answers
+  `HeldGate::Proceed(PrefixHold)` or `HeldGate::Refuse { status, body, headers }` (the gate's refusals, failing
+  closed), and `release_payment_hold(env, hold) -> Result<HoldRelease, StoreError>` consumes the hold: `Freed` when
+  that attempt still held the prefix, `Unchanged` when it did not (released already, or re-taken by another
+  attempt). `take_payment_prefix(db, ..)` is the take beside it; `D1PrefixStore` implements the core's `take_prefix`
+  and `release_hold`, and the stock payment door uses them. Every take and re-take writes a fresh 128-bit attempt
+  token. A release on D1 reads the held row's `agent`, decides by the one rule below, and frees the row only while it
+  is still held under that `agent`.
+- Which stores bind a release to its attempt: `D1PrefixStore` and the core's `MemoryStore`. `KvPrefixStore` does not:
+  its take hands back a hold with no token, and its release of a hold frees by prefix and transaction as 0.8.1 did
+  and answers `HoldRelease::Unbound`. A host that needs the binding keeps its payment prefixes in `D1PrefixStore`.
+  This repository does not run the conformance kit on `KvPrefixStore`.
+- The binding holds for a table once every Worker that writes to it runs this version: a Worker still on 0.8.1
+  releases by prefix and transaction alone, so while versions are mixed on one table a release from the older one is
+  not bound to an attempt. Deploy every Worker that shares a claims table before relying on it.
+- One rule tells a label from a token: an `agent` carries a token when its last 33 characters are `#`
+  (`ATTEMPT_SEPARATOR`) and 32 lowercase hex characters. On a row the token takes write, `agent` is the host's label,
+  `#`, then the token. Every take that writes a prefix row checks the host's label before any store call and refuses
+  one with a control character (NUL included) or one the rule reads as carrying a token; the takes that write a token
+  also refuse a label holding `#`. The token-less take (`claim_payment_prefix`, `payment_prefix_gate`,
+  `D1PrefixStore::claim_prefix`) is one of them: a host that passes it a label ending in `#` and 32 lowercase hex
+  characters, or holding a control character, must change the label (the gate answers 503 `ERR_PAYMENT_UNAVAILABLE`
+  with `Closed`, `Fault` with `Open`). `claim_payment_nonce` writes `agent` exactly as its caller gives it, `#`
+  included, and never rewrites a row it did not take. A re-take records the re-taking caller's `agent` (it kept the
+  first claim's before). No migration.
+- `release_payment_prefix` is deprecated: call `release_payment_hold` with the hold the take handed back. It stays
+  callable, answers as it did, and frees no row taken with a token; every row the token-less take can write it frees,
+  so a door that still takes with `payment_prefix_gate` and releases with it keeps today's behaviour. On a row already
+  released it now changes nothing (it set `released = 1` again). A door that moves takes with
+  `payment_prefix_gate_hold` and releases the hold.
+
 ## Adapter 0.8.1 - 2026-12-10
 
 A refund's receipt can be rebuilt from the payment alone, and the adapter builds on bsv-rs 0.9.6. No public signature,

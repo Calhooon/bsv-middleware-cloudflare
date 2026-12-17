@@ -19,7 +19,7 @@ use crate::middleware::auth::{add_cors_headers, sign_json_response, AuthSession}
 use crate::types::{AuthContext, BsvPayment, ErrorResponse, PaymentContext};
 #[cfg(test)]
 use bsv_middleware_core::UnverifiableReason;
-use bsv_middleware_core::{payment_subject_txid, PaymentPrefixStore, PrefixClaim};
+use bsv_middleware_core::{payment_subject_txid, PaymentPrefixStore, PrefixClaim, PrefixTake};
 use bsv_middleware_core::{verify_payment_output, PaymentFault, PaymentVerdict};
 use bsv_sdk::auth::utils::{create_nonce, verify_nonce};
 use bsv_sdk::primitives::{from_base64, PrivateKey};
@@ -972,9 +972,10 @@ where
         }
     };
     // `retaken`: this door's own earlier attempt with this transaction ended
-    // in a wallet error, and the store's re-take is exact.
-    let retaken = match prefixes
-        .claim_prefix(&payment.derivation_prefix, &txid, ORIGINATOR)
+    // in a wallet error, and the store's re-take is exact. `hold`: this
+    // attempt's hold, released (consumed) after a wallet error alone.
+    let (retaken, hold) = match prefixes
+        .take_prefix(&payment.derivation_prefix, &txid, ORIGINATOR)
         .await
     {
         Err(e) => {
@@ -982,13 +983,21 @@ where
                 detail: e.to_string(),
             })
         }
-        Ok(PrefixClaim::Won) => false,
-        Ok(PrefixClaim::Retaken) => true,
-        Ok(PrefixClaim::SameTransaction | PrefixClaim::Unknown) => {
-            return Ok(PaymentDecision::ReplayedPrefix)
-        }
-        Ok(PrefixClaim::OtherTransaction) => {
+        Ok(PrefixTake::Held {
+            claim: PrefixClaim::Won,
+            hold,
+        }) => (false, hold),
+        Ok(PrefixTake::Held {
+            claim: PrefixClaim::Retaken,
+            hold,
+        }) => (true, hold),
+        Ok(PrefixTake::NotHeld(PrefixClaim::OtherTransaction)) => {
             return Ok(PaymentDecision::PrefixUsedByAnotherTransaction)
+        }
+        // SameTransaction, Unknown, and any answer that is not a hold of a
+        // won or re-taken claim: refused, never served.
+        Ok(PrefixTake::Held { .. } | PrefixTake::NotHeld(_)) => {
+            return Ok(PaymentDecision::ReplayedPrefix)
         }
     };
 
@@ -1036,10 +1045,8 @@ where
         Err(e) => {
             // Retain the binding even on an ambiguous wallet error: only this
             // transaction may retry, subject to the wallet's duplicate handling.
-            if let Err(release_err) = prefixes
-                .release_prefix(&payment.derivation_prefix, &txid)
-                .await
-            {
+            // The release frees this attempt's hold and no other.
+            if let Err(release_err) = prefixes.release_hold(hold).await {
                 warn_log(&format!("payment prefix release failed: {release_err}"));
             }
 
@@ -2213,6 +2220,9 @@ mod tests {
                 self.fail_release.set(fail);
             }
         }
+        // A store with only `claim_prefix` and `release_prefix`: the door's
+        // take and release of a hold go through the trait's defaults to it.
+        #[allow(deprecated)]
         impl PaymentPrefixStore for TestPrefixes {
             async fn claim_prefix(
                 &self,

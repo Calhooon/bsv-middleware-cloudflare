@@ -857,6 +857,32 @@ pub fn sign_json_response<T: Serialize>(
     extra_headers: &[(String, String)],
     session: &AuthSession,
 ) -> Result<Response> {
+    let (json_bytes, header_pairs) = signed_json_parts(data, status, extra_headers, session)?;
+    let headers = Headers::new();
+    for (key, value) in &header_pairs {
+        let _ = headers.set(key, value);
+    }
+
+    let response = Response::from_bytes(json_bytes)
+        .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
+        .with_status(status)
+        .with_headers(headers);
+
+    Ok(add_cors_headers(response))
+}
+
+/// A signed JSON response's body bytes and headers.
+pub(crate) type SignedJson = (Vec<u8>, Vec<(String, String)>);
+
+/// What [`sign_json_response`] sends but CORS: the body's bytes, and its
+/// headers in the order they are set (the content type, the BRC-104 auth
+/// headers, the request ID, then every extra header).
+pub(crate) fn signed_json_parts<T: Serialize>(
+    data: &T,
+    status: u16,
+    extra_headers: &[(String, String)],
+    session: &AuthSession,
+) -> Result<SignedJson> {
     // Step 1: Serialize body to JSON bytes
     let json_bytes = serde_json::to_vec(data)
         .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()))?;
@@ -883,30 +909,16 @@ pub fn sign_json_response<T: Serialize>(
     let msg =
         core_auth::sign_http_response(&wallet, &SessionBinding::from(session), &response_data)?;
 
-    // Step 6: Build the Response
-    let auth_header_pairs = CloudflareTransport::message_to_headers(&msg);
-    let request_id_b64 = bsv_sdk::primitives::to_base64(&session.request_id);
-
-    let headers = Headers::new();
-    // Content-Type
-    let _ = headers.set("content-type", "application/json");
-    // Auth headers
-    for (key, value) in &auth_header_pairs {
-        let _ = headers.set(key, value);
-    }
-    // Request ID
-    let _ = headers.set(auth_headers::REQUEST_ID, &request_id_b64);
-    // All extra headers (not just signable ones)
-    for (key, value) in extra_headers {
-        let _ = headers.set(key, value);
-    }
-
-    let response = Response::from_bytes(json_bytes)
-        .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-        .with_status(status)
-        .with_headers(headers);
-
-    Ok(add_cors_headers(response))
+    // Step 6: The headers: the content type, the auth headers, the request
+    // ID, and all extra headers (not just signable ones).
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+    headers.extend(CloudflareTransport::message_to_headers(&msg));
+    headers.push((
+        auth_headers::REQUEST_ID.to_string(),
+        bsv_sdk::primitives::to_base64(&session.request_id),
+    ));
+    headers.extend(extra_headers.iter().cloned());
+    Ok((json_bytes, headers))
 }
 
 /// Filters headers to only those that are signed in the response payload:
