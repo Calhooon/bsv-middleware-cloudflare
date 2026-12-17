@@ -3,6 +3,24 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## 0.5.1 (adapter 0.8.2, unreleased)
+
+- A release frees only the attempt that took the claim. `PaymentPrefixStore` gains two provided methods:
+  `take_prefix(prefix, txid, agent) -> PrefixTake` (`Held { claim, hold }` for `Won` or `Retaken`, `NotHeld(claim)`
+  otherwise) and `release_hold(hold) -> HoldRelease` (`Freed`, `Unchanged` when the hold is not that attempt's any
+  more, `Unbound` from a store that does not bind its releases). `PrefixHold` carries the prefix, the txid and the
+  attempt's `AttemptToken` (128 bits from the platform's generator, `AttemptToken::random`) and is neither `Clone`
+  nor `Copy`: releasing consumes it. `MemoryStore` binds its releases.
+- A store that implements only `claim_prefix` and `release_prefix` compiles unchanged: its take hands back a hold
+  with no token (`PrefixHold::unbound`) and its release of a hold answers `Unbound`. `release_prefix` is deprecated:
+  call `release_hold` with the hold `take_prefix` handed back. A store that binds its releases never frees a hold
+  taken with a token through `release_prefix`.
+- The conformance kit gains `LAW_PREFIX_ATTEMPT` ("prefix: a release frees only its own attempt", `prefix_attempt`),
+  run last by `prefix_store(..).run()`: take, release, a re-take by a second attempt, then the first attempt's
+  release again: `Unchanged`, and the second still holds; the release with no token frees no hold taken with one; a
+  doubled release and a release with a token no attempt wrote are `Unchanged`. A store whose holds carry no token, or
+  whose release frees by prefix and transaction alone, breaks it; a passing run's report has one more entry.
+
 ## 0.5.0 (adapter 0.8.0) - 2026-12-09
 
 - Builds on bsv-rs 0.9: the requirement is `bsv-rs = "0.9.5"` (caret, 0.9.5 or a later 0.9 patch), feature lists and Rust 1.88 unchanged. The public items that carry bsv-rs types (`ChainTip`, the wallet and key types the auth and refund rules take) are bsv-rs 0.9's, so a host moves to bsv-rs 0.9 with this release.

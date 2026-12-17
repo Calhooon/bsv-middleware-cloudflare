@@ -14,6 +14,13 @@
 //!   the transaction);
 //! - `/paid-store-down`: the prefix store faults on every claim.
 //!
+//! - `/client/refused`, `/client/unknown-code`, `/client/dropped` (no auth
+//!   at the door): this crate's storage client calls the stub storage's
+//!   `internalizeAction` directly and answers what its typed error carries:
+//!   the storage server's refusal of a payment, a refusal with a code and
+//!   a cause never seen and `input: null`, and a call whose connection the
+//!   stub drops after reading the request.
+//!
 //! Each route keeps its prefixes in KV (`KvPrefixStore`); under `/d1/` the
 //! same routes keep them in D1 (`D1PrefixStore`, the `CLAIMS` binding).
 //!
@@ -28,7 +35,8 @@
 use bsv_middleware_cloudflare::{
     process_auth, process_payment_with_storage_signed_and_body, sign_json_response,
     AuthMiddlewareOptions, AuthResult, D1PrefixStore, KvPrefixStore, KvSessionStorage,
-    PaymentMiddlewareOptions, PaymentResult, PAYMENT_CLAIMS_SCHEMA,
+    PaymentMiddlewareOptions, PaymentResult, StorageCallError, WorkerStorageClient,
+    PAYMENT_CLAIMS_SCHEMA,
 };
 use bsv_middleware_core::{PaymentPrefixStore, PrefixClaim, StoreError};
 use serde_json::{json, Value};
@@ -84,7 +92,49 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
 }
 
+/// The storage client's typed error for one `internalizeAction` the stub
+/// answers by `label`, as JSON: which side failed and what the answer
+/// carried.
+async fn client_call(label: &str) -> Result<Response> {
+    let key = bsv_sdk::primitives::PrivateKey::from_hex(&test_key(0x11)).map_err(to_worker)?;
+    let wallet = bsv_sdk::wallet::ProtoWallet::new(Some(key));
+    let mut client = WorkerStorageClient::new(wallet, "https://storage.test");
+    let answer = client
+        .internalize_action_typed(
+            json!({ "identityKey": "00", "userId": 1 }),
+            json!({ "tx": [1, 2, 3], "outputs": [], "description": "typed error", "labels": [label] }),
+        )
+        .await;
+    Response::from_json(&match answer {
+        Ok(result) => json!({ "ok": result }),
+        Err(StorageCallError::Answered(answer)) => json!({
+            "side": "answered",
+            "httpStatus": answer.http_status,
+            "code": answer.code,
+            "message": answer.message,
+            "dataCode": answer.data_code(),
+            "dataCause": answer.data_cause(),
+            "dataRefusal": answer.data_refusal(),
+            "dataTxid": answer.data_txid(),
+            "dataInput": answer.data_input(),
+            "data": answer.data,
+            "name": answer.name,
+            "parameter": answer.parameter,
+        }),
+        Err(StorageCallError::NoAnswer(error)) => json!({
+            "side": "no-answer",
+            "error": error.to_string(),
+        }),
+    })
+}
+
 async fn door(req: Request, env: &Env) -> Result<Response> {
+    match req.path().as_str() {
+        "/client/refused" => return client_call("tx-refused").await,
+        "/client/unknown-code" => return client_call("unknown-code").await,
+        "/client/dropped" => return client_call("drop").await,
+        _ => {}
+    }
     let (context, request, session, body) =
         match process_auth(req, env, &auth_options(&test_key(0x11)))
             .await
@@ -194,6 +244,39 @@ async fn storage(req: Request, env: &Env) -> Result<Response> {
             }),
             Some("merge") => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": { "accepted": true, "isMerge": true } })
+            }
+            // The wallet storage server's refusal of a payment, as it writes it.
+            Some("tx-refused") => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {
+                    "code": -32602,
+                    "message": "Transaction 8d3d4cdd rejected by network (invalid tx)",
+                    "data": { "code": "ERR_TX_REFUSED", "refusal": "aborted", "txid": "8d3d4cdd" },
+                    "isError": true,
+                    "name": "WERR_INVALID_PARAMETER",
+                    "parameter": "tx"
+                }
+            }),
+            Some("unknown-code") => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {
+                    "code": -32602,
+                    "message": "a refusal this client has never seen",
+                    "data": { "code": "ERR_NOT_YET_NAMED", "cause": "aCauseNotYetNamed", "txid": "8d3d4cdd", "input": null },
+                    "isError": true,
+                    "name": "WERR_INVALID_PARAMETER",
+                    "parameter": "tx"
+                }
+            }),
+            // The request was read; the connection is dropped, no answer.
+            Some("drop") => {
+                env.kv("AUTH_SESSIONS")?
+                    .put("dropped-after-read", "1")?
+                    .execute()
+                    .await?;
+                return Err(worker::Error::RustError(
+                    "the stub drops the connection".into(),
+                ));
             }
             _ => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": { "accepted": true, "isMerge": false } })

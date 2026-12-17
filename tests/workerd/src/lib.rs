@@ -8,14 +8,22 @@
 //!   store that reads with one statement, awaits, then writes with another.
 //! - `POST /claim?prefix=&txid=` is one `D1PrefixStore` claim.
 //! - `POST /claim-key?key=` is one `D1ClaimStore` claim.
+//! - `POST /late-release?prefix=&txid=` takes, releases, re-takes by a
+//!   second attempt, releases the first attempt's hold again (made from its
+//!   parts), then claims once more: the second attempt still holds.
+//! - `POST /agents?prefix=&key=` takes `prefix` through the token-carrying
+//!   take and claims `key` as a plain nonce, and reads back both rows'
+//!   `agent`.
 
 use std::cell::Cell;
 
 use bsv_middleware_cloudflare::payment_claims::{
-    claim_payment_nonce, D1ClaimStore, D1PrefixStore, PAYMENT_CLAIMS_SCHEMA,
+    claim_payment_nonce, take_payment_prefix, D1ClaimStore, D1PrefixStore, PAYMENT_CLAIMS_SCHEMA,
 };
 use bsv_middleware_core::store::conformance::{self, LegacySeeder, Report, Violation};
-use bsv_middleware_core::{ClaimStore, PaymentPrefixStore, PrefixClaim, StoreError};
+use bsv_middleware_core::{
+    ClaimStore, HoldRelease, PaymentPrefixStore, PrefixClaim, PrefixHold, PrefixTake, StoreError,
+};
 use serde_json::{json, Value};
 use worker::{event, Context, D1Database, Env, Request, Response, Result};
 
@@ -41,10 +49,32 @@ impl<T: PaymentPrefixStore> PaymentPrefixStore for Switched<T> {
     }
 
     async fn release_prefix(&self, prefix: &str, txid: &str) -> std::result::Result<(), StoreError> {
+        #[allow(deprecated)]
         if self.on.get() {
             self.bad.release_prefix(prefix, txid).await
         } else {
             self.good.release_prefix(prefix, txid).await
+        }
+    }
+
+    async fn take_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> std::result::Result<PrefixTake, StoreError> {
+        if self.on.get() {
+            self.bad.take_prefix(prefix, txid, agent).await
+        } else {
+            self.good.take_prefix(prefix, txid, agent).await
+        }
+    }
+
+    async fn release_hold(&self, hold: PrefixHold) -> std::result::Result<HoldRelease, StoreError> {
+        if self.on.get() {
+            self.bad.release_hold(hold).await
+        } else {
+            self.good.release_hold(hold).await
         }
     }
 }
@@ -222,6 +252,69 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 Ok(won) => json!({ "won": won }),
                 Err(e) => json!({ "fault": e.to_string() }),
             })
+        }
+        "/late-release" => {
+            let (prefix, txid) = (param(&req, "prefix")?, param(&req, "txid")?);
+            let store = D1PrefixStore(&db);
+            let fault = |e: StoreError| worker::Error::RustError(e.to_string());
+            let mut words = Vec::new();
+            let PrefixTake::Held { claim, hold: first } = store
+                .take_prefix(&prefix, &txid, "first")
+                .await
+                .map_err(fault)?
+            else {
+                return Response::error("the first take did not hold", 500);
+            };
+            words.push(format!("{claim:?}"));
+            let token = first.token().expect("a D1 hold carries its token");
+            words.push(format!(
+                "{:?}",
+                store.release_hold(first).await.map_err(fault)?
+            ));
+            let second = store
+                .take_prefix(&prefix, &txid, "second")
+                .await
+                .map_err(fault)?;
+            words.push(format!("{:?}", second.claim()));
+            let late = PrefixHold::new(prefix.as_str(), txid.as_str(), token);
+            words.push(format!(
+                "{:?}",
+                store.release_hold(late).await.map_err(fault)?
+            ));
+            let third = store
+                .claim_prefix(&prefix, &txid, "third")
+                .await
+                .map_err(fault)?;
+            words.push(format!("{third:?}"));
+            Response::from_json(&json!({ "words": words }))
+        }
+        "/agents" => {
+            let (prefix, key) = (param(&req, "prefix")?, param(&req, "key")?);
+            let txid = "cd".repeat(32);
+            let take = take_payment_prefix(&db, &prefix, &txid, "door-label")
+                .await
+                .map_err(worker::Error::RustError)?;
+            let PrefixTake::Held { hold, .. } = take else {
+                return Response::error("the take did not hold", 500);
+            };
+            claim_payment_nonce(&db, &key, "host:own-state#1")
+                .await
+                .map_err(worker::Error::RustError)?;
+            // A token take on the plain nonce row: it rewrites nothing.
+            let on_plain = take_payment_prefix(&db, &key, &txid, "door-label")
+                .await
+                .map_err(worker::Error::RustError)?;
+            let rows = db
+                .prepare("SELECT nonce, agent FROM payment_claims WHERE nonce IN (?1, ?2) ORDER BY nonce")
+                .bind(&[prefix.as_str().into(), key.as_str().into()])?
+                .all()
+                .await?
+                .results::<Value>()?;
+            Response::from_json(&json!({
+                "token": hold.token().map(|t| t.to_hex()),
+                "onPlain": format!("{:?}", on_plain.claim()),
+                "rows": rows,
+            }))
         }
         _ => Response::error("not found", 404),
     }

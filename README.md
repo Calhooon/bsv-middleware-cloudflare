@@ -9,10 +9,10 @@ Port of [`auth-express-middleware`](https://github.com/bitcoin-sv/auth-express-m
 - **`process_auth`** / **`process_auth_with_storage`** - BRC-103/104 mutual identity handshake, session verification, certificate exchange, and per-request replay protection (each `x-bsv-auth-nonce` is single-use per session). Returns the authenticated identity key, a reusable session handle, and the raw request body. Every authentication refusal is a 401 response from the middleware itself (0.4.1), with CORS, unsigned; an `Err` is a fault (storage, the server's key, the transport).
 - **`process_payment_with_storage`** - BRC-29 payment verification. Emits `402 Payment Required` with derivation prefix, accepts `x-bsv-payment` header, reads output 0 of the payment and refuses it (`400 ERR_INVALID_PAYMENT`, the quote kept) unless it pays this server's BRC-29 derived key at least the price (0.3.8; 400 since 0.4.0), internalizes via a remote wallet storage endpoint, gates on the wallet's `accepted` flag, and enforces single-use derivation prefixes. `satoshis_paid` is the amount read from the output. The prefix binds its first txid permanently (M14). A host that keeps the header-only entry point (`process_payment_with_storage` or `process_payment_with_storage_signed`) on this release advertises the header alone on its 402 (that entry point reads no body): to keep offering multipart, call the `_and_body` entry point (`process_payment_with_storage_and_body` or `process_payment_with_storage_signed_and_body`).
 - **`sign_json_response`** - signs outbound JSON responses so BRC-103/104 clients (e.g. `AuthFetch`) can verify server identity and message integrity. Equivalent to Express's `res.json` hijacking, but explicit.
-- **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows.
+- **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows. Its `*_typed` calls answer a `StorageCallError`: the server's JSON-RPC error answer (`Answered`, its `code`, `message` and `data` as sent) told from no answer (`NoAnswer`: the call may have been carried out).
 - **Optional `refund` feature** - BRC-41 refund transaction builder for partial-refund scenarios (e.g. AI agents that pre-charge and refund on failure). Not present in the Express reference.
 - **`verify_brc29_payment`** / **`verify_brc29_payment_output`** (0.3.6) - checks, before anything is internalized, that a BRC-29 payment output pays *this* server's derived key at least the quoted amount inside a structurally complete BEEF, with merkle roots checked against a header service you run (required: no service, no verdict; `verify_brc29_payment_structural_only` is the named opt-out without SPV). For callers with their own payment flow; the stock middleware runs `verify_brc29_payment_output` itself (0.3.8).
-- **Optional `d1-claims` feature** - `D1PrefixStore` is the exact payment prefix backend. `payment_prefix_gate` / `release_payment_prefix` support custom doors; the separate nonce-named helpers are for idempotency keys only.
+- **Optional `d1-claims` feature** - `D1PrefixStore` is the exact payment prefix backend. `payment_prefix_gate_hold` / `release_payment_hold` support custom doors (a release frees only the attempt that took the claim); the separate nonce-named helpers are for idempotency keys only.
 
 ## Shape (0.4.0): the core and the adapter
 
@@ -733,23 +733,41 @@ roots unchecked, because its caller asked for exactly that by name.
 
 With `d1-claims`, pass `&D1PrefixStore(&db)` to
 `process_payment_with_storage{,_signed}` in place of session storage. Custom doors
-call `payment_prefix_gate(env, prefix, txid, agent, FaultPosture::Closed)` after
-verification and before the wallet, then sign any `PrefixGate::Refuse` body.
-`SameTransaction` / legacy `Unknown` return 409 `ERR_PAYMENT_REPLAYED`;
-`OtherTransaction` returns 400 `ERR_PAYMENT_INVALID`. A closed fault returns 503
+call `payment_prefix_gate_hold(env, prefix, txid, agent)` after verification and
+before the wallet, keep the `HeldGate::Proceed(hold)`, and sign any
+`HeldGate::Refuse` body. After a wallet error, `release_payment_hold(env, hold)`
+frees that attempt and no other; on success the hold is dropped and the binding
+stays. `SameTransaction` / legacy `Unknown` return 409 `ERR_PAYMENT_REPLAYED`;
+`OtherTransaction` returns 400 `ERR_PAYMENT_INVALID`. A fault returns 503
 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, with the quote and prefix kept,
-no fresh challenge, and `Retry-After: 5`. Pass `FaultPosture::Closed` at every
-host and pass `Refuse { status, body, headers }` through `sign_json_response`.
-`FaultPosture::Open` is deprecated;
-it returns `Fault` for one compatibility release only. The stock payment path
-returns the same 503 on a `PaymentPrefixStore` fault.
+no fresh challenge, and `Retry-After: 5`; pass `Refuse { status, body, headers }`
+through `sign_json_response`. `payment_prefix_gate(.., FaultPosture::Closed)` and
+its `PrefixGate` stay for a door that has not moved; `FaultPosture::Open` is
+deprecated and returns `Fault` for one compatibility release only. The stock
+payment path returns the same 503 on a `PaymentPrefixStore` fault.
+
+**A release frees only the attempt that took the claim (0.8.2).** Every take and
+re-take by `payment_prefix_gate_hold`, `take_payment_prefix`, `D1PrefixStore`'s
+`take_prefix` and the stock door writes a fresh attempt token (128 bits from the
+platform's generator) and hands back a `PrefixHold` (the prefix, the txid, the
+token; neither `Clone` nor `Copy`). The release consumes the hold and is
+conditional on the token and on the row being held: a release made twice, or
+after another attempt has re-taken the prefix, changes nothing and answers
+`HoldRelease::Unchanged`; the attempt's own release answers `Freed`. On those
+rows `agent` holds the host's label, `#`, then the token as 32 lowercase hex
+characters (`my-door#3f9c...`), so an operator's query still shows who took a
+claim; a label holding `#` is refused at the take (503 at the gate). The release
+that takes no token (`release_payment_prefix`, `PaymentPrefixStore::release_prefix`,
+both deprecated) frees no row taken with a token. `claim_payment_nonce` writes
+`agent` exactly as its caller gives it and never rewrites a row it did not take.
+No migration: the token lives in the existing `agent` column.
 
 | Claim-store failure | Status | Code | Retry |
 |---|---|---|---|
-| Store fault, missing `CLAIMS`, or invalid txid shape (`payment_prefix_gate`, `Closed`); stock store fault | 503 | `ERR_PAYMENT_UNAVAILABLE` | `retryable: true`, `Retry-After: 5`; same payment, quote and prefix kept |
+| Store fault, missing `CLAIMS`, invalid txid shape or a label holding `#` (`payment_prefix_gate_hold`; `payment_prefix_gate` with `Closed`); stock store fault | 503 | `ERR_PAYMENT_UNAVAILABLE` | `retryable: true`, `Retry-After: 5`; same payment, quote and prefix kept |
 
-No refusal body includes either transaction's txid. `release_payment_prefix`
-retains the binding. `claim_payment_nonce` / `release_payment_nonce` and
+No refusal body includes either transaction's txid. Every release retains the
+binding. `claim_payment_nonce` / `release_payment_nonce` and
 `D1ClaimStore` are only for idempotency keys, such as refund-once keys.
 
 For existing tables, run `PAYMENT_CLAIMS_MIGRATION` ONCE before deploying 0.7.0:

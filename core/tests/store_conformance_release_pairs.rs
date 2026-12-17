@@ -6,6 +6,9 @@
 //! a store whose waiters park on a lock keep every law of the three traits
 //! inside tokio.
 
+// These stores implement and call `release_prefix`, the release with no
+// attempt, as hosts did before 0.5.1.
+#![allow(deprecated)]
 #![cfg(feature = "conformance")]
 
 use std::cell::{Cell, RefCell};
@@ -16,7 +19,8 @@ use std::task::{Context, Poll, Waker};
 
 use bsv_middleware_core::store::conformance::{self, Report, Schedule, Violation};
 use bsv_middleware_core::{
-    ClaimStore, PaymentNonceStore, PaymentPrefixStore, PrefixClaim, StoreError,
+    AttemptToken, ClaimStore, HoldRelease, PaymentNonceStore, PaymentPrefixStore, PrefixClaim,
+    PrefixHold, PrefixTake, StoreError,
 };
 
 /// Answers `Pending` once (waking its task), then `Ready`.
@@ -78,7 +82,14 @@ trait Core {
     fn fail(&self) -> &Cell<bool>;
 }
 
-struct View<C>(C);
+/// A backend's three views, and beside it the token of the attempt that
+/// holds each prefix (`take_prefix`, `release_hold`; the kit's attempt law
+/// is sequential, so the token is written beside the backend's own step).
+struct View<C>(C, RefCell<HashMap<String, AttemptToken>>);
+
+fn view<C>(core: C) -> View<C> {
+    View(core, RefCell::default())
+}
 
 impl<C: Core> PaymentPrefixStore for View<C> {
     fn claim_prefix(
@@ -95,7 +106,42 @@ impl<C: Core> PaymentPrefixStore for View<C> {
         prefix: &str,
         txid: &str,
     ) -> impl Future<Output = Result<(), StoreError>> {
-        self.0.release(format!("p:{prefix}"), txid.to_string())
+        let bound = self.1.borrow().contains_key(prefix);
+        let release = self.0.release(format!("p:{prefix}"), txid.to_string());
+        async move {
+            if bound {
+                // A hold taken with a token is freed by its own release alone.
+                fault_if(self.0.fail())
+            } else {
+                release.await
+            }
+        }
+    }
+
+    async fn take_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> Result<PrefixTake, StoreError> {
+        let claim = self.claim_prefix(prefix, txid, agent).await?;
+        let token = AttemptToken::random()?;
+        if matches!(claim, PrefixClaim::Won | PrefixClaim::Retaken) {
+            self.1.borrow_mut().insert(prefix.to_string(), token);
+        }
+        Ok(PrefixTake::of(claim, PrefixHold::new(prefix, txid, token)))
+    }
+
+    async fn release_hold(&self, hold: PrefixHold) -> Result<HoldRelease, StoreError> {
+        fault_if(self.0.fail())?;
+        if self.1.borrow().get(hold.prefix()).copied() != hold.token() {
+            return Ok(HoldRelease::Unchanged);
+        }
+        self.0
+            .release(format!("p:{}", hold.prefix()), hold.txid().to_string())
+            .await?;
+        self.1.borrow_mut().remove(hold.prefix());
+        Ok(HoldRelease::Freed)
     }
 }
 
@@ -147,10 +193,10 @@ async fn all_three<C: Core>(store: &View<C>, namespace: &str) -> [Result<Report,
 
 fn keeps_every_law(answers: [Result<Report, Violation>; 3], name: &str) {
     let sizes = conformance::SIZES.len();
-    // Prefix: three concurrent laws, sequential, faults, the race and the
-    // releases law (no legacy seeder). Claim and nonce: two concurrent laws,
+    // Prefix: three concurrent laws, sequential, faults, the race, the
+    // releases law and the attempt law (no legacy seeder). Claim and nonce: two concurrent laws,
     // sequential, faults, the race and the releases law.
-    let want = [6 * sizes + 1, 5 * sizes + 1, 5 * sizes + 1];
+    let want = [6 * sizes + 2, 5 * sizes + 1, 5 * sizes + 1];
     for (answer, want) in answers.into_iter().zip(want) {
         let report = answer.unwrap_or_else(|v| panic!("{name}: {v}"));
         assert_eq!(report.checked.len(), want, "{name}");
@@ -215,7 +261,7 @@ impl Core for StaleRelease {
 
 #[test]
 fn a_release_that_writes_a_stale_record_back_is_caught_by_the_race_law_of_each_trait() {
-    let store = View(StaleRelease::default());
+    let store = view(StaleRelease::default());
     let [prefix, claim, nonce] = conformance::block_on(all_three(&store, "stale"));
     for (v, law, step) in [
         (
@@ -248,7 +294,7 @@ fn a_release_that_writes_a_stale_record_back_is_caught_by_the_race_law_of_each_t
 fn the_stale_release_keeps_every_other_law() {
     // It is caught by the race law alone: every law that runs a release
     // to its end before the claims start passes it, at every N.
-    let store = View(StaleRelease::default());
+    let store = view(StaleRelease::default());
     conformance::block_on(async {
         for &n in conformance::SIZES {
             conformance::prefix_retake(&store, "k", n).await.unwrap();
@@ -265,7 +311,7 @@ fn the_stale_release_keeps_every_other_law() {
 fn the_stale_release_lets_two_retakes_win_when_one_starts_late() {
     // Driven by hand: the release, a re-take, and a re-take that yields
     // once before it claims. The undone re-take and the late one both win.
-    let store = View(StaleRelease::default());
+    let store = view(StaleRelease::default());
     let won = conformance::block_on(async {
         let first = store.claim_prefix("p", "t", "a").await.unwrap();
         assert_eq!(first, PrefixClaim::Won);
@@ -336,7 +382,7 @@ impl Core for CreditRelease {
 
 #[test]
 fn a_release_that_credits_each_call_is_caught_by_the_releases_law_of_each_trait() {
-    let store = View(CreditRelease::default());
+    let store = view(CreditRelease::default());
     let [prefix, claim, nonce] = conformance::block_on(all_three(&store, "credit"));
     for (v, law, count) in [
         (
@@ -517,13 +563,13 @@ impl Core for ParkingLock {
 
 #[tokio::test]
 async fn a_compare_and_set_store_keeps_every_law_of_the_three_traits_in_tokio() {
-    let store = View(CompareAndSet::default());
+    let store = view(CompareAndSet::default());
     keeps_every_law(all_three(&store, "cas").await, "compare-and-set");
 }
 
 #[tokio::test]
 async fn a_store_whose_waiters_park_on_a_lock_keeps_every_law_of_the_three_traits_in_tokio() {
-    let store = View(ParkingLock::new(8));
+    let store = view(ParkingLock::new(8));
     keeps_every_law(all_three(&store, "parking").await, "parking lock");
 }
 

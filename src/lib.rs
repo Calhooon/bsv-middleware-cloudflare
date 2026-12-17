@@ -162,10 +162,11 @@ pub use bsv_middleware_core::body_bound::{
     ERR_AUTH_BODY_TOO_LARGE,
 };
 pub use bsv_middleware_core::{
-    payment_subject_txid, HeaderService, PaymentFault, PaymentPrefixStore, PaymentVerdict,
-    PrefixClaim, UnverifiableReason, VerifiedPayment,
+    payment_subject_txid, AttemptToken, HeaderService, HoldRelease, PaymentFault,
+    PaymentPrefixStore, PaymentVerdict, PrefixClaim, PrefixHold, PrefixTake, UnverifiableReason,
+    VerifiedPayment,
 };
-pub use client::{ClientSessionSnapshot, WorkerStorageClient};
+pub use client::{ClientSessionSnapshot, ErrorAnswer, StorageCallError, WorkerStorageClient};
 pub use env::payment_work_limit;
 pub use error::{AuthCloudflareError, Result};
 pub use middleware::auth::{
@@ -187,9 +188,11 @@ pub use middleware::payment::{
 };
 pub use middleware::session_lane;
 #[cfg(feature = "d1-claims")]
+#[allow(deprecated)]
 pub use payment_claims::{
-    claim_payment_nonce, claim_payment_prefix, payment_prefix_gate, release_payment_nonce,
-    release_payment_prefix, D1PrefixStore, FaultPosture, PrefixGate, PAYMENT_CLAIMS_MIGRATION,
+    claim_payment_nonce, claim_payment_prefix, payment_prefix_gate, payment_prefix_gate_hold,
+    release_payment_hold, release_payment_nonce, release_payment_prefix, take_payment_prefix,
+    D1PrefixStore, FaultPosture, HeldGate, PrefixGate, ATTEMPT_SEPARATOR, PAYMENT_CLAIMS_MIGRATION,
     PAYMENT_CLAIMS_SCHEMA,
 };
 pub use payment_verify::{

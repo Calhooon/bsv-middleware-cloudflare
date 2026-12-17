@@ -125,6 +125,159 @@ pub enum PrefixClaim {
     Unknown,
 }
 
+/// One attempt's mark on a payment prefix: 128 random bits drawn from the
+/// platform's generator when the attempt takes or re-takes the prefix. A
+/// store that binds its releases writes it beside the binding, and frees a
+/// hold only for the release that carries it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttemptToken([u8; 16]);
+
+impl AttemptToken {
+    /// A fresh token from the platform's generator (the OS source; on
+    /// wasm32, the host's `getrandom` backend, `crypto.getRandomValues` in a
+    /// Worker). A generator that cannot answer is a storage fault: the take
+    /// fails closed.
+    pub fn random() -> Result<Self, StoreError> {
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|e| StoreError::new(format!("attempt token: {e}")))?;
+        Ok(Self(bytes))
+    }
+
+    /// The token of these bytes (a store reading back what it wrote).
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// The token's bytes.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    /// The token as 32 lowercase hex characters.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    /// The token written as 32 lowercase hex characters, or `None`.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 32 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        hex::decode_to_slice(text, &mut bytes).ok()?;
+        Some(Self(bytes))
+    }
+}
+
+impl fmt::Debug for AttemptToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AttemptToken({})", self.to_hex())
+    }
+}
+
+/// The hold one attempt has on a payment prefix: the prefix, the bound
+/// transaction and the attempt's token. [`PaymentPrefixStore::take_prefix`]
+/// hands it back for a claim the attempt won or re-took, and
+/// [`PaymentPrefixStore::release_hold`] consumes it: the type is neither
+/// `Clone` nor `Copy`, so safe code releases one hold once. A store frees
+/// the prefix only for the attempt whose token it holds; a hold kept past
+/// a re-take by another attempt frees nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrefixHold {
+    prefix: String,
+    txid: String,
+    token: Option<AttemptToken>,
+}
+
+impl PrefixHold {
+    /// The hold of the attempt that wrote `token` for `prefix` and `txid`
+    /// (for a store's own `take_prefix`, and a host that keeps the parts of
+    /// a hold and makes it again later: the store still frees only the
+    /// attempt whose token it holds).
+    pub fn new(prefix: impl Into<String>, txid: impl Into<String>, token: AttemptToken) -> Self {
+        Self {
+            prefix: prefix.into(),
+            txid: txid.into(),
+            token: Some(token),
+        }
+    }
+
+    /// A hold with no token: what the default `take_prefix` of a store
+    /// that does not bind its releases hands back.
+    pub fn unbound(prefix: impl Into<String>, txid: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            txid: txid.into(),
+            token: None,
+        }
+    }
+
+    /// The derivation prefix held.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// The transaction the prefix is bound to.
+    pub fn txid(&self) -> &str {
+        &self.txid
+    }
+
+    /// The attempt's token; `None` for a hold of a store that does not bind
+    /// its releases.
+    pub fn token(&self) -> Option<AttemptToken> {
+        self.token
+    }
+}
+
+/// What [`PaymentPrefixStore::take_prefix`] answers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PrefixTake {
+    /// `Won` or `Retaken`: this attempt holds the prefix until it releases
+    /// the hold.
+    Held {
+        /// [`PrefixClaim::Won`] or [`PrefixClaim::Retaken`].
+        claim: PrefixClaim,
+        /// The attempt's hold, for [`PaymentPrefixStore::release_hold`].
+        hold: PrefixHold,
+    },
+    /// `SameTransaction`, `OtherTransaction` or `Unknown`: no hold.
+    NotHeld(PrefixClaim),
+}
+
+impl PrefixTake {
+    /// `Held` with `hold` for a `Won` or `Retaken` claim, `NotHeld` for any
+    /// other (the hold is dropped).
+    pub fn of(claim: PrefixClaim, hold: PrefixHold) -> Self {
+        match claim {
+            PrefixClaim::Won | PrefixClaim::Retaken => PrefixTake::Held { claim, hold },
+            other => PrefixTake::NotHeld(other),
+        }
+    }
+
+    /// The claim's word.
+    pub fn claim(&self) -> PrefixClaim {
+        match self {
+            PrefixTake::Held { claim, .. } | PrefixTake::NotHeld(claim) => *claim,
+        }
+    }
+}
+
+/// What [`PaymentPrefixStore::release_hold`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldRelease {
+    /// The attempt's hold was freed: the bound transaction may re-take it.
+    Freed,
+    /// Nothing changed: the hold was not this attempt's to free (it was
+    /// released already, or another attempt has re-taken the prefix).
+    Unchanged,
+    /// The store does not bind a release to its attempt (it implements
+    /// only `claim_prefix` and `release_prefix`): it released by prefix and
+    /// transaction, and cannot say whether a hold changed. The conformance
+    /// kit fails such a store.
+    Unbound,
+}
+
 /// A permanent binding from a BRC-29 derivation prefix to its first subject txid.
 ///
 /// Claim atomically before any wallet call. Only the bound txid can re-take a
@@ -169,24 +322,74 @@ pub trait PaymentPrefixStore {
         agent: &str,
     ) -> impl Future<Output = Result<PrefixClaim, StoreError>>;
 
-    /// Release only this txid's attempt after an internalize error. Retain
-    /// the binding forever; a different txid must never become eligible.
+    /// Release this txid's attempt after an internalize error, by prefix
+    /// and transaction, with no attempt named. Retain the binding forever; a
+    /// different txid must never become eligible. A store that binds its
+    /// releases never frees a hold taken by [`take_prefix`](Self::take_prefix)
+    /// through this call.
+    #[deprecated(
+        since = "0.5.1",
+        note = "release the hold take_prefix handed back: release_hold(hold) frees only that attempt"
+    )]
     fn release_prefix(
         &self,
         prefix: &str,
         txid: &str,
     ) -> impl Future<Output = Result<(), StoreError>>;
+
+    /// Claim `prefix` for `txid` as one attempt: the claim's word, and for
+    /// `Won` or `Retaken` the attempt's [`PrefixHold`]. A store that binds
+    /// its releases writes a fresh [`AttemptToken`] on every take and
+    /// re-take, and frees the prefix only for [`release_hold`](Self::release_hold)
+    /// with that attempt's hold.
+    ///
+    /// The default (a store that implements only `claim_prefix` and
+    /// `release_prefix`) claims with `claim_prefix` and hands back a hold
+    /// with no token ([`PrefixHold::unbound`]).
+    fn take_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> impl Future<Output = Result<PrefixTake, StoreError>> {
+        async move {
+            let claim = self.claim_prefix(prefix, txid, agent).await?;
+            Ok(PrefixTake::of(claim, PrefixHold::unbound(prefix, txid)))
+        }
+    }
+
+    /// Release one attempt's hold after an internalize error: the prefix is
+    /// freed for a re-take by its bound transaction only if this attempt
+    /// still holds it (`Freed`); a hold released already, or kept past a
+    /// re-take by another attempt, changes nothing (`Unchanged`).
+    ///
+    /// The default releases with `release_prefix` and answers `Unbound`.
+    fn release_hold(
+        &self,
+        hold: PrefixHold,
+    ) -> impl Future<Output = Result<HoldRelease, StoreError>> {
+        async move {
+            #[allow(deprecated)]
+            self.release_prefix(hold.prefix(), hold.txid()).await?;
+            Ok(HoldRelease::Unbound)
+        }
+    }
 }
 
+/// One prefix's record in [`MemoryStore`]: the bound transaction, whether
+/// its attempt is released, and the token of the attempt that holds it
+/// (`None` when `claim_prefix` took it).
+type PrefixRecord = (String, bool, Option<AttemptToken>);
+
 /// An in-memory [`PaymentPrefixStore`], [`PaymentNonceStore`] and [`ClaimStore`].
-/// Prefixes use a map of `(txid, released)`; other keys use a `HashSet`
+/// Prefixes use a map of `(txid, released, attempt token)`; other keys use a `HashSet`
 /// insert, which is a genuine put-if-absent on one thread. For tests and
 /// single-process hosts; a fault can be injected to exercise fail-closed
 /// paths.
 #[derive(Default)]
 pub struct MemoryStore {
     seen: std::cell::RefCell<std::collections::HashSet<String>>,
-    prefixes: std::cell::RefCell<std::collections::HashMap<String, (String, bool)>>,
+    prefixes: std::cell::RefCell<std::collections::HashMap<String, PrefixRecord>>,
     fail: std::cell::Cell<bool>,
 }
 
@@ -264,38 +467,84 @@ impl PaymentPrefixStore for MemoryStore {
         txid: &str,
         _agent: &str,
     ) -> Result<PrefixClaim, StoreError> {
-        if self.fail.get() {
-            return Err(StoreError::new("injected store fault"));
-        }
-        let mut prefixes = self.prefixes.borrow_mut();
-        match prefixes.get_mut(prefix) {
-            None => {
-                prefixes.insert(prefix.to_string(), (txid.to_string(), false));
-                Ok(PrefixClaim::Won)
-            }
-            Some((bound, _)) if bound != txid => Ok(PrefixClaim::OtherTransaction),
-            Some((_, released)) if *released => {
-                *released = false;
-                Ok(PrefixClaim::Retaken)
-            }
-            Some(_) => Ok(PrefixClaim::SameTransaction),
-        }
+        self.take(prefix, txid, None)
     }
 
     async fn release_prefix(&self, prefix: &str, txid: &str) -> Result<(), StoreError> {
         if self.fail.get() {
             return Err(StoreError::new("injected store fault"));
         }
-        if let Some((bound, released)) = self.prefixes.borrow_mut().get_mut(prefix) {
-            if bound == txid {
+        if let Some((bound, released, token)) = self.prefixes.borrow_mut().get_mut(prefix) {
+            // A hold taken with a token is freed by its own release alone.
+            if bound == txid && token.is_none() {
                 *released = true;
             }
         }
         Ok(())
     }
+
+    async fn take_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        _agent: &str,
+    ) -> Result<PrefixTake, StoreError> {
+        if self.fail.get() {
+            return Err(StoreError::new("injected store fault"));
+        }
+        let token = AttemptToken::random()?;
+        let claim = self.take(prefix, txid, Some(token))?;
+        Ok(PrefixTake::of(claim, PrefixHold::new(prefix, txid, token)))
+    }
+
+    async fn release_hold(&self, hold: PrefixHold) -> Result<HoldRelease, StoreError> {
+        if self.fail.get() {
+            return Err(StoreError::new("injected store fault"));
+        }
+        let mut prefixes = self.prefixes.borrow_mut();
+        match prefixes.get_mut(hold.prefix()) {
+            Some((bound, released, Some(token)))
+                if bound == hold.txid() && !*released && Some(*token) == hold.token() =>
+            {
+                *released = true;
+                Ok(HoldRelease::Freed)
+            }
+            _ => Ok(HoldRelease::Unchanged),
+        }
+    }
+}
+
+impl MemoryStore {
+    /// A take or a re-take, writing `token` (the attempt's, or `None` for
+    /// `claim_prefix`) on the record it takes.
+    fn take(
+        &self,
+        prefix: &str,
+        txid: &str,
+        token: Option<AttemptToken>,
+    ) -> Result<PrefixClaim, StoreError> {
+        if self.fail.get() {
+            return Err(StoreError::new("injected store fault"));
+        }
+        let mut prefixes = self.prefixes.borrow_mut();
+        match prefixes.get_mut(prefix) {
+            None => {
+                prefixes.insert(prefix.to_string(), (txid.to_string(), false, token));
+                Ok(PrefixClaim::Won)
+            }
+            Some((bound, _, _)) if bound != txid => Ok(PrefixClaim::OtherTransaction),
+            Some((_, released, held_by)) if *released => {
+                *released = false;
+                *held_by = token;
+                Ok(PrefixClaim::Retaken)
+            }
+            Some(_) => Ok(PrefixClaim::SameTransaction),
+        }
+    }
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // release_prefix, the release with no attempt, is held to its rule too.
 mod tests {
     use super::*;
 
@@ -377,6 +626,119 @@ mod tests {
             PrefixClaim::SameTransaction
         );
         assert_eq!(store.len(), 1);
+    }
+
+    /// A release frees only the attempt that took the hold: take, release,
+    /// a re-take by a second attempt, then the first attempt's release made
+    /// again from its parts: the second attempt still holds the prefix.
+    #[tokio::test]
+    async fn a_release_frees_only_the_attempt_that_took_the_hold() {
+        let store = MemoryStore::new();
+        let PrefixTake::Held { claim, hold: first } =
+            store.take_prefix("p", "a", "first").await.unwrap()
+        else {
+            panic!("a fresh take holds")
+        };
+        assert_eq!(claim, PrefixClaim::Won);
+        let kept = PrefixHold::new(first.prefix(), first.txid(), first.token().unwrap());
+        assert_eq!(store.release_hold(first).await.unwrap(), HoldRelease::Freed);
+        let PrefixTake::Held {
+            claim,
+            hold: second,
+        } = store.take_prefix("p", "a", "second").await.unwrap()
+        else {
+            panic!("the re-take holds")
+        };
+        assert_eq!(claim, PrefixClaim::Retaken);
+        assert_ne!(
+            kept.token(),
+            second.token(),
+            "each attempt has its own token"
+        );
+        assert_eq!(
+            store.release_hold(kept).await.unwrap(),
+            HoldRelease::Unchanged
+        );
+        assert_eq!(
+            store.take_prefix("p", "a", "third").await.unwrap(),
+            PrefixTake::NotHeld(PrefixClaim::SameTransaction)
+        );
+        // The release that takes no token never frees a hold taken with one.
+        store.release_prefix("p", "a").await.unwrap();
+        assert_eq!(
+            store.take_prefix("p", "a", "third").await.unwrap().claim(),
+            PrefixClaim::SameTransaction
+        );
+        let again = PrefixHold::new(second.prefix(), second.txid(), second.token().unwrap());
+        assert_eq!(
+            store.release_hold(second).await.unwrap(),
+            HoldRelease::Freed
+        );
+        assert_eq!(
+            store.release_hold(again).await.unwrap(),
+            HoldRelease::Unchanged
+        );
+        assert_eq!(
+            store.take_prefix("p", "a", "third").await.unwrap().claim(),
+            PrefixClaim::Retaken
+        );
+        assert_eq!(
+            store.take_prefix("p", "b", "other").await.unwrap(),
+            PrefixTake::NotHeld(PrefixClaim::OtherTransaction)
+        );
+        store.fail(true);
+        assert!(store.take_prefix("q", "a", "x").await.is_err());
+        assert!(store
+            .release_hold(PrefixHold::unbound("p", "a"))
+            .await
+            .is_err());
+    }
+
+    /// A store that implements only the claim and the release by prefix
+    /// keeps compiling: its take hands back a hold with no token and its
+    /// release of a hold says `Unbound`.
+    #[tokio::test]
+    async fn a_store_with_only_the_first_pair_answers_unbound() {
+        struct OldPair(MemoryStore);
+        impl PaymentPrefixStore for OldPair {
+            async fn claim_prefix(
+                &self,
+                p: &str,
+                t: &str,
+                a: &str,
+            ) -> Result<PrefixClaim, StoreError> {
+                self.0.claim_prefix(p, t, a).await
+            }
+            async fn release_prefix(&self, p: &str, t: &str) -> Result<(), StoreError> {
+                self.0.release_prefix(p, t).await
+            }
+        }
+        let store = OldPair(MemoryStore::new());
+        let PrefixTake::Held { hold, .. } = store.take_prefix("p", "a", "x").await.unwrap() else {
+            panic!("a fresh take holds")
+        };
+        assert_eq!(hold.token(), None);
+        assert_eq!(
+            store.release_hold(hold).await.unwrap(),
+            HoldRelease::Unbound
+        );
+        assert_eq!(
+            store.claim_prefix("p", "a", "x").await.unwrap(),
+            PrefixClaim::Retaken
+        );
+    }
+
+    #[test]
+    fn an_attempt_token_is_128_random_bits_written_as_hex() {
+        let a = AttemptToken::random().unwrap();
+        let b = AttemptToken::random().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.to_hex().len(), 32);
+        assert_eq!(AttemptToken::from_hex(&a.to_hex()), Some(a));
+        assert_eq!(AttemptToken::from_bytes(*a.as_bytes()), a);
+        assert_eq!(AttemptToken::from_hex(&"A".repeat(32)), None);
+        assert_eq!(AttemptToken::from_hex(&"a".repeat(31)), None);
+        assert!(format!("{a:?}").contains(&a.to_hex()));
     }
 
     #[test]

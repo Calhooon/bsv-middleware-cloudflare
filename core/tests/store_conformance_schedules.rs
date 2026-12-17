@@ -4,7 +4,13 @@
 //! law at a named N under a named schedule; each atomic store keeps every
 //! law under every schedule.
 
+// These stores implement and call `release_prefix`, the release with no
+// attempt, as hosts did before 0.5.1.
+#![allow(deprecated)]
 #![cfg(feature = "conformance")]
+
+#[path = "support/attempts.rs"]
+mod attempts;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -258,7 +264,8 @@ impl PaymentPrefixStore for Store {
 
 fn run(store: &Store, random: Option<usize>) -> Result<conformance::Report, Violation> {
     let fail = |on: bool| store.fail.set(on);
-    let kit = conformance::prefix_store(store, "schedules").fault(&fail);
+    let store = attempts::bound(store);
+    let kit = conformance::prefix_store(&store, "schedules").fault(&fail);
     let kit = match random {
         Some(count) => kit.random(count, conformance::DEFAULT_SEED),
         None => kit,
@@ -429,7 +436,7 @@ fn stores_with_one_indivisible_claim_keep_every_law_under_every_schedule() {
     for shape in [Shape::LockAcrossTheClaim, Shape::OneStepManyAwaits] {
         let report = run(&Store::new(shape), None).unwrap_or_else(|v| panic!("{shape:?}: {v}"));
         let n = conformance::SIZES.len();
-        assert_eq!(report.checked.len(), 3 * n + 1 + n + 2 * n, "{shape:?}");
+        assert_eq!(report.checked.len(), 3 * n + 1 + n + 2 * n + 1, "{shape:?}");
     }
 }
 
@@ -546,11 +553,11 @@ impl PaymentPrefixStore for ParkingLock {
 async fn a_store_whose_waiters_park_finishes_every_schedule_inside_a_runtime() {
     let store = ParkingLock::default();
     let fail = |on: bool| store.inner.fail(on);
-    let report = conformance::prefix_store(&store, "parking")
+    let report = conformance::prefix_store(&attempts::bound(&store), "parking")
         .fault(&fail)
         .run()
         .await
         .unwrap();
     let n = conformance::SIZES.len();
-    assert_eq!(report.checked.len(), 3 * n + 1 + n + 2 * n);
+    assert_eq!(report.checked.len(), 3 * n + 1 + n + 2 * n + 1);
 }

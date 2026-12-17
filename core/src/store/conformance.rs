@@ -88,7 +88,8 @@
 //! with the outcome the trait's contract states, or it has no law for the
 //! pair, for the reason given.
 //!
-//! [`PaymentPrefixStore`] (`claim_prefix`, `release_prefix`):
+//! [`PaymentPrefixStore`] (`claim_prefix`, `release_prefix`; `take_prefix`,
+//! `release_hold`):
 //!
 //! | Pair | Law |
 //! |---|---|
@@ -99,6 +100,7 @@
 //! | claim (re-take or another transaction's) with release | [`LAW_PREFIX_RELEASE_RACE`] |
 //! | release with release, the bound transaction's | [`LAW_PREFIX_RELEASES`] |
 //! | release with release, the bound transaction's and another's | [`LAW_PREFIX_RELEASE_RACE`] |
+//! | a release of an attempt's hold with a re-take by another attempt, in turn | [`LAW_PREFIX_ATTEMPT`] (sequential: take, release, re-take, then the first attempt's release again; and the release with no token after a take with one) |
 //! | release with claims of a prefix no transaction holds yet | no law: a release that lands before the first claim has no attempt to free, and one that lands after frees the winner's attempt, so that transaction may win once more; whatever the order, the prefix stays bound to one transaction ("a different txid must never become eligible"), but no law releases a prefix no claim holds |
 //!
 //! [`ClaimStore`] (`claim`, `release`):
@@ -161,12 +163,18 @@
 //! claims across many awaits, is driven by awaiting `run()` inside that
 //! host's runtime, where no poll budget applies.
 
+// The kit holds `release_prefix`, the release with no attempt, to its rule too.
+#![allow(deprecated)]
+
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
-use super::{ClaimStore, PaymentNonceStore, PaymentPrefixStore, PrefixClaim, StoreError};
+use super::{
+    AttemptToken, ClaimStore, HoldRelease, PaymentNonceStore, PaymentPrefixStore, PrefixClaim,
+    PrefixHold, PrefixTake, StoreError,
+};
 
 /// The numbers of simultaneous claims every concurrent law is run at: every
 /// N from 2 to 33.
@@ -255,6 +263,15 @@ pub const LAW_PREFIX_RELEASES: &str = "prefix: N releases, then N re-takes";
 /// lets only the bound transaction re-take; another transaction is refused
 /// forever.
 pub const LAW_PREFIX_SEQUENTIAL: &str = "prefix: sequential laws";
+/// A release frees only the attempt that took the hold
+/// ([`PaymentPrefixStore::take_prefix`], [`PaymentPrefixStore::release_hold`]):
+/// a take hands back a hold with a token; the release with no token
+/// (`release_prefix`) does not free it; its own release answers `Freed`;
+/// after a re-take by a second attempt, the first attempt's release made
+/// again from its parts answers `Unchanged` and the second still holds the
+/// prefix; a doubled release, or one with a token no attempt wrote,
+/// answers `Unchanged`.
+pub const LAW_PREFIX_ATTEMPT: &str = "prefix: a release frees only its own attempt";
 /// A legacy record with no binding answers `Unknown` to every transaction.
 pub const LAW_PREFIX_LEGACY: &str = "prefix: legacy record";
 /// A store that reports a fault answers `Err`, never a claim.
@@ -1242,6 +1259,131 @@ pub async fn prefix_sequential<S: PaymentPrefixStore>(
     .await
 }
 
+/// [`LAW_PREFIX_ATTEMPT`]: take, release, a re-take by a second attempt,
+/// then the first attempt's release again (its hold made again from its
+/// parts, as a host that kept them would): the second attempt still holds
+/// the prefix. A store whose take hands back a hold with no token, or whose
+/// release of a hold answers `Unbound`, breaks the law.
+pub async fn prefix_attempt<S: PaymentPrefixStore>(
+    store: &S,
+    namespace: &str,
+) -> Result<(), Violation> {
+    let law = LAW_PREFIX_ATTEMPT;
+    let prefix = key(namespace, law, 1);
+    let a = txid_for(namespace, &format!("{prefix}/a"));
+    let b = txid_for(namespace, &format!("{prefix}/b"));
+    let broke = |detail: String| Violation {
+        law,
+        n: 1,
+        schedule: None,
+        detail,
+    };
+    let take = |txid: &str, step: &'static str| {
+        let txid = txid.to_string();
+        let prefix = prefix.clone();
+        async move {
+            store
+                .take_prefix(&prefix, &txid, AGENT)
+                .await
+                .map_err(|e| fault(law, 1, step, &e))
+        }
+    };
+    let held = |answer: PrefixTake, step: &'static str, retake: bool| match answer {
+        PrefixTake::Held { claim, hold } => {
+            let fits = if retake {
+                matches!(claim, PrefixClaim::Retaken | PrefixClaim::Won)
+            } else {
+                claim == PrefixClaim::Won
+            };
+            if !fits {
+                return Err(broke(format!("{step}: answered Held({claim:?})")));
+            }
+            match hold.token() {
+                Some(token) => Ok((hold, token)),
+                None => Err(broke(format!(
+                    "{step}: the hold carries no attempt token (the store does not \
+                     implement take_prefix and release_hold)"
+                ))),
+            }
+        }
+        other => Err(broke(format!("{step}: answered {other:?}, not a hold"))),
+    };
+    let not_held = |answer: PrefixTake, step: &'static str, want: PrefixClaim| {
+        if answer == PrefixTake::NotHeld(want) {
+            Ok(())
+        } else {
+            Err(broke(format!(
+                "{step}: answered {answer:?}, expected NotHeld({want:?})"
+            )))
+        }
+    };
+    let release = |hold: PrefixHold, step: &'static str, want: HoldRelease| async move {
+        let got = store
+            .release_hold(hold)
+            .await
+            .map_err(|e| fault(law, 1, step, &e))?;
+        expect(law, 1, step, got, want)
+    };
+
+    let (first, first_token) = held(take(&a, "a fresh take").await?, "a fresh take", false)?;
+    #[allow(deprecated)]
+    store
+        .release_prefix(&prefix, &a)
+        .await
+        .map_err(|e| fault(law, 1, "the release with no token", &e))?;
+    not_held(
+        take(&a, "after the release with no token").await?,
+        "after the release with no token, its own transaction",
+        PrefixClaim::SameTransaction,
+    )?;
+    release(first, "the first attempt's release", HoldRelease::Freed).await?;
+    let (second, second_token) = held(
+        take(&a, "a re-take by a second attempt").await?,
+        "a re-take by a second attempt",
+        true,
+    )?;
+    if second_token == first_token {
+        return Err(broke(
+            "the re-take wrote the first attempt's token again".into(),
+        ));
+    }
+    release(
+        PrefixHold::new(&prefix, &a, first_token),
+        "the first attempt's release again, after the re-take",
+        HoldRelease::Unchanged,
+    )
+    .await?;
+    not_held(
+        take(&a, "after the first attempt's late release").await?,
+        "after the first attempt's late release, its own transaction",
+        PrefixClaim::SameTransaction,
+    )?;
+    not_held(
+        take(&b, "another transaction").await?,
+        "the held record, another transaction",
+        PrefixClaim::OtherTransaction,
+    )?;
+    release(
+        PrefixHold::new(&prefix, &a, AttemptToken::from_bytes([0x5a; 16])),
+        "a release with a token no attempt wrote",
+        HoldRelease::Unchanged,
+    )
+    .await?;
+    release(second, "the second attempt's release", HoldRelease::Freed).await?;
+    release(
+        PrefixHold::new(&prefix, &a, second_token),
+        "the second attempt's release, doubled",
+        HoldRelease::Unchanged,
+    )
+    .await?;
+    let (third, _) = held(
+        take(&a, "a re-take after the doubled release").await?,
+        "a re-take after the doubled release",
+        true,
+    )?;
+    release(third, "the third attempt's release", HoldRelease::Freed).await
+}
+
 /// Law (c), legacy: a record written by `seed` with no transaction binding
 /// answers `Unknown` to every transaction, before and after a release.
 pub async fn prefix_legacy<S: PaymentPrefixStore>(
@@ -1452,6 +1594,8 @@ impl<'a, S: PaymentPrefixStore> PrefixStoreKit<'a, S> {
             }
             report.checked.push((LAW_PREFIX_RELEASES, n));
         }
+        prefix_attempt(self.store, self.namespace).await?;
+        report.checked.push((LAW_PREFIX_ATTEMPT, 1));
         Ok(report)
     }
 }

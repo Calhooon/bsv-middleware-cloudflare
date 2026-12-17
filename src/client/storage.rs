@@ -6,6 +6,7 @@
 //! This is a minimal client exposing only the RPC methods needed for payment
 //! processing: `make_available`, `find_or_insert_user`, and `internalize_action`.
 
+use super::call_error::{ErrorAnswer, StorageCallError};
 use super::json_rpc::JsonRpcResponse;
 use super::wire::{internalize_payload, RpcPayload};
 use crate::error::{AuthCloudflareError, Result};
@@ -32,6 +33,8 @@ pub(crate) struct RpcFailure {
     /// refund's calls, feature `refund`).
     #[cfg_attr(not(feature = "refund"), allow(dead_code))]
     pub(crate) data: Option<Value>,
+    /// The server's JSON-RPC error answer, whole, when one was read.
+    pub(crate) answer: Option<Box<ErrorAnswer>>,
 }
 
 impl RpcFailure {
@@ -41,14 +44,84 @@ impl RpcFailure {
         Self {
             error: AuthCloudflareError::TransportError(format!("RPC error: {}", error)),
             data,
+            answer: None,
+        }
+    }
+
+    /// The typed failure: the server's answer, or no answer.
+    pub(crate) fn typed(self) -> StorageCallError {
+        match self.answer {
+            Some(answer) => StorageCallError::Answered(answer),
+            None => StorageCallError::NoAnswer(self.error),
         }
     }
 }
 
 impl From<AuthCloudflareError> for RpcFailure {
     fn from(error: AuthCloudflareError) -> Self {
-        Self { error, data: None }
+        Self {
+            error,
+            data: None,
+            answer: None,
+        }
     }
+}
+
+/// One call's HTTP answer read: the result, or the failure with the
+/// server's JSON-RPC error answer kept whole when the body is one. The
+/// untyped error of each failure is the one it has always been.
+fn read_rpc_answer<T: DeserializeOwned>(
+    id: u64,
+    status: u16,
+    response_text: &str,
+) -> std::result::Result<T, RpcFailure> {
+    let answered = || ErrorAnswer::read(status, response_text);
+    if !(200..300).contains(&status) {
+        return Err(RpcFailure {
+            error: AuthCloudflareError::TransportError(format!(
+                "Storage server returned {}: {}",
+                status, response_text
+            )),
+            data: None,
+            answer: answered(),
+        });
+    }
+
+    // Parse JSON-RPC response
+    let rpc_resp: JsonRpcResponse = match serde_json::from_str(response_text) {
+        Ok(response) => response,
+        Err(e) => {
+            return Err(RpcFailure {
+                error: AuthCloudflareError::SerializationError(format!(
+                    "Failed to parse RPC response: {} - body: {}",
+                    e, response_text
+                )),
+                data: None,
+                answer: answered(),
+            })
+        }
+    };
+
+    // Check for JSON-RPC error
+    if let Some(error) = rpc_resp.error {
+        let mut failure = RpcFailure::of_rpc_error(error);
+        failure.answer = answered();
+        return Err(failure);
+    }
+
+    // Check ID match
+    if rpc_resp.id != id {
+        return Err(AuthCloudflareError::TransportError(format!(
+            "RPC response ID mismatch: expected {}, got {}",
+            id, rpc_resp.id
+        ))
+        .into());
+    }
+
+    // Deserialize result
+    let result_value = rpc_resp.result.unwrap_or(Value::Null);
+    serde_json::from_value(result_value)
+        .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()).into())
 }
 
 /// BRC-104 header names.
@@ -590,41 +663,7 @@ impl WorkerStorageClient {
         }
         let id = payload.id;
         drop(payload);
-
-        if !(200..300).contains(&status) {
-            return Err(AuthCloudflareError::TransportError(format!(
-                "Storage server returned {}: {}",
-                status, response_text
-            ))
-            .into());
-        }
-
-        // Parse JSON-RPC response
-        let rpc_resp: JsonRpcResponse = serde_json::from_str(&response_text).map_err(|e| {
-            AuthCloudflareError::SerializationError(format!(
-                "Failed to parse RPC response: {} - body: {}",
-                e, response_text
-            ))
-        })?;
-
-        // Check for JSON-RPC error
-        if let Some(error) = rpc_resp.error {
-            return Err(RpcFailure::of_rpc_error(error));
-        }
-
-        // Check ID match
-        if rpc_resp.id != id {
-            return Err(AuthCloudflareError::TransportError(format!(
-                "RPC response ID mismatch: expected {}, got {}",
-                id, rpc_resp.id
-            ))
-            .into());
-        }
-
-        // Deserialize result
-        let result_value = rpc_resp.result.unwrap_or(Value::Null);
-        serde_json::from_value(result_value)
-            .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()).into())
+        read_rpc_answer(id, status, &response_text)
     }
 
     /// Signs one attempt of `payload` over the current session: a fresh
@@ -730,6 +769,20 @@ impl WorkerStorageClient {
     // High-level storage operations
     // ========================================================================
 
+    /// [`rpc_call`](Self::rpc_call), its failure typed: the server's
+    /// JSON-RPC error answer ([`StorageCallError::Answered`], its `code`,
+    /// `message` and `data` as sent) told from no answer
+    /// ([`StorageCallError::NoAnswer`], the call may have been carried out).
+    pub async fn rpc_call_typed<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Vec<Value>,
+    ) -> std::result::Result<T, StorageCallError> {
+        self.rpc_call_with_data(method, params)
+            .await
+            .map_err(RpcFailure::typed)
+    }
+
     /// Calls `makeAvailable` on the storage server.
     ///
     /// Returns the storage settings (chain, storage identity key, etc.).
@@ -828,6 +881,93 @@ impl WorkerStorageClient {
     pub async fn relinquish_output(&mut self, auth: Value, args: Value) -> Result<Value> {
         self.rpc_call("relinquishOutput", vec![auth, args]).await
     }
+
+    // ------------------------------------------------------------------------
+    // The same calls, the failure typed (`StorageCallError`)
+    // ------------------------------------------------------------------------
+
+    /// [`make_available`](Self::make_available), its failure typed.
+    pub async fn make_available_typed(&mut self) -> std::result::Result<Value, StorageCallError> {
+        self.rpc_call_typed("makeAvailable", vec![]).await
+    }
+
+    /// [`find_or_insert_user`](Self::find_or_insert_user), its failure typed.
+    pub async fn find_or_insert_user_typed(
+        &mut self,
+        identity_key: &str,
+    ) -> std::result::Result<Value, StorageCallError> {
+        self.rpc_call_typed("findOrInsertUser", vec![serde_json::json!(identity_key)])
+            .await
+    }
+
+    /// [`internalize_action`](Self::internalize_action), its failure typed:
+    /// a refusal (`Answered`, with `data.code` such as `ERR_TX_REFUSED`:
+    /// the payment was not taken) told from no answer (`NoAnswer`: it may
+    /// have been taken).
+    pub async fn internalize_action_typed(
+        &mut self,
+        auth: Value,
+        args: Value,
+    ) -> std::result::Result<Value, StorageCallError> {
+        self.rpc_call_typed("internalizeAction", vec![auth, args])
+            .await
+    }
+
+    /// [`internalize_action_with_tx`](Self::internalize_action_with_tx), the
+    /// same request written once, its failure typed.
+    pub async fn internalize_action_with_tx_typed(
+        &mut self,
+        auth: Value,
+        args: Value,
+        tx: Vec<u8>,
+    ) -> std::result::Result<Value, StorageCallError> {
+        self.ensure_session()
+            .await
+            .map_err(StorageCallError::NoAnswer)?;
+        let payload = self
+            .prepare_internalize(auth, args, tx)
+            .map_err(StorageCallError::NoAnswer)?;
+        self.rpc_call_payload_with_data(payload)
+            .await
+            .map_err(RpcFailure::typed)
+    }
+
+    /// [`list_outputs`](Self::list_outputs), its failure typed.
+    pub async fn list_outputs_typed(
+        &mut self,
+        auth: Value,
+        args: Value,
+    ) -> std::result::Result<Value, StorageCallError> {
+        self.rpc_call_typed("listOutputs", vec![auth, args]).await
+    }
+
+    /// [`create_action`](Self::create_action), its failure typed.
+    pub async fn create_action_typed(
+        &mut self,
+        auth: Value,
+        args: Value,
+    ) -> std::result::Result<Value, StorageCallError> {
+        self.rpc_call_typed("createAction", vec![auth, args]).await
+    }
+
+    /// [`process_action`](Self::process_action), its failure typed.
+    pub async fn process_action_typed(
+        &mut self,
+        auth: Value,
+        args: Value,
+    ) -> std::result::Result<Value, StorageCallError> {
+        self.rpc_call_typed("processAction", vec![auth, args]).await
+    }
+
+    /// [`relinquish_output`](Self::relinquish_output), its failure typed.
+    pub async fn relinquish_output_typed(
+        &mut self,
+        auth: Value,
+        args: Value,
+    ) -> std::result::Result<Value, StorageCallError> {
+        self.rpc_call_typed("relinquishOutput", vec![auth, args])
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -861,6 +1001,122 @@ mod tests {
         ));
         let plain = RpcFailure::from(AuthCloudflareError::TransportError("x".into()));
         assert!(plain.data.is_none());
+    }
+
+    /// The wallet storage server's refusal of a payment, as it writes it:
+    /// read typed, `data.code` and every member as sent; the untyped error
+    /// is the one it has always been.
+    #[test]
+    fn a_refusal_is_read_typed_with_every_member_as_sent() {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": {
+                "code": -32602,
+                "message": "Transaction 8d3d rejected by network (invalid tx)",
+                "data": {"code": "ERR_TX_REFUSED", "refusal": "aborted", "txid": "8d3d"},
+                "isError": true,
+                "name": "WERR_INVALID_PARAMETER",
+                "parameter": "tx",
+            },
+        })
+        .to_string();
+        let failure = read_rpc_answer::<Value>(7, 200, &body).unwrap_err();
+        assert!(matches!(
+            &failure.error,
+            AuthCloudflareError::TransportError(t)
+                if t == "RPC error: JSON-RPC error -32602: Transaction 8d3d rejected by network (invalid tx)"
+        ));
+        let StorageCallError::Answered(answer) = failure.typed() else {
+            panic!("the server answered")
+        };
+        assert_eq!(answer.http_status, 200);
+        assert_eq!(answer.code, Some(-32602));
+        assert_eq!(answer.data_code(), Some("ERR_TX_REFUSED"));
+        assert_eq!(answer.data_refusal(), Some("aborted"));
+        assert_eq!(answer.data_txid(), Some("8d3d"));
+        assert_eq!(answer.name.as_deref(), Some("WERR_INVALID_PARAMETER"));
+        assert_eq!(answer.parameter.as_deref(), Some("tx"));
+        assert_eq!(answer.error["isError"], true);
+        let legacy = AuthCloudflareError::from(StorageCallError::Answered(answer));
+        assert_eq!(
+            legacy.to_string(),
+            "Transport error: RPC error: JSON-RPC error -32602: Transaction 8d3d rejected by network (invalid tx)"
+        );
+    }
+
+    /// A code and a cause this crate has never seen, and `input: null`:
+    /// read, never refused.
+    #[test]
+    fn an_unknown_code_and_a_null_input_are_read() {
+        let body = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"m",
+            "data":{"code":"ERR_SOMETHING_NEW","cause":"aCauseNotYetNamed","txid":"t","input":null,"extra":[1,2]}}}"#;
+        let StorageCallError::Answered(answer) =
+            read_rpc_answer::<Value>(3, 200, body).unwrap_err().typed()
+        else {
+            panic!("the server answered")
+        };
+        assert_eq!(answer.data_code(), Some("ERR_SOMETHING_NEW"));
+        assert_eq!(answer.data_cause(), Some("aCauseNotYetNamed"));
+        assert_eq!(answer.data_input(), None);
+        assert_eq!(answer.data.as_ref().unwrap()["input"], Value::Null);
+        assert_eq!(
+            answer.data.as_ref().unwrap()["extra"],
+            serde_json::json!([1, 2])
+        );
+        // `ERR_NOT_JUDGED` with its cause and an input; an answer with no
+        // id at all, and a code that is not an integer.
+        let body = r#"{"jsonrpc":"2.0","id":null,"error":{"code":"x","message":"m",
+            "data":{"code":"ERR_NOT_JUDGED","cause":"needsTip","txid":"t","input":2}}}"#;
+        let StorageCallError::Answered(answer) =
+            read_rpc_answer::<Value>(3, 200, body).unwrap_err().typed()
+        else {
+            panic!("an error object is the server's answer")
+        };
+        assert_eq!(
+            (answer.code, answer.data_cause(), answer.data_input()),
+            (None, Some("needsTip"), Some(2))
+        );
+    }
+
+    /// No answer: a status from something in between, a body that is not
+    /// a JSON-RPC answer, an answer to another call.
+    #[test]
+    fn what_is_not_an_answer_is_no_answer() {
+        for (status, body) in [
+            (502, "proof proxy: answer dropped"),
+            (200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"res"),
+            (200, "<html>bad gateway</html>"),
+            (200, r#"{"jsonrpc":"2.0","id":9,"result":{}}"#),
+            (500, r#"{"error":"unauthorized"}"#),
+        ] {
+            let typed = read_rpc_answer::<Value>(1, status, body)
+                .unwrap_err()
+                .typed();
+            assert!(
+                matches!(typed, StorageCallError::NoAnswer(_)),
+                "{status} {body}: {typed:?}"
+            );
+            assert!(typed.answer().is_none());
+        }
+        // A JSON-RPC error answered with another HTTP status is still the
+        // server's answer.
+        let typed = read_rpc_answer::<Value>(
+            1,
+            413,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"too large"}}"#,
+        )
+        .unwrap_err()
+        .typed();
+        assert_eq!(
+            typed.answer().map(|a| (a.http_status, a.code)),
+            Some((413, Some(-32005)))
+        );
+        assert_eq!(
+            read_rpc_answer::<Value>(1, 200, r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#)
+                .unwrap()["ok"],
+            true
+        );
     }
 
     use super::*;

@@ -498,6 +498,45 @@ try {
     }
   })
 
+  // The storage client's typed error: the storage server's refusal of a
+  // payment told from a call that got no answer, by a member.
+  await check('the storage client: a refusal is answered, typed, every member as sent', async () => {
+    const answer = await json(await mf.dispatchFetch(`${DOOR}/client/refused`))
+    assert.deepEqual(answer, {
+      side: 'answered',
+      httpStatus: 200,
+      code: -32602,
+      message: 'Transaction 8d3d4cdd rejected by network (invalid tx)',
+      dataCode: 'ERR_TX_REFUSED',
+      dataCause: null,
+      dataRefusal: 'aborted',
+      dataTxid: '8d3d4cdd',
+      dataInput: null,
+      data: { code: 'ERR_TX_REFUSED', refusal: 'aborted', txid: '8d3d4cdd' },
+      name: 'WERR_INVALID_PARAMETER',
+      parameter: 'tx'
+    })
+    return 'answered ERR_TX_REFUSED (aborted): refused, not taken'
+  })
+
+  await check('the storage client: a code and a cause never seen, input null, are read', async () => {
+    const answer = await json(await mf.dispatchFetch(`${DOOR}/client/unknown-code`))
+    assert.equal(answer.side, 'answered')
+    assert.equal(answer.dataCode, 'ERR_NOT_YET_NAMED')
+    assert.equal(answer.dataCause, 'aCauseNotYetNamed')
+    assert.equal(answer.dataInput, null)
+    assert.equal(answer.data.input, null)
+    return 'answered ERR_NOT_YET_NAMED'
+  })
+
+  await check('the storage client: a connection dropped after the request is no answer', async () => {
+    const answer = await json(await mf.dispatchFetch(`${DOOR}/client/dropped`))
+    assert.equal(answer.side, 'no-answer', JSON.stringify(answer))
+    const storage = await mf.getKVNamespace('AUTH_SESSIONS', 'storage')
+    assert.equal(await storage.get('dropped-after-read'), '1', 'the stub read the request')
+    return `no answer (${answer.error.slice(0, 60)}): may be taken`
+  })
+
   console.log(lines.join('\n'))
   console.log(`reference client: ${lines.length - failed} of ${lines.length} checks pass`)
   if (failed > 0) process.exitCode = 1

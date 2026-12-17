@@ -3,6 +3,38 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## Adapter 0.8.2 (unreleased)
+
+A storage call's failure can be read typed, and a claim's release is bound to the attempt that took it. Additive: no
+public signature, type, variant or field of 0.8.1 moves; the core is 0.5.1; the bsv-rs requirement is unchanged.
+
+- `WorkerStorageClient`'s calls each have a `*_typed` form (`internalize_action_typed`,
+  `internalize_action_with_tx_typed`, `rpc_call_typed`, and the same for `make_available`, `find_or_insert_user`,
+  `list_outputs`, `create_action`, `process_action`, `relinquish_output`) whose error is the new `StorageCallError`:
+  `Answered(Box<ErrorAnswer>)`, the server answered with a JSON-RPC error object, or `NoAnswer(AuthCloudflareError)`,
+  no error answer was read (the connection dropped after the request was sent, an HTTP status from something in
+  between, a body that is not a JSON-RPC answer) and the call may have been carried out. `ErrorAnswer` carries the
+  answer as sent: `http_status`, `code`, `message`, `data` (whole), `name`, `parameter`, `error` (the object whole),
+  and reads `data_code()`, `data_cause()`, `data_refusal()`, `data_txid()`, `data_input()`. The server's codes and
+  causes are strings, never a closed set: a code or a cause this crate has never seen, and `input: null`, are read.
+  A host tells "refused, not taken" (`Answered` with a `data_code()`) from "no answer, may be taken" (`NoAnswer`) by
+  the variant. The untyped calls answer the error they always have; `AuthCloudflareError::from(StorageCallError)`
+  gives it.
+- A release frees only the attempt that took the claim. `payment_prefix_gate_hold(env, prefix, txid, agent)` answers
+  `HeldGate::Proceed(PrefixHold)` or `HeldGate::Refuse { status, body, headers }` (the gate's refusals, failing
+  closed), and `release_payment_hold(env, hold) -> Result<HoldRelease, StoreError>` consumes the hold: `Freed` when
+  that attempt still held the prefix, `Unchanged` when a row did not change (released already, or re-taken by another
+  attempt). `take_payment_prefix(db, ..)` is the take beside it; `D1PrefixStore` implements the core's `take_prefix`
+  and `release_hold`, and the stock payment door uses them. Every take and re-take writes a fresh 128-bit attempt
+  token; the release is conditional on it and on the row being held.
+- What `agent` holds: on a row taken by those takes, the host's label, `#` (`ATTEMPT_SEPARATOR`), then the token as
+  32 lowercase hex characters; a label holding `#` is refused at the take (503 `ERR_PAYMENT_UNAVAILABLE` at the gate).
+  `claim_payment_nonce` writes `agent` exactly as its caller gives it and never rewrites a row it did not take. A
+  re-take now records the re-taking caller's `agent` (it kept the first claim's before). No migration.
+- `release_payment_prefix` is deprecated: call `release_payment_hold` with the hold the take handed back. It stays
+  callable and frees no row taken with a token. A door that still takes with `payment_prefix_gate` and releases with
+  it keeps today's behaviour; a door that moves takes with `payment_prefix_gate_hold` and releases the hold.
+
 ## Adapter 0.8.1 - 2026-12-10
 
 A refund's receipt can be rebuilt from the payment alone, and the adapter builds on bsv-rs 0.9.6. No public signature,

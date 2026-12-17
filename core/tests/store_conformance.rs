@@ -3,6 +3,9 @@
 //! every N while keeping the sequential ones. `store_conformance_schedules`
 //! holds the stores that only some schedules or sizes catch.
 
+// These stores implement and call `release_prefix`, the release with no
+// attempt, as hosts did before 0.5.1.
+#![allow(deprecated)]
 #![cfg(feature = "conformance")]
 
 use std::cell::{Cell, RefCell};
@@ -13,7 +16,8 @@ use std::task::{Context, Poll};
 
 use bsv_middleware_core::store::conformance::{self, Violation};
 use bsv_middleware_core::{
-    ClaimStore, MemoryStore, PaymentNonceStore, PaymentPrefixStore, PrefixClaim, StoreError,
+    AttemptToken, ClaimStore, HoldRelease, MemoryStore, PaymentNonceStore, PaymentPrefixStore,
+    PrefixClaim, PrefixHold, PrefixTake, StoreError,
 };
 
 /// Answers `Pending` once (waking its task), then `Ready`.
@@ -146,6 +150,23 @@ impl PaymentPrefixStore for YieldReadWrite {
         yield_once().await;
         self.0.release_prefix(prefix, txid).await
     }
+
+    async fn take_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> Result<PrefixTake, StoreError> {
+        yield_once().await;
+        let take = self.0.take_prefix(prefix, txid, agent).await;
+        yield_once().await;
+        take
+    }
+
+    async fn release_hold(&self, hold: PrefixHold) -> Result<HoldRelease, StoreError> {
+        yield_once().await;
+        self.0.release_hold(hold).await
+    }
 }
 
 fn wins(v: &Violation) -> bool {
@@ -161,8 +182,13 @@ fn memory_store_keeps_every_law_of_the_three_traits() {
     let sizes = conformance::SIZES.len();
     assert_eq!(sizes, 32);
     // One fresh transaction, N transactions, re-takes; sequential; faults;
-    // a release racing re-takes; releases, then re-takes.
-    assert_eq!(report.checked.len(), 3 * sizes + 1 + sizes + 2 * sizes);
+    // a release racing re-takes; releases, then re-takes; a release frees
+    // only its own attempt.
+    assert_eq!(report.checked.len(), 3 * sizes + 1 + sizes + 2 * sizes + 1);
+    assert_eq!(
+        report.checked.last(),
+        Some(&(conformance::LAW_PREFIX_ATTEMPT, 1))
+    );
     assert_eq!(report.skipped, vec![conformance::LAW_PREFIX_LEGACY]);
     let report =
         conformance::block_on(conformance::claim_store(&store, "mem").fault(&fail).run()).unwrap();
@@ -198,6 +224,119 @@ impl PaymentPrefixStore for RetakeAs {
     async fn release_prefix(&self, prefix: &str, txid: &str) -> Result<(), StoreError> {
         self.0.release_prefix(prefix, txid).await
     }
+
+    async fn take_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> Result<PrefixTake, StoreError> {
+        Ok(match self.0.take_prefix(prefix, txid, agent).await? {
+            PrefixTake::Held { claim, hold } => PrefixTake::Held {
+                claim: match (claim, self.1) {
+                    (PrefixClaim::Retaken, false) => PrefixClaim::Won,
+                    (PrefixClaim::Won, true) => PrefixClaim::Retaken,
+                    (claim, _) => claim,
+                },
+                hold,
+            },
+            other => other,
+        })
+    }
+
+    async fn release_hold(&self, hold: PrefixHold) -> Result<HoldRelease, StoreError> {
+        self.0.release_hold(hold).await
+    }
+}
+
+/// A store that implements only `claim_prefix` and `release_prefix` (a
+/// store written before 0.5.1) keeps every other law and breaks the law
+/// that a release frees only its own attempt.
+#[derive(Default)]
+struct FirstPairOnly(MemoryStore);
+
+impl PaymentPrefixStore for FirstPairOnly {
+    async fn claim_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> Result<PrefixClaim, StoreError> {
+        self.0.claim_prefix(prefix, txid, agent).await
+    }
+
+    async fn release_prefix(&self, prefix: &str, txid: &str) -> Result<(), StoreError> {
+        self.0.release_prefix(prefix, txid).await
+    }
+}
+
+/// A store whose release of a hold frees the prefix by its transaction
+/// alone, whatever the attempt: it breaks the attempt law at the first
+/// attempt's release made again after the re-take.
+#[derive(Default)]
+struct ReleaseByTransaction(RefCell<HashMap<String, (String, bool)>>);
+
+impl PaymentPrefixStore for ReleaseByTransaction {
+    async fn claim_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        _agent: &str,
+    ) -> Result<PrefixClaim, StoreError> {
+        let mut records = self.0.borrow_mut();
+        Ok(match records.get_mut(prefix) {
+            None => {
+                records.insert(prefix.into(), (txid.into(), false));
+                PrefixClaim::Won
+            }
+            Some((bound, _)) if bound != txid => PrefixClaim::OtherTransaction,
+            Some((_, released)) if *released => {
+                *released = false;
+                PrefixClaim::Retaken
+            }
+            Some(_) => PrefixClaim::SameTransaction,
+        })
+    }
+
+    async fn release_prefix(&self, _prefix: &str, _txid: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn take_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> Result<PrefixTake, StoreError> {
+        let claim = self.claim_prefix(prefix, txid, agent).await?;
+        let token = AttemptToken::random()?;
+        Ok(PrefixTake::of(claim, PrefixHold::new(prefix, txid, token)))
+    }
+
+    async fn release_hold(&self, hold: PrefixHold) -> Result<HoldRelease, StoreError> {
+        if let Some((bound, released)) = self.0.borrow_mut().get_mut(hold.prefix()) {
+            if bound == hold.txid() {
+                *released = true;
+            }
+        }
+        Ok(HoldRelease::Freed)
+    }
+}
+
+#[test]
+fn a_store_whose_release_is_not_bound_to_its_attempt_breaks_the_attempt_law() {
+    let old = FirstPairOnly::default();
+    let v = conformance::block_on(conformance::prefix_store(&old, "old").run()).unwrap_err();
+    assert_eq!((v.law, v.n), (conformance::LAW_PREFIX_ATTEMPT, 1), "{v}");
+    assert!(v.detail.contains("carries no attempt token"), "{v}");
+    let loose = ReleaseByTransaction::default();
+    let v = conformance::block_on(conformance::prefix_attempt(&loose, "loose")).unwrap_err();
+    assert_eq!(v.law, conformance::LAW_PREFIX_ATTEMPT, "{v}");
+    assert!(
+        v.detail
+            .starts_with("the first attempt's release again, after the re-take"),
+        "{v}"
+    );
 }
 
 #[test]
