@@ -16,6 +16,9 @@
 //      (Unchanged), and the second still holds; `agent` on a row the
 //      token-carrying take wrote (`<label>#<32 hex>`) and on a plain nonce
 //      row (as its caller gave it, untouched by a take of that key).
+//   5. A label ending in `#` and 32 lowercase hex characters is refused at
+//      the token-less take; one holding `#` elsewhere is taken, released
+//      by the release with no token, and taken again.
 // Nothing leaves this process; Miniflare is disposed on every exit path.
 //
 //   worker-build --release        (worker-build 0.8.4; writes build/)
@@ -119,6 +122,14 @@ try {
     { nonce: `${ns}/key`, agent: 'host:own-state#1' },
   ])
   lines.push(`attempt: take Won, release Freed, re-take Retaken, the first attempt's release again Unchanged, then SameTransaction; agent on a take's row door-label#<32 hex>, on a plain nonce row as given`)
+
+  // 5. One rule tells a label from a token: a label that would read as
+  //    carrying one is refused at the token-less take; one holding `#`
+  //    elsewhere is taken and freed by the release with no token.
+  const plain = await call('POST', `/plain-labels?prefix=${encodeURIComponent(`${ns}/plain`)}&txid=${hex64()}`)
+  const refused = 'refused: the agent label must not end in \'#\' and 32 lowercase hex characters (it would be read as carrying an attempt token)'
+  assert.deepEqual(plain.words, [[refused, 'Ok(())', refused], ['Won', 'Ok(())', 'Retaken']], JSON.stringify(plain))
+  lines.push(`labels: one ending in '#' and 32 hex refused at the token-less take; 'host#1' Won, released, Retaken`)
 } catch (e) {
   console.error('FAIL', e?.message ?? e)
   process.exitCode = 1

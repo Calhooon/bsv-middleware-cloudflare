@@ -9,7 +9,7 @@ Port of [`auth-express-middleware`](https://github.com/bitcoin-sv/auth-express-m
 - **`process_auth`** / **`process_auth_with_storage`** - BRC-103/104 mutual identity handshake, session verification, certificate exchange, and per-request replay protection (each `x-bsv-auth-nonce` is single-use per session). Returns the authenticated identity key, a reusable session handle, and the raw request body. Every authentication refusal is a 401 response from the middleware itself (0.4.1), with CORS, unsigned; an `Err` is a fault (storage, the server's key, the transport).
 - **`process_payment_with_storage`** - BRC-29 payment verification. Emits `402 Payment Required` with derivation prefix, accepts `x-bsv-payment` header, reads output 0 of the payment and refuses it (`400 ERR_INVALID_PAYMENT`, the quote kept) unless it pays this server's BRC-29 derived key at least the price (0.3.8; 400 since 0.4.0), internalizes via a remote wallet storage endpoint, gates on the wallet's `accepted` flag, and enforces single-use derivation prefixes. `satoshis_paid` is the amount read from the output. The prefix binds its first txid permanently (M14). A host that keeps the header-only entry point (`process_payment_with_storage` or `process_payment_with_storage_signed`) on this release advertises the header alone on its 402 (that entry point reads no body): to keep offering multipart, call the `_and_body` entry point (`process_payment_with_storage_and_body` or `process_payment_with_storage_signed_and_body`).
 - **`sign_json_response`** - signs outbound JSON responses so BRC-103/104 clients (e.g. `AuthFetch`) can verify server identity and message integrity. Equivalent to Express's `res.json` hijacking, but explicit.
-- **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows. Its `*_typed` calls answer a `StorageCallError`: the server's JSON-RPC error answer (`Answered`, its `code`, `message` and `data` as sent) told from no answer (`NoAnswer`: the call may have been carried out).
+- **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows. Its `*_typed` calls answer a `StorageCallError`: `Answered` (its `code`, `message` and `data` as sent) only for the storage server's verified answer to this call (HTTP 200, a JSON-RPC 2.0 response with this call's `id`, its BRC-104 signature verified under the session's server key and nonces), `NoAnswer` for everything else (the call may have been carried out). The untyped calls are unchanged and verify nothing.
 - **Optional `refund` feature** - BRC-41 refund transaction builder for partial-refund scenarios (e.g. AI agents that pre-charge and refund on failure). Not present in the Express reference.
 - **`verify_brc29_payment`** / **`verify_brc29_payment_output`** (0.3.6) - checks, before anything is internalized, that a BRC-29 payment output pays *this* server's derived key at least the quoted amount inside a structurally complete BEEF, with merkle roots checked against a header service you run (required: no service, no verdict; `verify_brc29_payment_structural_only` is the named opt-out without SPV). For callers with their own payment flow; the stock middleware runs `verify_brc29_payment_output` itself (0.3.8).
 - **Optional `d1-claims` feature** - `D1PrefixStore` is the exact payment prefix backend. `payment_prefix_gate_hold` / `release_payment_hold` support custom doors (a release frees only the attempt that took the claim); the separate nonce-named helpers are for idempotency keys only.
@@ -756,15 +756,26 @@ after another attempt has re-taken the prefix, changes nothing and answers
 `HoldRelease::Unchanged`; the attempt's own release answers `Freed`. On those
 rows `agent` holds the host's label, `#`, then the token as 32 lowercase hex
 characters (`my-door#3f9c...`), so an operator's query still shows who took a
-claim; a label holding `#` is refused at the take (503 at the gate). The release
-that takes no token (`release_payment_prefix`, `PaymentPrefixStore::release_prefix`,
-both deprecated) frees no row taken with a token. `claim_payment_nonce` writes
-`agent` exactly as its caller gives it and never rewrites a row it did not take.
-No migration: the token lives in the existing `agent` column.
+claim. One rule tells the two apart: an `agent` carries a token when its last 33
+characters are `#` and 32 lowercase hex characters. Every take that writes a
+prefix row refuses, before any store call, a label with a control character or
+one that rule reads as carrying a token (the token-less `claim_payment_prefix`
+and `payment_prefix_gate` included); the token takes also refuse a label holding
+`#` (503 at the gate). The release that takes no token (`release_payment_prefix`,
+`PaymentPrefixStore::release_prefix`, both deprecated) frees no row taken with a
+token and every row the token-less take can write. `claim_payment_nonce` writes
+`agent` exactly as its caller gives it, `#` included, and never rewrites a row it
+did not take. No migration: the token lives in the existing `agent` column.
+
+`D1PrefixStore` and the core's `MemoryStore` bind a release to its attempt;
+`KvPrefixStore` does not: its hold carries no token, and its release frees by
+prefix and transaction as 0.8.1 did and answers `HoldRelease::Unbound`. A host
+that needs the binding keeps its payment prefixes in `D1PrefixStore`; this
+repository does not run the conformance kit on `KvPrefixStore`.
 
 | Claim-store failure | Status | Code | Retry |
 |---|---|---|---|
-| Store fault, missing `CLAIMS`, invalid txid shape or a label holding `#` (`payment_prefix_gate_hold`; `payment_prefix_gate` with `Closed`); stock store fault | 503 | `ERR_PAYMENT_UNAVAILABLE` | `retryable: true`, `Retry-After: 5`; same payment, quote and prefix kept |
+| Store fault, missing `CLAIMS`, invalid txid shape, or a label the take refuses (`payment_prefix_gate_hold`: a control character, `#`; `payment_prefix_gate` with `Closed`: a control character, or one ending in `#` and 32 lowercase hex characters); stock store fault | 503 | `ERR_PAYMENT_UNAVAILABLE` | `retryable: true`, `Retry-After: 5`; same payment, quote and prefix kept |
 
 No refusal body includes either transaction's txid. Every release retains the
 binding. `claim_payment_nonce` / `release_payment_nonce` and

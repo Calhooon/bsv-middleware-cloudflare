@@ -283,6 +283,10 @@ holds carry no token and its release answers `Unbound`, and the conformance kit'
 re-take is exact, used by every door that shares the wallet identity: on it alone a door serves a
 wallet answer of `accepted: true, isMerge: true`. Any other store answers a re-take `Won`. The adapter
 provides `D1PrefixStore` (D1, answers `Retaken`) and `KvPrefixStore` (KV, answers `Won`).
+`D1PrefixStore` and `MemoryStore` bind a release to its attempt; `KvPrefixStore` keeps the provided
+methods (its holds carry no token, its release frees by prefix and transaction and answers `Unbound`):
+a host that needs the binding keeps its payment prefixes in `D1PrefixStore`. The adapter's repository
+does not run this kit on `KvPrefixStore`.
 
 **What a backend must offer.** A claim is one indivisible step against the backend: a
 compare-and-set, an upsert under a unique key read back in the same transaction, or a

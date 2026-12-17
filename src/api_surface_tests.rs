@@ -191,7 +191,7 @@ fn the_auth_and_payment_types_keep_their_paths_and_fields() {
     // 0.8.2: a storage call's failure, typed; a claim's hold.
     {
         use crate::{ErrorAnswer, HoldRelease, PrefixHold, PrefixTake, StorageCallError};
-        let answer = ErrorAnswer::from_error_object(200, serde_json::json!({"code": -32602}));
+        let answer = ErrorAnswer::from_error_object(serde_json::json!({"code": -32602}));
         let typed = StorageCallError::Answered(Box::new(answer));
         assert_eq!(typed.answer().and_then(|a| a.code), Some(-32602));
         let _: crate::AuthCloudflareError = typed.into();

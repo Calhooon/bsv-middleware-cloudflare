@@ -161,6 +161,14 @@ impl RpcPayload {
         self.buf[..32].copy_from_slice(request_id);
     }
 
+    /// The request ID of the attempt last signed (written by
+    /// [`set_request_id`](Self::set_request_id)).
+    pub(crate) fn request_id(&self) -> [u8; 32] {
+        let mut request_id = [0u8; 32];
+        request_id.copy_from_slice(&self.buf[..32]);
+        request_id
+    }
+
     /// The bytes the attempt is signed over.
     pub(crate) fn signed(&self) -> &[u8] {
         &self.buf

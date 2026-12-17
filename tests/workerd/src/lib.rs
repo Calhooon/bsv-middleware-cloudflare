@@ -14,11 +14,16 @@
 //! - `POST /agents?prefix=&key=` takes `prefix` through the token-carrying
 //!   take and claims `key` as a plain nonce, and reads back both rows'
 //!   `agent`.
+//! - `POST /plain-labels?prefix=&txid=` runs, for each of two labels, the
+//!   token-less claim, the release with no token, and the claim again: a
+//!   label ending in `#` and 32 lowercase hex characters, and one holding
+//!   `#` elsewhere.
 
 use std::cell::Cell;
 
 use bsv_middleware_cloudflare::payment_claims::{
-    claim_payment_nonce, take_payment_prefix, D1ClaimStore, D1PrefixStore, PAYMENT_CLAIMS_SCHEMA,
+    claim_payment_nonce, claim_payment_prefix, take_payment_prefix, D1ClaimStore, D1PrefixStore,
+    PAYMENT_CLAIMS_SCHEMA,
 };
 use bsv_middleware_core::store::conformance::{self, LegacySeeder, Report, Violation};
 use bsv_middleware_core::{
@@ -315,6 +320,32 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 "onPlain": format!("{:?}", on_plain.claim()),
                 "rows": rows,
             }))
+        }
+        "/plain-labels" => {
+            let (prefix, txid) = (param(&req, "prefix")?, param(&req, "txid")?);
+            let mut words = Vec::new();
+            for (n, label) in [format!("door#{}", "0".repeat(32)), "host#1".to_string()]
+                .iter()
+                .enumerate()
+            {
+                let prefix = format!("{prefix}/{n}");
+                let mut said = Vec::new();
+                for step in 0..3 {
+                    let word = if step == 1 {
+                        #[allow(deprecated)]
+                        let released = D1PrefixStore(&db).release_prefix(&prefix, &txid).await;
+                        format!("{released:?}")
+                    } else {
+                        match claim_payment_prefix(&db, &prefix, &txid, label).await {
+                            Ok(claim) => format!("{claim:?}"),
+                            Err(why) => format!("refused: {why}"),
+                        }
+                    };
+                    said.push(word);
+                }
+                words.push(said);
+            }
+            Response::from_json(&json!({ "words": words }))
         }
         _ => Response::error("not found", 404),
     }

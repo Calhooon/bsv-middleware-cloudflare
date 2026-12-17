@@ -9,12 +9,16 @@
 //! hold the take handed back ([`release_payment_hold`]): a release made
 //! twice, or after another attempt has re-taken the prefix, changes nothing
 //! and answers `Unchanged`. On those rows `agent` holds the host's label,
-//! `#`, then the token (32 lowercase hex characters); a label holding `#`
-//! is refused at the take. The release with no token
-//! ([`release_payment_prefix`], deprecated) frees no row taken with a token.
-//! [`claim_payment_nonce`] writes `agent` exactly as its caller gives it and
-//! never rewrites a row it did not take. No migration: the token lives in
-//! the existing `agent` column.
+//! `#`, then the token (32 lowercase hex characters). One rule tells the
+//! two apart (`attempt_token_in`): every take that writes a prefix row
+//! refuses a label with a control character or one the rule reads as
+//! carrying a token, and the token takes refuse a label holding `#`; both
+//! releases decide by the rule. The release with no token
+//! ([`release_payment_prefix`], deprecated) frees no row taken with a token
+//! and every row the token-less take can write. [`claim_payment_nonce`]
+//! writes `agent` exactly as its caller gives it and never rewrites a row it
+//! did not take. No migration: the token lives in the existing `agent`
+//! column.
 //!
 //! Bindings never expire. The upsert
 //! and the two classifying reads run in one D1 batch transaction. Before deploying
@@ -64,17 +68,16 @@ const PREFIX_CLAIM_SQL: &str = "INSERT INTO payment_claims (nonce, agent, create
     ON CONFLICT(nonce) DO UPDATE SET released = 0, agent = excluded.agent \
     WHERE payment_claims.txid = excluded.txid AND payment_claims.released = 1";
 const PREFIX_READ_SQL: &str = "SELECT txid FROM payment_claims WHERE nonce = ?1";
-/// The release with no attempt named: it frees no row whose `agent` ends in
-/// a token (`#` and 32 lowercase hex characters). (No GLOB: D1 refuses a
-/// pattern that long as too complex.)
-const PREFIX_RELEASE_SQL: &str =
-    "UPDATE payment_claims SET released = 1 WHERE nonce = ?1 AND txid = ?2 \
-    AND (agent IS NULL OR NOT (length(agent) >= 33 AND substr(agent, -33, 1) = '#' \
-    AND ltrim(substr(agent, -32), '0123456789abcdef') = ''))";
-/// The release of one attempt's hold: the row is freed only while it is
-/// held (`released = 0`) and its `agent` ends in this attempt's token.
-const PREFIX_RELEASE_HOLD_SQL: &str = "UPDATE payment_claims SET released = 1 \
-    WHERE nonce = ?1 AND txid = ?2 AND released = 0 AND substr(agent, -33) = ?3";
+/// A release's first statement: the `agent` of the prefix's row bound to
+/// `txid`, while it is held. A held row's `agent` does not change (a
+/// re-take writes only a released row).
+const PREFIX_HELD_SQL: &str =
+    "SELECT agent FROM payment_claims WHERE nonce = ?1 AND txid = ?2 AND released = 0";
+/// A release's second statement, once [`attempt_token_in`] has judged the
+/// `agent` it read: the row is freed only while it is still held under that
+/// same `agent`.
+const PREFIX_FREE_SQL: &str = "UPDATE payment_claims SET released = 1 \
+    WHERE nonce = ?1 AND txid = ?2 AND released = 0 AND agent IS ?3";
 
 /// What separates the host's label from the attempt's token in the
 /// `agent` column of a row taken with a token: `<label>#<32 hex>`. A token
@@ -83,15 +86,65 @@ const PREFIX_RELEASE_HOLD_SQL: &str = "UPDATE payment_claims SET released = 1 \
 /// its one `#`.
 pub const ATTEMPT_SEPARATOR: char = '#';
 
-/// The `agent` written by a take with a token: the label, the separator,
-/// the token. A label holding the separator is refused.
-fn attempt_agent(agent: &str, token: &AttemptToken) -> Result<String, String> {
-    if agent.contains(ATTEMPT_SEPARATOR) {
+/// The number of characters of an attempt token's text (lowercase hex).
+const TOKEN_HEX_LEN: usize = 32;
+
+/// The attempt token an `agent` text carries, if it carries one: its last
+/// 33 characters are [`ATTEMPT_SEPARATOR`] and 32 lowercase hex characters.
+/// The one rule telling a row taken with a token from any other: every
+/// take refuses a label it would misread, and both releases decide by it.
+fn attempt_token_in(agent: &str) -> Option<&str> {
+    let at = agent.len().checked_sub(TOKEN_HEX_LEN + 1)?;
+    let hex = agent.get(at..)?.strip_prefix(ATTEMPT_SEPARATOR)?;
+    hex.bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        .then_some(hex)
+}
+
+/// A host's label, checked at every take that writes a prefix row, before
+/// any store call: no control character (NUL included); never read as
+/// carrying a token ([`attempt_token_in`]); and, on a take that writes a
+/// token after it, no [`ATTEMPT_SEPARATOR`].
+fn check_label(label: &str, writes_token: bool) -> Result<(), String> {
+    if label.chars().any(char::is_control) {
+        return Err("the agent label must not contain a control character".into());
+    }
+    if writes_token && label.contains(ATTEMPT_SEPARATOR) {
         return Err(format!(
             "the agent label must not contain '{ATTEMPT_SEPARATOR}' (it separates the label from the attempt's token)"
         ));
     }
-    Ok(format!("{agent}{ATTEMPT_SEPARATOR}{}", token.to_hex()))
+    if attempt_token_in(label).is_some() {
+        return Err(format!(
+            "the agent label must not end in '{ATTEMPT_SEPARATOR}' and {TOKEN_HEX_LEN} lowercase hex characters (it would be read as carrying an attempt token)"
+        ));
+    }
+    Ok(())
+}
+
+/// The `agent` written by a take with a token: the label, the separator,
+/// the token, read back by [`attempt_token_in`] as carrying exactly that
+/// token. A label [`check_label`] refuses is refused.
+fn attempt_agent(agent: &str, token: &AttemptToken) -> Result<String, String> {
+    check_label(agent, true)?;
+    let hex = token.to_hex();
+    let written = format!("{agent}{ATTEMPT_SEPARATOR}{hex}");
+    if attempt_token_in(&written) != Some(hex.as_str()) {
+        return Err("the attempt token is not read back from its agent".into());
+    }
+    Ok(written)
+}
+
+/// Whether the release with no attempt frees a held row whose `agent` is
+/// this: only a row that carries no token.
+fn plain_release_frees(agent: Option<&str>) -> bool {
+    agent.and_then(attempt_token_in).is_none()
+}
+
+/// Whether the release of the hold carrying `token` frees a held row whose
+/// `agent` is this: only a row that carries that token.
+fn hold_release_frees(agent: Option<&str>, token: &AttemptToken) -> bool {
+    agent.and_then(attempt_token_in) == Some(token.to_hex().as_str())
 }
 
 /// `INSERT OR IGNORE` reports a changed row only when the insert took; a
@@ -207,7 +260,10 @@ fn validate_txid(txid: &str) -> Result<(), String> {
 /// A txid that is not 64 lowercase hex characters faults before any store call.
 ///
 /// `agent` is written as given, with no attempt token: [`take_payment_prefix`]
-/// is the take whose hold a release can be bound to.
+/// is the take whose hold a release can be bound to. A label with a
+/// control character, or one ending in `#` and 32 lowercase hex characters
+/// (it would be read as carrying a token, and the release with no token
+/// would not free it), faults before any store call.
 pub async fn claim_payment_prefix(
     db: &D1Database,
     prefix: &str,
@@ -215,6 +271,7 @@ pub async fn claim_payment_prefix(
     agent: &str,
 ) -> Result<PrefixClaim, String> {
     validate_txid(txid)?;
+    check_label(agent, false)?;
     prefix_batch(db, prefix, txid, agent).await
 }
 
@@ -224,8 +281,8 @@ pub async fn claim_payment_prefix(
 /// [`ATTEMPT_SEPARATOR`]) on the take and on a re-take. A `Won` or
 /// `Retaken` claim hands back the attempt's [`PrefixHold`]; only
 /// [`release_payment_hold_in`] with that hold frees the row. A txid that is
-/// not 64 lowercase hex characters, or a label holding `#`, faults before
-/// any store call.
+/// not 64 lowercase hex characters, or a label holding `#` or a control
+/// character, faults before any store call.
 pub async fn take_payment_prefix(
     db: &D1Database,
     prefix: &str,
@@ -257,19 +314,58 @@ pub async fn release_payment_hold_in(
     let Some(token) = hold.token() else {
         return Ok(HoldRelease::Unchanged);
     };
-    let suffix = format!("{ATTEMPT_SEPARATOR}{}", token.to_hex());
+    let Some(agent) = held_agent(db, hold.prefix(), hold.txid()).await? else {
+        return Ok(HoldRelease::Unchanged);
+    };
+    if !hold_release_frees(agent.as_deref(), &token) {
+        return Ok(HoldRelease::Unchanged);
+    }
+    hold_released(free_held(db, hold.prefix(), hold.txid(), agent.as_deref()).await?)
+}
+
+/// The `agent` of the prefix's row bound to `txid` while it is held
+/// ([`PREFIX_HELD_SQL`]): `None` when no such row is held.
+async fn held_agent(
+    db: &D1Database,
+    prefix: &str,
+    txid: &str,
+) -> Result<Option<Option<String>>, String> {
+    #[derive(Deserialize)]
+    struct Held {
+        agent: Option<String>,
+    }
+    let rows = db
+        .prepare(PREFIX_HELD_SQL)
+        .bind(&[prefix.into(), txid.into()])
+        .map_err(|e| e.to_string())?
+        .all()
+        .await
+        .map_err(|e| e.to_string())?
+        .results::<Held>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().next().map(|held| held.agent))
+}
+
+/// Frees the prefix's row bound to `txid` while it is still held under
+/// `agent` ([`PREFIX_FREE_SQL`]): the rows changed, as D1 counts them.
+async fn free_held(
+    db: &D1Database,
+    prefix: &str,
+    txid: &str,
+    agent: Option<&str>,
+) -> Result<Option<usize>, String> {
+    let agent = agent.map_or(JsValue::NULL, JsValue::from_str);
     let result = db
-        .prepare(PREFIX_RELEASE_HOLD_SQL)
-        .bind(&[hold.prefix().into(), hold.txid().into(), suffix.into()])
+        .prepare(PREFIX_FREE_SQL)
+        .bind(&[prefix.into(), txid.into(), agent])
         .map_err(|e| e.to_string())?
         .run()
         .await
         .map_err(|e| e.to_string())?;
-    let changes = result
+    Ok(result
         .meta()
         .map_err(|e| e.to_string())?
-        .and_then(|m| m.changes);
-    hold_released(changes)
+        .and_then(|m| m.changes))
 }
 
 /// A release of a hold changed one row, or none; no count is a fault.
@@ -337,14 +433,20 @@ impl PaymentPrefixStore for D1PrefixStore<'_> {
             .await
             .map_err(StoreError::new)
     }
+    /// Frees the prefix's row bound to `txid` while it is held and carries
+    /// no attempt token; a row taken with a token, or one not held, is left
+    /// as it is. Answers `Ok(())` either way, as it always has.
     async fn release_prefix(&self, prefix: &str, txid: &str) -> Result<(), StoreError> {
-        self.0
-            .prepare(PREFIX_RELEASE_SQL)
-            .bind(&[prefix.into(), txid.into()])
-            .map_err(|e| StoreError::new(e.to_string()))?
-            .run()
+        let held = held_agent(self.0, prefix, txid)
             .await
-            .map_err(|e| StoreError::new(e.to_string()))?;
+            .map_err(StoreError::new)?;
+        if let Some(agent) = held {
+            if plain_release_frees(agent.as_deref()) {
+                free_held(self.0, prefix, txid, agent.as_deref())
+                    .await
+                    .map_err(StoreError::new)?;
+            }
+        }
         Ok(())
     }
 
@@ -435,7 +537,7 @@ pub async fn payment_prefix_gate(
     agent: &str,
     posture: FaultPosture,
 ) -> PrefixGate {
-    if let Err(detail) = validate_txid(txid) {
+    if let Err(detail) = validate_txid(txid).and_then(|()| check_label(agent, false)) {
         return prefix_gate_answer(Err(detail), posture);
     }
     let result = match env.d1("CLAIMS") {
@@ -464,8 +566,9 @@ pub enum HeldGate {
 /// [`payment_prefix_gate`] as one attempt, failing closed: the take writes
 /// the attempt's token beside `agent` (`<agent>#<token>`), and `Proceed`
 /// hands back its hold. The refusals are the gate's (`FaultPosture::Closed`):
-/// a txid that is not 64 lowercase hex characters, a label holding `#`, a
-/// missing binding or a D1 fault answer 503 with `Retry-After: 5`.
+/// a txid that is not 64 lowercase hex characters, a label holding `#` or a
+/// control character, a missing binding or a D1 fault answer 503 with
+/// `Retry-After: 5`.
 ///
 /// ```no_run
 /// # use bsv_middleware_cloudflare::payment_claims::{payment_prefix_gate_hold, release_payment_hold, HeldGate};
@@ -566,6 +669,50 @@ pub async fn release_payment_prefix(env: &Env, prefix: &str, txid: &str) {
     };
     if let Err(e) = result {
         worker::console_warn!("payment prefix release failed: {}", e);
+    }
+}
+
+/// The two releases' statements on SQLite, as [`D1PrefixStore`] sends
+/// them on D1: the held row's `agent` read, judged by [`attempt_token_in`],
+/// then freed while still held under it.
+#[cfg(test)]
+mod on_sqlite {
+    use super::*;
+    use rusqlite::{Connection, OptionalExtension};
+
+    fn held(db: &Connection, prefix: &str, txid: &str) -> Option<Option<String>> {
+        db.query_row(PREFIX_HELD_SQL, [prefix, txid], |row| row.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    fn free(db: &Connection, prefix: &str, txid: &str, agent: Option<&str>) -> usize {
+        db.execute(PREFIX_FREE_SQL, rusqlite::params![prefix, txid, agent])
+            .unwrap()
+    }
+
+    /// `D1PrefixStore::release_prefix`: the rows it changed.
+    pub(super) fn release_plain(db: &Connection, prefix: &str, txid: &str) -> usize {
+        match held(db, prefix, txid) {
+            Some(agent) if plain_release_frees(agent.as_deref()) => {
+                free(db, prefix, txid, agent.as_deref())
+            }
+            _ => 0,
+        }
+    }
+
+    /// `release_payment_hold_in`.
+    pub(super) fn release_hold(db: &Connection, hold: PrefixHold) -> HoldRelease {
+        let Some(token) = hold.token() else {
+            return HoldRelease::Unchanged;
+        };
+        match held(db, hold.prefix(), hold.txid()) {
+            Some(agent) if hold_release_frees(agent.as_deref(), &token) => {
+                let changes = free(db, hold.prefix(), hold.txid(), agent.as_deref());
+                hold_released(Some(changes)).unwrap()
+            }
+            _ => HoldRelease::Unchanged,
+        }
     }
 }
 
@@ -679,9 +826,9 @@ mod tests {
             assert_eq!(claim(db, "p", "a"), PrefixClaim::Won);
             assert_eq!(claim(db, "p", "a"), PrefixClaim::SameTransaction);
             assert_eq!(claim(db, "p", "b"), PrefixClaim::OtherTransaction);
-            assert_eq!(db.execute(PREFIX_RELEASE_SQL, ["p", "b"]).unwrap(), 0);
+            assert_eq!(on_sqlite::release_plain(db, "p", "b"), 0);
             assert_eq!(claim(db, "p", "a"), PrefixClaim::SameTransaction);
-            assert_eq!(db.execute(PREFIX_RELEASE_SQL, ["p", "a"]).unwrap(), 1);
+            assert_eq!(on_sqlite::release_plain(db, "p", "a"), 1);
             assert_eq!(claim(db, "p", "b"), PrefixClaim::OtherTransaction);
             assert_eq!(db.execute(RELEASE_SQL, ["p"]).unwrap(), 0);
             assert_eq!(claim(db, "p", "a"), PrefixClaim::Retaken);
@@ -702,12 +849,7 @@ mod tests {
             migrated.execute_batch(sql).unwrap();
         }
         assert_eq!(claim(&mut migrated, "legacy", "a"), PrefixClaim::Unknown);
-        assert_eq!(
-            migrated
-                .execute(PREFIX_RELEASE_SQL, ["legacy", "a"])
-                .unwrap(),
-            0
-        );
+        assert_eq!(on_sqlite::release_plain(&migrated, "legacy", "a"), 0);
         assert_eq!(claim(&mut migrated, "legacy", "b"), PrefixClaim::Unknown);
         exercise(&mut migrated);
         // Fold: a re-take keeps the first claim's created_at and records the
@@ -718,7 +860,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(migrated.execute(PREFIX_RELEASE_SQL, ["p", "a"]).unwrap(), 1);
+        assert_eq!(on_sqlite::release_plain(&migrated, "p", "a"), 1);
         assert_eq!(
             claim_as(&mut migrated, "p", "a", "new-agent"),
             PrefixClaim::Retaken
@@ -742,7 +884,7 @@ mod tests {
         let mut one = Connection::open(&path).unwrap();
         one.execute_batch(PAYMENT_CLAIMS_SCHEMA).unwrap();
         assert_eq!(claim(&mut one, "r", "a"), PrefixClaim::Won);
-        one.execute(PREFIX_RELEASE_SQL, ["r", "a"]).unwrap();
+        on_sqlite::release_plain(&one, "r", "a");
         let mut two = Connection::open(&path).unwrap();
         let t1 = one
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -805,16 +947,7 @@ mod tests {
             let claim = classify_prefix(Some(changes), existed, row, &txid).unwrap();
             PrefixTake::of(claim, PrefixHold::new("p", txid.as_str(), token))
         };
-        let release = |hold: PrefixHold| {
-            let suffix = format!("#{}", hold.token().unwrap().to_hex());
-            let changes = db
-                .execute(
-                    PREFIX_RELEASE_HOLD_SQL,
-                    [hold.prefix(), hold.txid(), suffix.as_str()],
-                )
-                .unwrap();
-            hold_released(Some(changes)).unwrap()
-        };
+        let release = |hold: PrefixHold| on_sqlite::release_hold(&db, hold);
         let agent = || -> String {
             db.query_row(
                 "SELECT agent FROM payment_claims WHERE nonce = 'p'",
@@ -830,11 +963,7 @@ mod tests {
         assert_eq!(agent(), format!("door#{}", first.token().unwrap().to_hex()));
         let first_token = first.token().unwrap();
         // The release with no token frees no row taken with one.
-        assert_eq!(
-            db.execute(PREFIX_RELEASE_SQL, ["p", txid.as_str()])
-                .unwrap(),
-            0
-        );
+        assert_eq!(on_sqlite::release_plain(&db, "p", txid.as_str()), 0);
         assert_eq!(release(first), HoldRelease::Freed);
         let PrefixTake::Held {
             claim,
@@ -878,11 +1007,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!(
-            db.execute(PREFIX_RELEASE_SQL, ["k", txid.as_str()])
-                .unwrap(),
-            0
-        );
+        assert_eq!(on_sqlite::release_plain(&db, "k", txid.as_str()), 0);
         let (nonce, kept): (String, String) = db
             .query_row(
                 "SELECT nonce, agent FROM payment_claims WHERE nonce = 'k'",
@@ -892,28 +1017,125 @@ mod tests {
             .unwrap();
         assert_eq!((nonce.as_str(), kept.as_str()), ("k", "host:state#1"));
         // A row taken with no token is freed by the release with no token,
-        // as before; a label ending in what looks like a token is not.
+        // as before; a row whose `agent` reads as carrying a token is not
+        // (no take writes one from a host's label: `check_label`).
         assert_eq!(
             db.execute(PREFIX_CLAIM_SQL, ["q", "plain", txid.as_str()])
                 .unwrap(),
             1
         );
-        assert_eq!(
-            db.execute(PREFIX_RELEASE_SQL, ["q", txid.as_str()])
-                .unwrap(),
-            1
-        );
+        assert_eq!(on_sqlite::release_plain(&db, "q", txid.as_str()), 1);
         let shaped = format!("x#{}", "0".repeat(32));
         assert_eq!(
             db.execute(PREFIX_CLAIM_SQL, ["s", shaped.as_str(), txid.as_str()])
                 .unwrap(),
             1
         );
-        assert_eq!(
-            db.execute(PREFIX_RELEASE_SQL, ["s", txid.as_str()])
-                .unwrap(),
-            0
-        );
+        assert_eq!(on_sqlite::release_plain(&db, "s", txid.as_str()), 0);
+    }
+
+    /// One rule tells a label from a token: the last 33 characters `#`
+    /// and 32 lowercase hex characters.
+    #[test]
+    fn one_rule_tells_a_token_from_a_label() {
+        let token = AttemptToken::random().unwrap();
+        let hex = token.to_hex();
+        for (agent, carries) in [
+            (format!("door#{hex}"), Some(hex.as_str())),
+            (format!("#{hex}"), Some(hex.as_str())),
+            (format!("a#b#{hex}"), Some(hex.as_str())),
+            (format!("\u{e9}#{hex}"), Some(hex.as_str())),
+            (hex.clone(), None),
+            (format!("door#{}", hex.to_uppercase()), None),
+            (format!("door#{}", &hex[1..]), None),
+            (format!("door#{hex}0"), None),
+            (format!("door{hex}"), None),
+            ("door".to_string(), None),
+            (String::new(), None),
+            ("\u{e9}".repeat(20), None),
+        ] {
+            assert_eq!(attempt_token_in(&agent), carries, "{agent:?}");
+        }
+        assert!(hold_release_frees(Some(&format!("door#{hex}")), &token));
+        assert!(!hold_release_frees(Some("door"), &token));
+        assert!(!hold_release_frees(None, &token));
+        assert!(plain_release_frees(Some("door")) && plain_release_frees(None));
+        assert!(!plain_release_frees(Some(&format!("door#{hex}"))));
+    }
+
+    /// A label read as carrying a token, holding a control character, or
+    /// (where the take writes a token) holding `#`, is refused at every take
+    /// that writes a prefix row, before any store call; the plain nonce
+    /// claim is not a prefix take and keeps `agent` as given.
+    #[tokio::test]
+    async fn a_label_read_as_carrying_a_token_is_refused_at_every_take() {
+        use wasm_bindgen::JsCast;
+        // Null handles panic on native if any entry point reaches a JS store call.
+        let db = D1Database::unchecked_from_js(JsValue::NULL);
+        let env = Env::unchecked_from_js(JsValue::NULL);
+        let txid = "ab".repeat(32);
+        let shaped = format!("door#{}", "0".repeat(32));
+        for (label, plain_refused) in [
+            (shaped.as_str(), true),
+            ("door\0x", true),
+            ("door\nx", true),
+            ("door#x", false),
+        ] {
+            let why = take_payment_prefix(&db, "p", &txid, label)
+                .await
+                .unwrap_err();
+            assert!(why.starts_with("the agent label must not"), "{why}");
+            assert!(matches!(
+                payment_prefix_gate_hold(&env, "p", &txid, label).await,
+                HeldGate::Refuse { status: 503, .. }
+            ));
+            if plain_refused {
+                let why = claim_payment_prefix(&db, "p", &txid, label)
+                    .await
+                    .unwrap_err();
+                assert!(why.starts_with("the agent label must not"), "{why}");
+                assert_eq!(
+                    payment_prefix_gate(&env, "p", &txid, label, FaultPosture::Open).await,
+                    PrefixGate::Fault { detail: why }
+                );
+                assert!(matches!(
+                    payment_prefix_gate(&env, "p", &txid, label, FaultPosture::Closed).await,
+                    PrefixGate::Refuse { status: 503, .. }
+                ));
+                let store = D1PrefixStore(&db);
+                assert!(store.claim_prefix("p", &txid, label).await.is_err());
+            } else {
+                assert_eq!(check_label(label, false), Ok(()));
+            }
+        }
+        assert!(check_label(&shaped, false)
+            .unwrap_err()
+            .contains("read as carrying an attempt token"));
+    }
+
+    /// The first read's sequence on the D1 statements: a label ending in
+    /// what reads as a token can no longer be taken as a plain prefix row,
+    /// so no such row is left that the release with no token would not
+    /// free; and the release with no token changes nothing on a row
+    /// already released.
+    #[test]
+    fn the_release_with_no_token_frees_every_row_a_plain_take_can_write() {
+        use rusqlite::Connection;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(PAYMENT_CLAIMS_SCHEMA).unwrap();
+        let txid = "ab".repeat(32);
+        let shaped = format!("door#{}", "0".repeat(32));
+        assert!(check_label(&shaped, false).is_err());
+        // A plain row whose label holds `#` elsewhere is freed, as before.
+        for label in ["host#1", "a#b", "door"] {
+            assert_eq!(check_label(label, false), Ok(()));
+            db.execute(PREFIX_CLAIM_SQL, [label, label, txid.as_str()])
+                .unwrap();
+            assert_eq!(on_sqlite::release_plain(&db, label, &txid), 1, "{label}");
+            // Already released: nothing changes (it answered `()` before
+            // and after; the statement used to rewrite `released = 1`).
+            assert_eq!(on_sqlite::release_plain(&db, label, &txid), 0, "{label}");
+        }
     }
 
     #[test]
@@ -1124,11 +1346,7 @@ mod conformance_on_sqlite {
         async fn release_prefix(&self, prefix: &str, txid: &str) -> Result<(), StoreError> {
             YieldOnce(false).await;
             self.0.fault()?;
-            self.0
-                .db
-                .borrow()
-                .execute(PREFIX_RELEASE_SQL, [prefix, txid])
-                .unwrap();
+            super::on_sqlite::release_plain(&self.0.db.borrow(), prefix, txid);
             YieldOnce(false).await;
             Ok(())
         }
@@ -1146,25 +1364,13 @@ mod conformance_on_sqlite {
             Ok(PrefixTake::of(claim, PrefixHold::new(prefix, txid, token)))
         }
 
-        /// `release_payment_hold_in`: `PREFIX_RELEASE_HOLD_SQL`, its count.
+        /// `release_payment_hold_in`: its two statements, its count.
         async fn release_hold(&self, hold: PrefixHold) -> Result<HoldRelease, StoreError> {
             YieldOnce(false).await;
             self.0.fault()?;
-            let Some(token) = hold.token() else {
-                return Ok(HoldRelease::Unchanged);
-            };
-            let suffix = format!("{ATTEMPT_SEPARATOR}{}", token.to_hex());
-            let changes = self
-                .0
-                .db
-                .borrow()
-                .execute(
-                    PREFIX_RELEASE_HOLD_SQL,
-                    [hold.prefix(), hold.txid(), suffix.as_str()],
-                )
-                .unwrap();
+            let released = super::on_sqlite::release_hold(&self.0.db.borrow(), hold);
             YieldOnce(false).await;
-            hold_released(Some(changes)).map_err(StoreError::new)
+            Ok(released)
         }
     }
 

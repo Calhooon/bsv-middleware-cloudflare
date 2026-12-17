@@ -6,25 +6,38 @@ use crate::error::AuthCloudflareError;
 
 /// How a call to the wallet storage server failed.
 ///
-/// - [`Answered`](Self::Answered): the server answered the call with a
-///   JSON-RPC error object; its `code`, `message` and `data` are kept as
-///   sent. A storage server's refusal (`data.code` such as
-///   `ERR_TX_REFUSED`) is this: the server says what it did not do.
-/// - [`NoAnswer`](Self::NoAnswer): no error answer to this call was read
-///   (the connection dropped after the request was sent, an HTTP status
-///   from something in between, a body that is not a JSON-RPC answer). The
-///   call may have been carried out: an `internalizeAction` may have been
-///   taken.
+/// - [`Answered`](Self::Answered): the storage server answered THIS call
+///   with a JSON-RPC error object, and the client verified that it did. A
+///   reply is the server's answer only when it is all of: HTTP 200 (the
+///   status the wallet storage server gives every JSON-RPC answer); a
+///   JSON-RPC 2.0 response whose `id` is this call's, carrying an `error`
+///   object and no `result`; and signed as the server's (BRC-104: the
+///   reply's signature over its request id, status, signed headers and
+///   body verifies under the session's server identity key and nonces).
+///   Its `code`, `message` and `data` are kept as sent. A storage server's
+///   refusal (`data.code` such as `ERR_TX_REFUSED`) is this: the server
+///   says what it did not do.
+/// - [`NoAnswer`](Self::NoAnswer): every other failure. No answer was
+///   read (the connection dropped after the request was sent), or what
+///   was read is not the server's verified answer to this call (another
+///   HTTP status, a body that is not this call's JSON-RPC response, a
+///   reply not signed by the server). The call may have been carried out:
+///   an `internalizeAction` may have been taken. It carries the error the
+///   untyped call answers for the same bytes; for a success reply that does
+///   not verify (the untyped call answers its result), a `TransportError`
+///   that says why.
 ///
 /// [`WorkerStorageClient`](crate::WorkerStorageClient)'s `*_typed` calls
-/// answer it; `AuthCloudflareError::from` gives the error the untyped call
-/// answers.
+/// answer it, and a `*_typed` call's success is likewise only a verified
+/// reply. `AuthCloudflareError::from` gives the error the untyped call
+/// answers for the same reply. The untyped calls read replies as they
+/// always have and verify nothing.
 #[derive(Debug)]
 pub enum StorageCallError {
-    /// The server's JSON-RPC error answer, as sent (boxed: the error stays
-    /// small on the success path).
+    /// The server's verified JSON-RPC error answer to this call, as sent
+    /// (boxed: the error stays small on the success path).
     Answered(Box<ErrorAnswer>),
-    /// No answer read; the error that says why.
+    /// No verified answer; the error that says why (the untyped call's).
     NoAnswer(AuthCloudflareError),
 }
 
@@ -50,8 +63,9 @@ impl std::fmt::Display for StorageCallError {
 impl std::error::Error for StorageCallError {}
 
 impl From<StorageCallError> for AuthCloudflareError {
-    /// The error the untyped call answers: a server's error answer is the
-    /// `TransportError` `"RPC error: ..."` it has always been.
+    /// The error the untyped call answers for the same reply: a server's
+    /// error answer is the `TransportError` `"RPC error: ..."` it has always
+    /// been, and `NoAnswer` carries the untyped call's error.
     fn from(error: StorageCallError) -> Self {
         match error {
             StorageCallError::Answered(answer) => {
@@ -77,9 +91,6 @@ impl From<StorageCallError> for AuthCloudflareError {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ErrorAnswer {
-    /// The HTTP status the answer came with (200 for the storage server's
-    /// refusals).
-    pub http_status: u16,
     /// The JSON-RPC `code` (`-32602` for a refused argument), if an integer.
     pub code: Option<i64>,
     /// The JSON-RPC `message`.
@@ -96,11 +107,10 @@ pub struct ErrorAnswer {
 
 impl ErrorAnswer {
     /// The answer read from a JSON-RPC error object (`error` of the
-    /// response), with the HTTP status it came with.
-    pub fn from_error_object(http_status: u16, error: Value) -> Self {
+    /// response).
+    pub fn from_error_object(error: Value) -> Self {
         let text = |key: &str| error.get(key).and_then(Value::as_str).map(str::to_string);
         Self {
-            http_status,
             code: error.get("code").and_then(Value::as_i64),
             message: text("message"),
             data: error.get("data").filter(|d| !d.is_null()).cloned(),
@@ -108,17 +118,6 @@ impl ErrorAnswer {
             parameter: text("parameter"),
             error,
         }
-    }
-
-    /// The answer in a response body, if the body is a JSON object whose
-    /// `error` member is an object: the server answered with an error.
-    pub(crate) fn read(http_status: u16, body: &str) -> Option<Box<Self>> {
-        let response: Value = serde_json::from_str(body).ok()?;
-        let error = response.get("error").filter(|e| e.is_object())?;
-        Some(Box::new(Self::from_error_object(
-            http_status,
-            error.clone(),
-        )))
     }
 
     fn data_text(&self, key: &str) -> Option<&str> {

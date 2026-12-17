@@ -504,7 +504,6 @@ try {
     const answer = await json(await mf.dispatchFetch(`${DOOR}/client/refused`))
     assert.deepEqual(answer, {
       side: 'answered',
-      httpStatus: 200,
       code: -32602,
       message: 'Transaction 8d3d4cdd rejected by network (invalid tx)',
       dataCode: 'ERR_TX_REFUSED',
@@ -535,6 +534,22 @@ try {
     const storage = await mf.getKVNamespace('AUTH_SESSIONS', 'storage')
     assert.equal(await storage.get('dropped-after-read'), '1', 'the stub read the request')
     return `no answer (${answer.error.slice(0, 60)}): may be taken`
+  })
+
+  await check('the storage client: a signed success is the call\'s value', async () => {
+    const answer = await json(await mf.dispatchFetch(`${DOOR}/client/accepted`))
+    assert.deepEqual(answer, { ok: { accepted: true, isMerge: false } })
+    return 'the value, verified'
+  })
+
+  await check('the storage client: what is not the server\'s verified answer to the call is no answer', async () => {
+    const cases = ['status-502', 'other-id', 'null-id', 'not-rpc', 'unsigned', 'other-key', 'body-changed']
+    const sides = {}
+    for (const label of cases) {
+      sides[label] = (await json(await mf.dispatchFetch(`${DOOR}/client/${label}`))).side
+    }
+    assert.deepEqual(sides, Object.fromEntries(cases.map(c => [c, 'no-answer'])), JSON.stringify(sides))
+    return `no answer: ${cases.join(', ')}`
   })
 
   console.log(lines.join('\n'))

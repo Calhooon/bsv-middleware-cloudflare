@@ -14,12 +14,15 @@
 //!   the transaction);
 //! - `/paid-store-down`: the prefix store faults on every claim.
 //!
-//! - `/client/refused`, `/client/unknown-code`, `/client/dropped` (no auth
-//!   at the door): this crate's storage client calls the stub storage's
-//!   `internalizeAction` directly and answers what its typed error carries:
-//!   the storage server's refusal of a payment, a refusal with a code and
-//!   a cause never seen and `input: null`, and a call whose connection the
-//!   stub drops after reading the request.
+//! - `/client/<label>` (no auth at the door): this crate's storage client
+//!   calls the stub storage's `internalizeAction` directly, with `<label>`
+//!   as the payment's label, and answers what its typed call gave: `refused`
+//!   (the storage server's refusal of a payment), `unknown-code` (a code and
+//!   a cause never seen, `input: null`), `dropped` (the stub drops the
+//!   connection after reading the request), `accepted` (a success), and
+//!   replies that are not the server's verified answer to the call:
+//!   `status-502`, `other-id`, `null-id`, `not-rpc`, `unsigned`,
+//!   `other-key`, `body-changed`.
 //!
 //! Each route keeps its prefixes in KV (`KvPrefixStore`); under `/d1/` the
 //! same routes keep them in D1 (`D1PrefixStore`, the `CLAIMS` binding).
@@ -109,7 +112,6 @@ async fn client_call(label: &str) -> Result<Response> {
         Ok(result) => json!({ "ok": result }),
         Err(StorageCallError::Answered(answer)) => json!({
             "side": "answered",
-            "httpStatus": answer.http_status,
             "code": answer.code,
             "message": answer.message,
             "dataCode": answer.data_code(),
@@ -131,8 +133,10 @@ async fn client_call(label: &str) -> Result<Response> {
 async fn door(req: Request, env: &Env) -> Result<Response> {
     match req.path().as_str() {
         "/client/refused" => return client_call("tx-refused").await,
-        "/client/unknown-code" => return client_call("unknown-code").await,
         "/client/dropped" => return client_call("drop").await,
+        path if path.starts_with("/client/") => {
+            return client_call(&path["/client/".len()..]).await
+        }
         _ => {}
     }
     let (context, request, session, body) =
@@ -216,6 +220,59 @@ async fn door(req: Request, env: &Env) -> Result<Response> {
     }
 }
 
+/// The storage server's refusal of a payment, as it writes it, to `id`.
+fn refusal(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id,
+        "error": {
+            "code": -32602,
+            "message": "Transaction 8d3d4cdd rejected by network (invalid tx)",
+            "data": { "code": "ERR_TX_REFUSED", "refusal": "aborted", "txid": "8d3d4cdd" },
+            "isError": true,
+            "name": "WERR_INVALID_PARAMETER",
+            "parameter": "tx"
+        }
+    })
+}
+
+/// The replies to an `internalizeAction` that are not the server's verified
+/// answer to the call, by the payment's label; each signed by this crate's
+/// own `sign_json_response` unless the label says otherwise.
+async fn not_the_answer(
+    call: &Value,
+    session: &bsv_middleware_cloudflare::AuthSession,
+) -> Result<Option<Response>> {
+    let id = call["id"].clone();
+    let error = json!({ "code": -32000, "message": "upstream timed out", "data": { "code": "ERR_TX_REFUSED" } });
+    let label = call["params"][1]["labels"][0].as_str().unwrap_or_default();
+    let reply = match label {
+        "status-502" => sign_json_response(&json!({ "error": error }), 502, &[], session),
+        "other-id" => sign_json_response(
+            &refusal(json!(id.as_u64().unwrap_or(0) + 100)),
+            200,
+            &[],
+            session,
+        ),
+        "null-id" => sign_json_response(&refusal(Value::Null), 200, &[], session),
+        "not-rpc" => sign_json_response(&json!({ "error": error }), 200, &[], session),
+        "unsigned" => return Ok(Some(Response::from_json(&refusal(id))?)),
+        "other-key" => {
+            let mut other = session.clone();
+            other.server_private_key = test_key(0x33);
+            sign_json_response(&refusal(id), 200, &[], &other)
+        }
+        "body-changed" => {
+            let mut signed =
+                sign_json_response(&refusal(id), 200, &[], session).map_err(to_worker)?;
+            let headers = signed.headers().clone();
+            let changed = signed.text().await?.replace("aborted", "abortee");
+            return Ok(Some(Response::ok(changed)?.with_headers(headers)));
+        }
+        _ => return Ok(None),
+    };
+    reply.map(Some).map_err(to_worker)
+}
+
 async fn storage(req: Request, env: &Env) -> Result<Response> {
     let (session, body) = match process_auth(req, env, &auth_options(&test_key(0x22)))
         .await
@@ -229,6 +286,9 @@ async fn storage(req: Request, env: &Env) -> Result<Response> {
     };
     let call: Value = serde_json::from_slice(&body).map_err(to_worker)?;
     let id = call["id"].clone();
+    if let Some(reply) = not_the_answer(&call, &session).await? {
+        return Ok(reply);
+    }
     let answer = match call["method"].as_str().unwrap_or_default() {
         "makeAvailable" => json!({ "jsonrpc": "2.0", "id": id, "result": { "chain": "main" } }),
         "findOrInsertUser" => {
