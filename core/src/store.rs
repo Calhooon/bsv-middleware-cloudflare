@@ -139,8 +139,7 @@ impl AttemptToken {
     /// fails closed.
     pub fn random() -> Result<Self, StoreError> {
         let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes)
-            .map_err(|e| StoreError::new(format!("attempt token: {e}")))?;
+        getrandom::fill(&mut bytes).map_err(|e| StoreError::new(format!("attempt token: {e}")))?;
         Ok(Self(bytes))
     }
 

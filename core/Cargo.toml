@@ -24,8 +24,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 hex = "0.4"
 
-# Entropy for per-message nonces (the OS source; `js` is the host's choice on wasm32).
-getrandom = "0.2"
+# Entropy for per-message nonces (the OS source; on wasm32, bsv-rs's own line turns on `wasm_js`).
+getrandom = "0.4"
 
 [features]
 default = []

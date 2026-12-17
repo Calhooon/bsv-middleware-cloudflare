@@ -67,6 +67,8 @@ unproven coin's era by the stack's interval rule. No public signature moves; the
   whether the header source named no tip or could not answer; the word is the same for both. The word's text is
   rendered from the typed value in one place (`ReaderRefusal::reason`). The key doors' answers and types are
   unchanged.
+- `getrandom` 0.4, the version bsv-rs names: one copy of it in a host's build. On wasm32-unknown-unknown its backend
+  is turned on by bsv-rs's own dependency line; a host names nothing for it.
 
 ## 0.5.1 (adapter 0.8.2, unreleased)
 

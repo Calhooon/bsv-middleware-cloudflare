@@ -35,7 +35,7 @@ adapter's own paying route, `process_payment_with_storage*`, is unchanged.
 - A host that holds the expected locking script and not the server's key calls the same check
   (`core::verify_brc29_script_payment_stream_with_limits`), and the library's typed refusal travels beside the word
   (`PaymentRefusal`, `ReaderRefusal`, `TipAnswer`, re-exported beside `PaymentVerdict`). The adapter's own doors
-  answer as before.
+  answer as before. The core names `getrandom` 0.4, as bsv-rs does; the adapter's own line is unchanged.
 - Correction to 0.8.2's line on the typed storage error. `Answered` is the storage server's verified word for this
   call; whether a refusal is final is the meaning of its code at the server. For the wallet storage server's codes
   (`bsv-wallet-infra-cloudflare` v0.8.4), from `internalizeAction`:
