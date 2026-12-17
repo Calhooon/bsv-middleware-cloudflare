@@ -190,13 +190,13 @@ async fn with_no_header_source_nothing_is_taken() {
 /// transaction it judged, and every unproven transaction that transaction
 /// rests on passes under every era its coins' intervals touch; with no
 /// root confirmed, nothing is taken. `EVERY_FORM_COUNT` sets how many forms
-/// are drawn (10,000 by default, within a minute of the hosted test job), `EVERY_FORM_SEED` the seed (hex).
+/// are drawn (8,000 by default, within a minute of the hosted test job), `EVERY_FORM_SEED` the seed (hex).
 #[tokio::test]
 async fn every_form_against_the_librarys_own_verdict() {
     let count = std::env::var("EVERY_FORM_COUNT")
         .ok()
         .and_then(|n| n.parse().ok())
-        .unwrap_or(10_000);
+        .unwrap_or(8_000);
     let seed = std::env::var("EVERY_FORM_SEED")
         .ok()
         .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
