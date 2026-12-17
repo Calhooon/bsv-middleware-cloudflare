@@ -18,6 +18,10 @@ bsv-middleware-cloudflare = { path = "../..", features = ["d1-claims"] }
 bsv-middleware-core = { path = "../../core", features = ["conformance"] }
 worker = { version = "0.8", features = ["d1"] }
 serde_json = "1"
+# The node's-word cases (`core/tests/support/node_word_cases.rs`) build
+# their payments with the library and hex.
+bsv-sdk = { package = "bsv-rs", version = "0.9", features = ["transaction", "wallet", "wasm"] }
+hex = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
 
 [profile.release]

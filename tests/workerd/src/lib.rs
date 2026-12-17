@@ -18,8 +18,17 @@
 //!   token-less claim, the release with no token, and the claim again: a
 //!   label ending in `#` and 32 lowercase hex characters, and one holding
 //!   `#` elsewhere.
+//! - `GET /node-word` builds, in this isolate, the payments of the core's
+//!   node's-word tests (`core/tests/support/node_word_cases.rs`): every
+//!   rule of the node's word that decides a spend by the era or the forks,
+//!   the two locks the eras read differently on an unproven coin, and the
+//!   stack's coin-era rows; judges each with the exported check; and
+//!   answers each verdict beside the one wanted.
 
 use std::cell::Cell;
+
+#[path = "../../../core/tests/support/node_word_cases.rs"]
+mod cases;
 
 use bsv_middleware_cloudflare::payment_claims::{
     claim_payment_nonce, claim_payment_prefix, take_payment_prefix, D1ClaimStore, D1PrefixStore,
@@ -53,7 +62,11 @@ impl<T: PaymentPrefixStore> PaymentPrefixStore for Switched<T> {
         }
     }
 
-    async fn release_prefix(&self, prefix: &str, txid: &str) -> std::result::Result<(), StoreError> {
+    async fn release_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+    ) -> std::result::Result<(), StoreError> {
         #[allow(deprecated)]
         if self.on.get() {
             self.bad.release_prefix(prefix, txid).await
@@ -125,7 +138,10 @@ impl PaymentPrefixStore for ReadThenWrite<'_> {
             .first::<Value>(None)
             .await
             .map_err(d1)?;
-        match row.as_ref().map(|r| r.get("txid").cloned().unwrap_or(Value::Null)) {
+        match row
+            .as_ref()
+            .map(|r| r.get("txid").cloned().unwrap_or(Value::Null))
+        {
             Some(Value::String(bound)) if bound == txid => Ok(PrefixClaim::SameTransaction),
             Some(Value::String(_)) => Ok(PrefixClaim::OtherTransaction),
             Some(_) => Ok(PrefixClaim::Unknown),
@@ -145,7 +161,11 @@ impl PaymentPrefixStore for ReadThenWrite<'_> {
         }
     }
 
-    async fn release_prefix(&self, _prefix: &str, _txid: &str) -> std::result::Result<(), StoreError> {
+    async fn release_prefix(
+        &self,
+        _prefix: &str,
+        _txid: &str,
+    ) -> std::result::Result<(), StoreError> {
         Ok(())
     }
 }
@@ -223,7 +243,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 .fault(&claim_switch)
                 .run()
                 .await;
-            Response::from_json(&json!({ "prefix": report_json(prefix), "claim": report_json(claim) }))
+            Response::from_json(
+                &json!({ "prefix": report_json(prefix), "claim": report_json(claim) }),
+            )
         }
         "/kit-wrong" => {
             let ns = param(&req, "ns")?;
@@ -346,6 +368,37 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 words.push(said);
             }
             Response::from_json(&json!({ "words": words }))
+        }
+        "/node-word" => {
+            let mut out = Vec::new();
+            for d in cases::node_word_rules() {
+                let b = cases::build(&[cases::Tx::proven(d.coin)], 0, &d.spend);
+                let got = cases::class(&cases::check(&b, Some(cases::NOW)).await);
+                out.push(json!({ "group": "rule", "name": d.name, "got": got, "want": d.want }));
+            }
+            for (name, lock, proven, want) in cases::era_locks() {
+                let b = cases::build(
+                    &[cases::Tx::proven(proven), cases::Tx::over(&[0])],
+                    1,
+                    &cases::Spend::plain(&lock),
+                );
+                let got = cases::class(&cases::check(&b, Some(cases::NOW)).await);
+                out.push(json!({ "group": "lock", "name": name, "got": got, "want": want }));
+            }
+            let file: Value = serde_json::from_str(cases::VECTORS)?;
+            for row in file["rows"].as_array().into_iter().flatten() {
+                let Some((b, tip)) = cases::row_payment(row) else {
+                    continue;
+                };
+                let got = cases::class(&cases::check(&b, tip).await);
+                out.push(json!({
+                    "group": "row",
+                    "name": row["name"],
+                    "got": got,
+                    "want": cases::row_verdict(row),
+                }));
+            }
+            Response::from_json(&json!({ "cases": out }))
         }
         _ => Response::error("not found", 404),
     }
