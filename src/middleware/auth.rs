@@ -376,55 +376,6 @@ fn refusal_response(refusal: &AuthRefusal) -> Result<Response> {
     Ok(add_cors_headers(response))
 }
 
-/// Every refusal of this door that carries a code: its status, its code and
-/// its body. The matches have no wildcard: a refusal added to the door is
-/// added to the list.
-#[cfg(test)]
-pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
-    let why = || "why".to_string();
-    let mut errors = Vec::new();
-    for refusal in [
-        AuthRefusal::NoAuthHeaders,
-        AuthRefusal::InvalidMessage(why()),
-        AuthRefusal::SessionNotFound,
-        AuthRefusal::SessionNotAuthenticated,
-        AuthRefusal::IdentityNotSessions,
-        AuthRefusal::InvalidSignature(why()),
-        AuthRefusal::MissingNonce,
-        AuthRefusal::Replayed,
-    ] {
-        match refusal {
-            AuthRefusal::NoAuthHeaders
-            | AuthRefusal::InvalidMessage(_)
-            | AuthRefusal::SessionNotFound
-            | AuthRefusal::SessionNotAuthenticated
-            | AuthRefusal::IdentityNotSessions
-            | AuthRefusal::InvalidSignature(_)
-            | AuthRefusal::MissingNonce
-            | AuthRefusal::Replayed => {}
-        }
-        let body = serde_json::to_value(refusal.body()).unwrap();
-        errors.push((AuthRefusal::STATUS, refusal.code(), body));
-    }
-    for refusal in [
-        BodyRefusal::TooLarge {
-            size: Some(2),
-            budget: 1,
-        },
-        BodyRefusal::BodiesFull { held: 1, total: 1 },
-        BodyRefusal::TimedOut {
-            held: 0,
-            waited_ms: 1,
-            deadline_ms: 1,
-        },
-    ] {
-        errors.push((refusal.status(), refusal.code(), refusal.to_json()));
-    }
-    let lane = lane_refusal_body("why");
-    errors.push((401, lane::HTTP_REFUSED_CODE, lane));
-    errors
-}
-
 /// Render a body the layer did not read (or stopped reading): 413
 /// `ERR_AUTH_BODY_TOO_LARGE`, 503 `ERR_AUTH_BODIES_FULL` with `Retry-After`,
 /// or 408 `ERR_AUTH_BODY_TIMEOUT`, the JSON body of [`BodyRefusal::to_json`], the CORS headers,
@@ -1696,6 +1647,55 @@ pub fn add_cors_headers(response: Response) -> Response {
 pub fn handle_cors_preflight() -> worker::Result<Response> {
     let response = Response::empty()?.with_status(204);
     Ok(add_cors_headers(response))
+}
+
+/// Every refusal of this door that carries a code: its status, its code and
+/// its body. The matches have no wildcard: a refusal added to the door is
+/// added to the list.
+#[cfg(test)]
+pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
+    let why = || "why".to_string();
+    let mut errors = Vec::new();
+    for refusal in [
+        AuthRefusal::NoAuthHeaders,
+        AuthRefusal::InvalidMessage(why()),
+        AuthRefusal::SessionNotFound,
+        AuthRefusal::SessionNotAuthenticated,
+        AuthRefusal::IdentityNotSessions,
+        AuthRefusal::InvalidSignature(why()),
+        AuthRefusal::MissingNonce,
+        AuthRefusal::Replayed,
+    ] {
+        match refusal {
+            AuthRefusal::NoAuthHeaders
+            | AuthRefusal::InvalidMessage(_)
+            | AuthRefusal::SessionNotFound
+            | AuthRefusal::SessionNotAuthenticated
+            | AuthRefusal::IdentityNotSessions
+            | AuthRefusal::InvalidSignature(_)
+            | AuthRefusal::MissingNonce
+            | AuthRefusal::Replayed => {}
+        }
+        let body = serde_json::to_value(refusal.body()).unwrap();
+        errors.push((AuthRefusal::STATUS, refusal.code(), body));
+    }
+    for refusal in [
+        BodyRefusal::TooLarge {
+            size: Some(2),
+            budget: 1,
+        },
+        BodyRefusal::BodiesFull { held: 1, total: 1 },
+        BodyRefusal::TimedOut {
+            held: 0,
+            waited_ms: 1,
+            deadline_ms: 1,
+        },
+    ] {
+        errors.push((refusal.status(), refusal.code(), refusal.to_json()));
+    }
+    let lane = lane_refusal_body("why");
+    errors.push((401, lane::HTTP_REFUSED_CODE, lane));
+    errors
 }
 
 #[cfg(test)]
