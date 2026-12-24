@@ -3,11 +3,33 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Core 0.5.2 and adapter 0.8.3 - 2026-12-17
+## Core 0.5.2 and adapter 0.8.3 (unreleased)
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era and settles an
-unproven coin's era (core 0.5.2, its changelog). No public signature moves; the bsv-rs requirement is unchanged. The
-adapter's own paying route, `process_payment_with_storage*`, is unchanged.
+unproven coin's era (core 0.5.2, its changelog). No public signature moves. The adapter's own paying route,
+`process_payment_with_storage*`, takes and refuses what it did; the texts of its refusals change (below).
+
+- Both crates require `bsv-rs = "0.9.15"` (caret; the core required 0.9.5 and the adapter 0.9.6). A host whose lock
+  holds an earlier 0.9 runs `cargo update -p bsv-rs`; a host that pins one exactly moves its pin.
+- CHANGE OF BEHAVIOUR: a payment is Atomic BEEF (BRC-95) at every door that reads one. `verify_brc29_payment` and its
+  family, `verify_brc29_payment_output`, `verify_brc29_payment_structural_only` and the core's `payment_subject_txid`
+  answer a V1 or V2 BEEF with no Atomic prefix `UnverifiableReason::NotAtomic`, 400 `ERR_PAYMENT_INVALID`, before any of
+  it is read, a header is asked or anything is stored, the quote kept: "the payment is a BEEF that does not name its
+  transaction: send the same payment as Atomic BEEF (BRC-95), the form a BRC-100 wallet's createAction returns". A payer
+  whose wallet answers `createAction` with Atomic BEEF changes nothing; one that sends a plain BEEF sends the same
+  payment in that form. The stock paying route already took Atomic BEEF alone. `ERR_SUBJECT_NOT_LAST` and
+  `ERR_SUBJECT_NOT_DETERMINED` stay for a host's match and are answered by no door of this crate.
+- A payment that gives an input's parent by its id alone is not judged, 422 `ERR_NOT_JUDGED` with the cause `other`,
+  the transaction and the input: present the same payment again with that transaction's bytes.
+- No text of a refusal asks a payer to pay again where the payment may still be taken. Changed: the 409
+  `ERR_PAYMENT_REPLAYED` of `payment_prefix_gate` ("This payment is already being processed or was already used. It is
+  not taken twice. Do not pay again for the same request: ask this service what became of it."), both answers to a
+  prefix another transaction used, a wallet error's `ERR_PAYMENT_FAILED`, a prefix that does not verify, and the
+  descriptions of a payment not judged for its size, a script's memory or a script's work. Codes, statuses and the
+  other members are unchanged; a host or client that matches a description's text reads it again.
+- A coin's era not settled reads, in words, "the coin's creator is not proven, and the eras its height can lie in read
+  the coin differently: present the same payment again with the creator's proof, or once the creator is mined"; the
+  code and the cause are what a host matches.
 
 - `verify_brc29_payment` and its family answer as the core's check does: the check never takes what the node's
   standard word refuses (400 `ERR_PAYMENT_INVALID`). Where it cannot settle a coin's era (a coin whose height can lie
@@ -40,15 +62,17 @@ adapter's own paying route, `process_payment_with_storage*`, is unchanged.
   own door (`core::conformance::payment`, feature `conformance`).
 - Correction to 0.8.2's line on the typed storage error. `Answered` is the storage server's verified word for this
   call. A host ends a payment's record only on a credit; a refusal's code chooses what the host tells its buyer, never
-  the record's end. For the wallet storage server's codes (`bsv-wallet-infra-cloudflare` v0.8.4), from
+  the record's end. For the wallet storage server's codes (`bsv-wallet-infra-cloudflare` v0.8.5), from
   `internalizeAction`:
 
   | `data.code` | stored | a host |
   |---|---|---|
-  | `ERR_SPEND_REFUSED` | nothing | the server judged the transaction under the network's relay rules, which refuse it as presented: ask for a new payment, and keep this payment's record (its txid) |
-  | `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, `ERR_NOT_JUDGED` | nothing | the transaction may yet be mined, and a payer whose wallet broadcast it may already have paid the receiver's key: present THE SAME payment again, never ask for a new one |
-  | `ERR_TX_REFUSED` | the payment, before the answer | it may still be credited later: handle it as `NoAnswer` |
-  | an internal error (`-32603`) | the payment may have been stored before the answer | handle it as `NoAnswer` |
+  | `ERR_SPEND_REFUSED` | nothing | the server judged the transaction `data.txid` names under the network's relay rules, which refuse it as presented. Where it is the payment or one the payment rests on, a new payment may be asked for, and this payment's record (its txid) is kept; where it is another transaction of the bundle, the same payment is presented again without it |
+  | `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE` | nothing | present THE SAME payment again, never a new one |
+  | `ERR_NOT_JUDGED` | nothing | no verdict, `data.cause` says why: never replaced by a new payment on this answer alone; the same payment again once its cause can change |
+  | `ERR_TX_REFUSED` | the payment may be | handle it as `NoAnswer`: the same payment again, never a second one |
+  | none: a refused argument (`-32602`) | nothing | present the same payment again once it is whole, or with the argument corrected |
+  | none: an internal error (`-32603`) | the payment may be | handle it as `NoAnswer`: the same payment again, never a second one |
 
   A code not in this table is handled as `NoAnswer` until its meaning at the server is read.
 

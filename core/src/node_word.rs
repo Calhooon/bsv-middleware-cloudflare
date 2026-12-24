@@ -7,26 +7,28 @@
 //! mainnet unless the host says otherwise) and the tip, and resolves the
 //! word for each input itself: the transaction's flags from the spend's
 //! height (the tip plus one; with no tip, the latest activation the
-//! parameters know), the coin's from its creator's proven height, or the
-//! spend's era for a creator the payment does not prove. A transaction the
+//! parameters know), the coin's from its creator's proven height. For a
+//! creator the payment does not prove it reads the coin at the spend and at
+//! the floor the creator's proven ancestry gives, never below Genesis, and
+//! where the two differ judges nothing (`coinEraUnsettled`). A transaction the
 //! payment proves is not run. The tip is never below a height the payment's
 //! own checked proofs give, so the spend is above every proof.
 //!
 //! An unproven creator was not necessarily unmined: its coin's era is an
 //! interval ([`crate::coin_era`]), from the floor its own proven ancestry
 //! gives up to the spend. The check reads the bundle whole with the
-//! library's own reader, under the parse budget the output check reads a
+//! library's in-memory reader, under the parse budget the output check reads a
 //! payment under ([`crate::PAYMENT_PARSE_OVERHEAD_MULTIPLE`]; a bundle past
 //! it is NOT JUDGED, `memoryBudget`): one copy of each transaction, the
 //! first written, as the stream verifier keeps it, proven where the reader
-//! says it is. Its subject is the library's: the Atomic prefix's, else the
-//! last transaction written in full, the one the stream verifier judges; a
+//! says it is. Its subject is the library's: the transaction the Atomic
+//! prefix names, the one the stream verifier judges; a
 //! settlement whose subject is not the verifier's is NOT JUDGED (`other`).
 //! Every proof's root is checked against the host's headers before the
 //! verifier's pass, so no height of a proof reaches the tip's question, an
 //! era, a floor or an answer unchecked. Then, for each input of
-//! each unproven transaction the payment rests on, the check runs the
-//! readings the verifier did not: each other era the interval touches, by
+//! each unproven transaction the payment rests on, the check settles the
+//! interval itself: each era it touches but the spend's, by
 //! the library's one-input door under that era's word, with the door's
 //! memory budget and work bounds. The host's work limit bounds each input's
 //! reading and, as one figure (as at the wallet server), the transaction's
@@ -48,7 +50,6 @@ use std::collections::{HashMap, HashSet};
 
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::script::{NotJudgedCause, ScriptResource, Word};
-use bsv_sdk::transaction::beef_stream::SpendRefusal;
 use bsv_sdk::transaction::{
     Beef, BeefParseBudget, InputRefusal, InputRules, SpendingTransaction, Transaction, Txid,
     WorkBudget,
@@ -79,6 +80,13 @@ pub const MEMORY_BUDGET: &str = "memoryBudget";
 pub const NEEDS_TIP: &str = "needsTip";
 /// `data.cause`: anything else this check did not judge.
 pub const OTHER: &str = "other";
+
+/// What this check says of an input whose coin's era is not settled
+/// ([`coin_era::COIN_ERA_UNSETTLED`]): the cure.
+pub(crate) const ERA_UNSETTLED_TEXT: &str = "the coin's creator is not proven, and the eras its height can lie in read the coin differently: present the same payment again with the creator's proof, or once the creator is mined";
+/// What this check says of an input whose parent the payment gives by its id
+/// alone ([`OTHER`]): no output of the parent was read and no script was run.
+pub(crate) const PARENT_BY_ID_ALONE_TEXT: &str = "the input's parent is given by its id alone: present the same payment again with that transaction's bytes, ahead of the transaction that spends it";
 
 /// A refusal or a NOT JUDGED in the wallet server's words: the code, the
 /// cause (NOT JUDGED alone), the transaction and the input it names, and
@@ -134,15 +142,17 @@ impl NodeAnswer {
     }
 }
 
-/// The wire's cause of the library's [`NotJudgedCause`].
+/// The wire's cause of the library's [`NotJudgedCause`]: the one mapping.
 #[must_use]
 pub fn cause_of(cause: &NotJudgedCause) -> &'static str {
     match cause {
+        NotJudgedCause::CoinEraUnsettled { .. } => coin_era::COIN_ERA_UNSETTLED,
         NotJudgedCause::PreGenesisCoin { .. } | NotJudgedCause::PreGenesisSpend { .. } => {
             BEFORE_GENESIS
         }
         NotJudgedCause::WorkBudgetExceeded { .. }
-        | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => WORK_BUDGET,
+        | NotJudgedCause::TransactionWorkBudgetExceeded { .. }
+        | NotJudgedCause::StreamWorkBudgetExceeded { .. } => WORK_BUDGET,
         _ => OTHER,
     }
 }
@@ -417,11 +427,8 @@ impl Bundle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Settled {
     Taken,
-    /// Refused under every era read; `first` is the interpreter's refusal
-    /// under the first era read here, as the stream verifier words one.
-    Refused {
-        first: Option<SpendRefusal>,
-    },
+    /// Refused under every era read.
+    Refused,
     NotJudged {
         cause: &'static str,
         detail: String,
@@ -474,7 +481,6 @@ fn settle_input(
     let sats = output.satoshis.unwrap_or(0);
     let budget = j.work_budget();
     let mut passed: Vec<Era> = Vec::new();
-    let mut first: Option<SpendRefusal> = None;
     if ran {
         passed.push(ran_era);
     }
@@ -492,9 +498,7 @@ fn settle_input(
                 }
                 passed.push(era);
             }
-            Err(InputRefusal::Invalid(e)) => {
-                first.get_or_insert_with(|| SpendRefusal::Script(e.message.clone()));
-            }
+            Err(InputRefusal::Invalid(_)) => {}
             Err(InputRefusal::Declined(e)) => {
                 let cause = match e.resource_limit.map(|l| l.resource) {
                     Some(ScriptResource::Work) => WORK_BUDGET,
@@ -508,11 +512,8 @@ fn settle_input(
     }
     match coin_era::verdict(&eras, |e| passed.contains(&e)) {
         coin_era::Verdict::Taken => Settled::Taken,
-        coin_era::Verdict::Refused => Settled::Refused { first },
-        coin_era::Verdict::NotJudged(cause) => not_judged(
-            cause,
-            "the coin's readings across the eras its height can lie in differ".into(),
-        ),
+        coin_era::Verdict::Refused => Settled::Refused,
+        coin_era::Verdict::NotJudged(cause) => not_judged(cause, ERA_UNSETTLED_TEXT.into()),
     }
 }
 

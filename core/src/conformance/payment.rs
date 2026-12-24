@@ -1,7 +1,8 @@
 //! The payment check's cases, the stack's coin-era rows and the check's
 //! properties, run through a host's own door (feature `conformance`).
 //!
-//! Every payment here is a real Atomic BEEF built with the library. A
+//! Every payment here is a real Atomic BEEF built with the library, but the
+//! two written with no Atomic prefix that a door refuses for it. A
 //! [`Case`] carries what a door needs: the bytes, the output index, the
 //! price, the expected locking script (and the key it is derived from, for
 //! a door that takes the key), the roots the header source confirms, the
@@ -58,7 +59,7 @@ use crate::node_word::SPEND_REFUSED_CODE;
 use crate::verdict::{PaymentVerdict, UnverifiableReason, VerifiedPayment};
 
 mod forms;
-pub use forms::{every_form, FormReport, EVERY_FORM_SEED};
+pub use forms::{every_form, Difference, FormReport, EVERY_FORM_SEED};
 
 /// Genesis's activation height on mainnet.
 pub const GENESIS: u32 = 620_538;
@@ -822,8 +823,8 @@ pub fn row_spend_height(row: &serde_json::Value) -> u32 {
 /// One case's answer beside the one wanted.
 #[derive(Clone, Debug)]
 pub struct Outcome {
-    /// `rule`, `lock`, `row`, `root`, `settled` (property (i)) or
-    /// `unsettled` (property (ii)).
+    /// `rule`, `lock`, `row`, `root`, `form`, `settled` (property (i)),
+    /// `unsettled` (property (ii)) or `found`.
     pub group: &'static str,
     /// The case.
     pub name: String,
@@ -861,6 +862,8 @@ impl Report {
     #[must_use]
     pub fn table(&self) -> String {
         let mut t = String::from("| group | case | answer | wanted |\n|---|---|---|---|\n");
+        // The table's first words on its own terms.
+        let terms = "\"the node\" in this table is bsv-rs's verifier under the node's standard rules; no node is asked";
         for o in &self.outcomes {
             t.push_str(&format!(
                 "| {} | {} | {} | {} |{}\n",
@@ -871,6 +874,7 @@ impl Report {
                 if o.holds { "" } else { " WRONG" }
             ));
         }
+        t.push_str(&format!("note: {terms}\n"));
         for n in &self.notes {
             t.push_str(&format!("note: {n}\n"));
         }
@@ -904,13 +908,17 @@ impl Report {
 ///   spend height is final, at it not final);
 /// - `root`: a proof's root the header source does not carry, carries, and
 ///   cannot answer for;
+/// - `form`: a payment this check takes as Atomic BEEF, written with no
+///   Atomic prefix (V1 and V2): `NotAtomic`, the payer's to send again, never
+///   judged; and a payment whose proven parent is given by its id alone:
+///   not judged (`other`), never refused and never taken;
 /// - `settled`, property (i): where the coin's era is settled (a proven
 ///   coin on both sides of each activation, the tip on both sides of
 ///   Chronicle), the door's answer is the node's word;
 /// - `unsettled`, property (ii): over every true height a coin whose
-///   creator the payment does not prove can have, the door never takes
-///   what the node at one of those heights refuses, and takes where every
-///   height passes.
+///   creator the payment does not prove can have, the door takes where
+///   every height passes, refuses where every height fails, and where they
+///   differ judges nothing (`coinEraUnsettled`).
 /// - `found`: forms the property over every form has drawn, judged again:
 ///   a spend above every proof the payment carries.
 pub async fn run<D, F>(mut door: D) -> Report
@@ -951,10 +959,79 @@ where
     let name = unanswered.name.clone();
     let got = door(unanswered).await;
     report.push("root", name, got, "header lookup failed".into());
+    written_forms(&mut door, &mut report).await;
     settled_eras(&mut door, &mut report).await;
     unsettled_eras(&mut door, &mut report).await;
     forms::found(&mut door, &mut report).await;
     report
+}
+
+/// A payment as BEEF `version` (1 or 2) with no Atomic prefix.
+#[must_use]
+pub fn with_no_prefix(b: &Built, version: u8) -> Vec<u8> {
+    use bsv_sdk::transaction::{Beef, ATOMIC_BEEF, BEEF_V1, BEEF_V2};
+    let beef = Beef::from_binary(&b.bytes).expect("a built payment reads");
+    let version = if version == 1 { BEEF_V1 } else { BEEF_V2 };
+    let mut bytes = version.to_le_bytes().to_vec();
+    bytes.extend(to_var_int(beef.bumps().len() as u64));
+    for bump in beef.bumps() {
+        bytes.extend(bump.to_binary().expect("a built proof writes"));
+    }
+    bytes.extend(to_var_int(beef.txs().len() as u64));
+    for entry in beef.txs() {
+        let raw = entry.tx().expect("written in full").to_binary();
+        let named: Vec<u8> = entry
+            .bump_index()
+            .map(|i| to_var_int(i as u64))
+            .unwrap_or_default();
+        let proven = [u8::from(!named.is_empty())];
+        if version == BEEF_V1 {
+            bytes.extend([&raw[..], &proven, &named].concat());
+        } else {
+            bytes.extend([&proven[..], &named, &raw].concat());
+        }
+    }
+    debug_assert!(!bytes.starts_with(&ATOMIC_BEEF.to_le_bytes()));
+    bytes
+}
+
+/// A payment over one coin proven at 950,000, its proof carried and its
+/// creator given by its id alone.
+#[must_use]
+pub fn over_a_parent_by_id_alone() -> Built {
+    let mut b = build(&[Tx::proven(950_000)], 0, &Spend::plain(&ANY_ERA));
+    let parent = &b.subject[5..37];
+    let mut bytes = 0x0101_0101u32.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&sha256d(&b.subject));
+    bytes.extend_from_slice(&0xEFBE_0002u32.to_le_bytes());
+    bytes.push(1);
+    bytes.extend(bump_of(950_000, parent.try_into().expect("a txid")));
+    bytes.extend_from_slice(&[2, 2]);
+    bytes.extend_from_slice(parent);
+    bytes.push(0);
+    bytes.extend_from_slice(&b.subject);
+    b.bytes = bytes;
+    b
+}
+
+/// The forms a payment is written in that are not judged as payments: no
+/// Atomic prefix, and a parent by its id alone.
+async fn written_forms<D, F>(door: &mut D, report: &mut Report)
+where
+    D: FnMut(Case) -> F,
+    F: Future<Output = Class>,
+{
+    let b = build(&[Tx::proven(950_000)], 0, &Spend::plain(&ANY_ERA));
+    for version in [1, 2] {
+        let name = format!("BEEF V{version} with no Atomic prefix");
+        let mut case = b.case(name.clone(), Some(NOW));
+        case.bytes = with_no_prefix(&b, version);
+        let got = door(case).await;
+        report.push("form", name, got, forms::NOT_ATOMIC.into());
+    }
+    let name = "a proven parent given by its id alone";
+    let got = door(over_a_parent_by_id_alone().case(name, Some(NOW))).await;
+    report.push("form", name.into(), got, "not judged (other)".into());
 }
 
 /// The stack's ten rows: each row's verdict, the eras its coin is read
@@ -1076,9 +1153,9 @@ fn every_spend() -> Vec<(String, Spend)> {
 
 /// Property (ii): a coin whose creator the payment does not prove, over a
 /// coin proven at a floor, for every true height the coin can have (the
-/// floor, each activation inside the interval, the spend): the door never
-/// takes what the node at that height refuses, takes where every reading
-/// passes, and judges nothing whose floor lies before Genesis.
+/// floor, each activation inside the interval, the spend): the door takes
+/// where every reading passes, refuses where every one fails, and judges
+/// nothing where they differ or whose floor lies before Genesis.
 async fn unsettled_eras<D, F>(door: &mut D, report: &mut Report)
 where
     D: FnMut(Case) -> F,
@@ -1106,29 +1183,18 @@ where
                 trues.sort_unstable();
                 trues.dedup();
                 let nodes: Vec<Node> = trues.iter().map(|t| node(&b, Some(*t), tip)).collect();
-                let every_pass = nodes.iter().all(|n| *n == Node::Pass);
                 let case = format!("{name} floor {floor} tip {tip}");
                 let got = door(b.case(case.clone(), Some(tip))).await;
-                let taken = matches!(got, Class::Taken { .. });
-                let (want, holds) = if floor < GENESIS {
-                    let want = "not judged (beforeGenesis)".to_string();
-                    let holds = got.to_string() == want;
-                    (want, holds)
-                } else if every_pass {
-                    ("taken".to_string(), taken)
+                let want = if floor < GENESIS {
+                    "not judged (beforeGenesis)"
+                } else if nodes.iter().all(|n| *n == Node::Pass) {
+                    "taken"
+                } else if nodes.iter().all(|n| *n == Node::Fail) {
+                    "refused"
                 } else {
-                    (
-                        format!("not taken (the node at the heights {trues:?}: {nodes:?})"),
-                        !taken,
-                    )
+                    "not judged (coinEraUnsettled)"
                 };
-                report.outcomes.push(Outcome {
-                    group: "unsettled",
-                    name: case,
-                    got,
-                    want,
-                    holds,
-                });
+                report.push("unsettled", case, got, want.into());
             }
         }
     }

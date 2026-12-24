@@ -498,8 +498,8 @@ pub enum PrefixGate {
 fn prefix_gate_answer(claim: Result<PrefixClaim, String>, posture: FaultPosture) -> PrefixGate {
     let (status, code, description) = match claim {
         Ok(PrefixClaim::Won | PrefixClaim::Retaken) => return PrefixGate::Proceed,
-        Ok(PrefixClaim::SameTransaction | PrefixClaim::Unknown) => (409, "ERR_PAYMENT_REPLAYED", "This payment is already being processed or was already used. Retry without payment to get a fresh quote."),
-        Ok(PrefixClaim::OtherTransaction) => (400, "ERR_PAYMENT_INVALID", "Payment rejected: this derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; get a fresh quote."),
+        Ok(PrefixClaim::SameTransaction | PrefixClaim::Unknown) => (409, "ERR_PAYMENT_REPLAYED", "This payment is already being processed or was already used. It is not taken twice. Do not pay again for the same request: ask this service what became of it."),
+        Ok(PrefixClaim::OtherTransaction) => (400, "ERR_PAYMENT_INVALID", "Payment rejected: this derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized for this payment. Do not pay again on this answer: ask this service what became of the payment that used the prefix."),
         Err(detail) if posture == FaultPosture::Open => return PrefixGate::Fault { detail },
         Err(_) => {
             let (status, body, headers) = crate::middleware::payment::payment_unavailable_response();
@@ -1229,7 +1229,10 @@ mod tests {
             assert!(!body.to_string().contains("private"));
             assert!(body.get("transaction").is_none());
             if status == 409 {
-                assert_eq!(body["description"], "This payment is already being processed or was already used. Retry without payment to get a fresh quote.");
+                assert_eq!(body["description"], "This payment is already being processed or was already used. It is not taken twice. Do not pay again for the same request: ask this service what became of it.");
+            }
+            if code == "ERR_PAYMENT_INVALID" {
+                assert!(!body.to_string().contains("fresh quote"), "{body}");
             }
             if status == 503 {
                 assert_eq!(body["retryable"], true);

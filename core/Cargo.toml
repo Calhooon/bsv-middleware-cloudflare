@@ -16,7 +16,7 @@ crate-type = ["rlib"]
 [dependencies]
 # BSV SDK: keys, BRC-42 derivation, BRC-103 message types, BEEF and merkle paths.
 # No `wasm` feature here: the host crate turns it on for a wasm32 build.
-bsv-sdk = { package = "bsv-rs", version = "0.9.5", features = ["auth", "wallet", "transaction"] }
+bsv-sdk = { package = "bsv-rs", version = "0.9.15", features = ["auth", "wallet", "transaction"] }
 
 async-trait = "0.1"
 
@@ -31,8 +31,9 @@ getrandom = "0.4"
 default = []
 # `refund`: the BRC-29 refund signer (`refund::signer`) and refund key derivation.
 refund = []
-# `conformance`: `store::conformance`, the kit a host's tests run against its
-# own single-use stores. Enable it in `[dev-dependencies]`; a release build
+# `conformance`: the kits a host's tests run against its own code:
+# `store::conformance` (its single-use stores) and `conformance::payment` (its
+# payment door). Enable it in `[dev-dependencies]`; a release build
 # carries none of it.
 conformance = []
 

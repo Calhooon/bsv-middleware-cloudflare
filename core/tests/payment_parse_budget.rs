@@ -17,6 +17,9 @@ fn one_input() -> TransactionInput {
     TransactionInput::new(bsv_sdk::Txid::from_hex(&"11".repeat(32)).unwrap(), 0)
 }
 
+#[path = "support/atomic.rs"]
+mod atomic;
+
 /// A V2 BEEF of raw BUMPs and entries (a format byte and its body), in order.
 fn written(bumps: &[Vec<u8>], entries: &[Vec<u8>]) -> Vec<u8> {
     let mut v = 0xEFBE_0002u32.to_le_bytes().to_vec();
@@ -131,6 +134,9 @@ fn shapes() -> Vec<(String, Vec<u8>)> {
         written(&[bump], &[entry]),
     ));
     shapes
+        .into_iter()
+        .map(|(name, bytes)| (name, atomic::atomic_form(&bytes)))
+        .collect()
 }
 
 #[test]

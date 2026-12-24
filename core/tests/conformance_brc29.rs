@@ -31,6 +31,9 @@ use bsv_sdk::primitives::PrivateKey;
 use bsv_sdk::transaction::Transaction;
 use serde_json::{json, Value};
 
+#[path = "support/atomic.rs"]
+mod atomic;
+
 /// This crate's copy of the vector file (inside the package, so the
 /// published tarball runs it); the adapter pins it equal to the root copy.
 const VECTORS: &str = include_str!("../conformance/brc29-payment-vectors.json");
@@ -97,12 +100,19 @@ fn word_of(answer: &Result<PaymentVerdict, PaymentFault>) -> (String, Value) {
     }
 }
 
+/// The payment of `case` as a payer presents it: the vector's BEEF under the
+/// Atomic prefix naming its subject. The vectors are written as plain BEEF,
+/// which no door takes ([`a_vector_with_no_prefix_is_the_payers_to_send_again`]).
+fn presented(case: &Value) -> Vec<u8> {
+    atomic::atomic_form(&hex::decode(s(&case["transaction"], "beef_hex")).unwrap())
+}
+
 /// Run one case: `stage: "config"` is a configuration the adapter's gate
 /// refused, so the core sees no service; every other stage runs through a
 /// stub service answering from the case's lookup. Returns the answer and
 /// the heights the stub was asked for.
 async fn run_case(case: &Value) -> (Result<PaymentVerdict, PaymentFault>, Vec<u32>) {
-    let tx = hex::decode(s(&case["transaction"], "beef_hex")).unwrap();
+    let tx = presented(case);
     let server_key = s(case, "server_private_key");
     let sender = s(case, "sender_identity_key");
     let prefix = s(case, "derivation_prefix");
@@ -254,6 +264,48 @@ fn check_case_is_self_consistent(case: &Value, name: &str) -> Transaction {
     tx
 }
 
+/// No vector's own bytes carry the Atomic prefix: each, as written, is the
+/// payer's to send again as Atomic BEEF, at the full check, the output check
+/// and the subject's txid, with no header asked.
+#[tokio::test]
+async fn a_vector_with_no_prefix_is_the_payers_to_send_again() {
+    let doc: Value = serde_json::from_str(VECTORS).unwrap();
+    let refusal = UnverifiableReason::NotAtomic;
+    for case in doc["cases"].as_array().unwrap() {
+        let name = s(case, "name");
+        let bytes = hex::decode(s(&case["transaction"], "beef_hex")).unwrap();
+        let asked = RefCell::new(0);
+        let service = LookupFn(|_: u32| {
+            *asked.borrow_mut() += 1;
+            async { Ok(None) }
+        });
+        let word = verify_brc29_payment(
+            s(case, "server_private_key"),
+            s(case, "sender_identity_key"),
+            s(case, "derivation_prefix"),
+            s(case, "derivation_suffix"),
+            &bytes,
+            0,
+            1,
+            Some(&service),
+            None,
+        )
+        .await
+        .unwrap();
+        let answer = PaymentVerdict::Unverifiable {
+            reason: refusal.clone(),
+        };
+        assert_eq!(word, answer, "{name}");
+        assert_eq!(*asked.borrow(), 0, "{name}: no header asked");
+        assert_eq!(
+            bsv_middleware_core::payment_subject_txid(&bytes),
+            Err(refusal.clone()),
+            "{name}"
+        );
+        assert!(!refusal.is_server_side());
+    }
+}
+
 #[tokio::test]
 async fn every_brc29_vector_gives_its_word_through_the_trait() {
     let doc: Value = serde_json::from_str(VECTORS).unwrap();
@@ -332,7 +384,7 @@ async fn every_brc29_vector_gives_its_word_through_the_trait() {
         // The pays-us-correctly check alone must give the same word on every
         // `stage: "output"` case.
         if s(case, "stage") == "output" {
-            let tx = hex::decode(s(&case["transaction"], "beef_hex")).unwrap();
+            let tx = presented(case);
             let pure = verify_payment_output(
                 s(case, "server_private_key"),
                 s(case, "sender_identity_key"),

@@ -1021,7 +1021,19 @@ mod tests {
             .find(|c| c["name"] == "exact-amount")
             .unwrap()
             .clone();
-        let beef = hex::decode(case["transaction"]["beef_hex"].as_str().unwrap()).unwrap();
+        // The vector's bytes are a plain BEEF: presented as the Atomic BEEF
+        // that names its payment.
+        let plain = hex::decode(case["transaction"]["beef_hex"].as_str().unwrap()).unwrap();
+        let subject = bsv_sdk::transaction::Beef::from_binary(&plain)
+            .unwrap()
+            .txs()
+            .last()
+            .unwrap()
+            .txid()
+            .to_string();
+        let mut beef = bsv_sdk::transaction::ATOMIC_BEEF.to_le_bytes().to_vec();
+        beef.extend(hex::decode(subject).unwrap().into_iter().rev());
+        beef.extend(plain);
         (case, beef)
     }
 

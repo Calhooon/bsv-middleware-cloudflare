@@ -44,14 +44,18 @@
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_work_decline()` (`WorkNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 [`ERR_PAYMENT_WORK`]: NOT JUDGED at this host's work bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
-//! | `Unverifiable { reason }`, `reason.is_not_judged()` (`NotJudged`: a spend this check did not settle under the node's word; the cause in `reason.node_answer()`) | `Err(Unverifiable { reason })` | 422 [`ERR_NOT_JUDGED`]: no verdict on the payment; not judged here means ask the wallet's door (`internalizeAction` judges it whole) |
-//! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
-//! | `Unverifiable { reason }`, `SubjectNotDetermined` (no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
-//! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
+//! | `Unverifiable { reason }`, `reason.is_not_judged()` (`NotJudged`: a spend this check did not settle under the node's word, or whose parent the payment gives by its id alone; the cause in `reason.node_answer()`) | `Err(Unverifiable { reason })` | 422 [`ERR_NOT_JUDGED`]: no verdict on the payment; not judged here means ask the wallet's door (`internalizeAction` judges it whole) |
+//! | `Unverifiable { reason }`, `SubjectNotLast` (not answered by a door of this crate since 0.8.3, `NotAtomic` coming first; no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
+//! | `Unverifiable { reason }`, `SubjectNotDetermined` (likewise; no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
+//! | `Unverifiable { reason }`, `SpendRefused` (a spend judged and refused) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept, by the code of `reason.node_answer()`: `ERR_SPEND_REFUSED` of the payment itself or of one it rests on, a new payment may be asked for and the refused one's record is kept; `ERR_NOT_FINAL`, present the same payment again once it is final; `ERR_IMMATURE_COINBASE`, the same payment once the coinbase is mature |
+//! | `Unverifiable { reason }`, the payer's bytes (`NotAtomic`, `InvalidBeef`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: present the same payment again once it is whole, in the form the reason names |
 //! | `Underpaid { paid, required }` | `Err(Underpaid { satoshis: paid, required })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
 //! | `WrongScript { expected, actual }` | `Err(WrongScript { expected, actual })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
 //! | `RootMismatch { height, root }` | `Err(RootMismatch { height, root })` | 400 `ERR_PAYMENT_INVALID`: a fraud signal |
 //! | `PaymentFault::KeyDerivation` (the SERVER's key) | `Err(KeyDerivation)` | 500: the host's own fault |
+//!
+//! "The node's word" in this table and in this crate is what bsv-rs's verifier
+//! answers under the node's standard rules; no node is asked.
 //!
 //! [`PaymentVerifyError::is_server_side`] is the one predicate a host needs
 //! for the 503 row: `true` for `Unverifiable` with a server-side reason and
@@ -103,10 +107,10 @@
 //! > (the payment itself or one of its ancestors). This host's memory bound
 //! > is {budget} bytes per stack: a bound of this host, not a rule of the
 //! > chain, and no verdict on the payment. Present this payment again once
-//! > transaction {txid} has its proof, or pay with other coins.
+//! > transaction {txid} has its proof; do not pay a second time for it.
 //!
-//! The two ways out, the free one first: present the same payment again once
-//! that transaction has its proof, or pay with other coins. It is never a 5xx
+//! The way out: present the same payment again once that transaction has its
+//! proof. It is never a 5xx
 //! and never served. Each door logs one line per such
 //! decline (`payment.not_judged code=ERR_PAYMENT_MEMORY resource=... txid=...
 //! input=... payer=<the sender's public identity key>`), for a host to count
@@ -134,9 +138,9 @@
 //!
 //! > Not judged: this payment is {size} bytes, and this host reads at most
 //! > {budget} bytes of a payment: a bound of this host, not a rule of the
-//! > chain, and no verdict on the payment. Pay with other coins. If this
-//! > payment's size is unconfirmed ancestry, it will be smaller after the
-//! > next block.
+//! > chain, and no verdict on the payment. Present this payment
+//! > again after the next block: if its size is unconfirmed ancestry, it will
+//! > be smaller. Do not pay a second time for it.
 //!
 //! (With the size not known: "this payment is more than {budget} bytes, the
 //! most this host reads of a payment".) A Worker's isolate is
@@ -272,15 +276,18 @@ pub use bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT;
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::size_decline_body`]).
 pub const ERR_PAYMENT_SIZE: &str = "ERR_PAYMENT_SIZE";
 
-/// The code of the door's own answer to a payment BEEF with no Atomic prefix
+/// The code of [`UnverifiableReason::SubjectNotLast`], which no door of this
+/// crate answers since 0.8.3 (a BEEF with no Atomic prefix is
+/// [`UnverifiableReason::NotAtomic`], `ERR_PAYMENT_INVALID`): a payment BEEF
 /// whose transaction written last is spent by an unproven entry of the same BEEF
 /// (HTTP 400, [`UnverifiableReason::SubjectNotLast`]): the door judges the
 /// transaction written last, and the payment is one no unproven entry spends
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::subject_not_last_body`]).
 pub const ERR_SUBJECT_NOT_LAST: &str = "ERR_SUBJECT_NOT_LAST";
 
-/// The code of the door's own answer to a payment BEEF with no Atomic prefix
-/// for which the reader cannot tell whether another entry spends the
+/// The code of [`UnverifiableReason::SubjectNotDetermined`], which no door of
+/// this crate answers since 0.8.3 (likewise): a payment BEEF with no Atomic
+/// prefix for which the reader cannot tell whether another entry spends the
 /// transaction written last (HTTP 400,
 /// [`UnverifiableReason::SubjectNotDetermined`]): never accepted; the payer
 /// writes each transaction once with the payment last, or names the payment
@@ -353,9 +360,12 @@ pub enum PaymentVerifyError {
     /// service could not answer at `HeaderLookupFailed.height`): fail-closed
     /// since 0.4.0, 503-class (`ERR_HEADER_SERVICE_UNAVAILABLE`), the quote
     /// kept, the client retries the same payment once the service answers.
-    /// Payer-side (invalid BEEF bytes, a spend the interpreter refused, no
+    /// Payer-side (no Atomic prefix, invalid BEEF bytes, a spend refused, no
     /// proof, no such output, no transaction, a sender key that does not
-    /// derive): 400-class, the quote kept, the client sends another payment.
+    /// derive): 400-class, the quote kept. A payment not final yet, or over a
+    /// coinbase not matured, is presented again, the same payment, once it
+    /// is; only a spend refused of the payment itself or of one it rests on
+    /// ends it ([`UnverifiableReason::node_answer`]).
     /// Not judged ([`UnverifiableReason::MemoryNotJudged`], a script this
     /// host declined memory for, [`is_memory_decline`](Self::is_memory_decline)):
     /// 422 [`ERR_PAYMENT_MEMORY`], no verdict on the payment. Not judged
@@ -438,9 +448,8 @@ impl PaymentVerifyError {
     /// itself or one of its ancestors). This host's memory bound is {budget}
     /// bytes per stack: a bound of this host, not a rule of the chain, and no
     /// verdict on the payment. Present this payment again once transaction
-    /// {txid} has its proof, or pay with other coins." (With the input not
-    /// known, "for a script of transaction {txid}".) The ways out, the free
-    /// one first: the same payment once `txid` has its proof, or other coins.
+    /// {txid} has its proof; do not pay a second time for it." (With the input
+    /// not known, "for a script of transaction {txid}".)
     ///
     /// A host that maps [`PaymentVerifyError`] to a response itself answers
     /// this body only once it has an arm for it before its catch-all:
@@ -488,8 +497,9 @@ impl PaymentVerifyError {
     /// The description is the reason's text, one sentence: "Not judged: this
     /// payment is {size} bytes, and this host reads at most {budget} bytes of
     /// a payment: a bound of this host, not a rule of the chain, and no
-    /// verdict on the payment. Pay with other coins. If this payment's size
-    /// is unconfirmed ancestry, it will be smaller after the next block."
+    /// verdict on the payment. Present this payment again after the next
+    /// block: if its size is unconfirmed ancestry, it will be smaller. Do not
+    /// pay a second time for it."
     /// (With the size not known: "this payment is more than {budget} bytes,
     /// the most this host reads of a payment".)
     ///
@@ -1243,15 +1253,17 @@ where
 /// Runs, in order (the core's
 /// [`verify_brc29_payment`](bsv_middleware_core::verify_brc29_payment)):
 ///   0. configuration gate: `header_url` must name a header service (below).
-///   1. the bytes are a valid BEEF by the streaming reader, the scripts run
-///      (every unproven transaction spends the parent outputs the BEEF
-///      carries; an Atomic subject is the tip of its ancestry);
-///   2. the subject's output `output_index` pays the server's derived key at
-///      least `required_satoshis` (script before amount);
-///   3. a proof is present (no BUMP, or an unproven transaction with no
-///      input, is `NoProof`: the payer's);
-///   4. each merkle root, lowest height first, matches the block header the
-///      service answers.
+///   1. the bytes' own words, no header asked and no script run: the size;
+///      the payment is Atomic BEEF; its structure is valid, the named
+///      transaction the tip of its ancestry; that transaction's output
+///      `output_index` pays the server's derived key at least
+///      `required_satoshis` (script before amount); a proof is present;
+///   2. every merkle root, lowest height first, matches the block header the
+///      service answers;
+///   3. the tip, only where it can move the spend's era or where a lock time
+///      or a coinbase's depth needs it;
+///   4. the scripts: every unproven transaction spends the parent outputs the
+///      BEEF carries, under the node's standard word.
 ///
 /// **`header_url` is required.** Pass the base URL of your own
 /// ChainTracks-compatible header service (for example a ChainTracks deployment
@@ -1684,8 +1696,17 @@ mod tests {
     /// element the BEEF does not carry).
     fn beef_with_unproven_payment(script_hex: &str, satoshis: u64) -> Vec<u8> {
         let mut beef = Beef::new();
-        beef.merge_transaction(payment_tx(script_hex, satoshis));
-        beef.to_binary().unwrap()
+        let tx = payment_tx(script_hex, satoshis);
+        beef.merge_transaction(tx.clone());
+        named(&tx, &beef.to_binary().unwrap())
+    }
+
+    /// `beef` as Atomic BEEF naming `subject`.
+    fn named(subject: &Transaction, beef: &[u8]) -> Vec<u8> {
+        let mut v = bsv_sdk::transaction::ATOMIC_BEEF.to_le_bytes().to_vec();
+        v.extend_from_slice(&bsv_sdk::primitives::sha256d(&subject.to_binary()));
+        v.extend_from_slice(beef);
+        v
     }
 
     /// A BEEF holding ONE transaction proven by a one-leaf BUMP at
@@ -1700,8 +1721,8 @@ mod tests {
             MerklePath::new(PROOF_HEIGHT, vec![vec![MerklePathLeaf::new_txid(0, txid)]]).unwrap();
         let mut beef = Beef::new();
         beef.merge_bump(bump);
-        beef.merge_transaction(tx);
-        (beef.to_binary().unwrap(), txid.to_string())
+        beef.merge_transaction(tx.clone());
+        (named(&tx, &beef.to_binary().unwrap()), txid.to_string())
     }
 
     /// A transaction with no input paying `outputs` (satoshis, script bytes).
@@ -1741,7 +1762,8 @@ mod tests {
             beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0))
                 .unwrap();
         }
-        (beef.to_binary().unwrap(), root.to_string())
+        let subject = txs[txs.len() - 1];
+        (named(subject, &beef.to_binary().unwrap()), root.to_string())
     }
 
     fn p2pkh(hash: &[u8; 20]) -> Vec<u8> {
@@ -2078,17 +2100,17 @@ mod tests {
         let (mut beef, root) = beef_of(&[&parent, &subject], true);
         let (ok, _) = verify_with(&beef, Ok(root.clone())).await;
         assert_eq!(ok.unwrap(), 1000);
-        assert_eq!(beef[4], 1);
-        beef.splice(4..5, [0xfd, 1, 0]);
+        assert_eq!(beef[40], 1);
+        beef.splice(40..41, [0xfd, 1, 0]);
         let (err, asked) = verify_with(&beef, Ok(root)).await;
         let err = err.unwrap_err();
         let reason = reason_of(&err);
         assert_eq!(
             *reason,
             UnverifiableReason::InvalidBeef {
-                offset: 4,
+                offset: 40,
                 kind: "BadVarint".into(),
-                reason: "invalid BEEF at byte 4: BadVarint".into(),
+                reason: "invalid BEEF at byte 40: BadVarint".into(),
             }
         );
         assert!(!err.is_server_side());
@@ -2129,7 +2151,7 @@ mod tests {
     /// No proof is the payer's (ruled 2026-10-09). An unproven transaction
     /// with no input is invalid bytes to the reader since bsv-rs 0.4.1
     /// (bsv-stack-lean #58): `InvalidBeef { kind: "NoInputs" }` at the
-    /// transaction's leading byte (7: the version, the two counts, the
+    /// transaction's leading byte (43: the Atomic prefix, the version, the two counts, the
     /// has-BUMP byte), the offset in the words, no lookup. 0.5.0 on 0.4.0
     /// refused the same bytes as the door's own `NoProof { txid: parent }`;
     /// that rule stays beneath the reader's in the core, and the word's
@@ -2145,15 +2167,15 @@ mod tests {
         assert_eq!(
             *reason_of(&err),
             UnverifiableReason::InvalidBeef {
-                offset: 7,
+                offset: 43,
                 kind: "NoInputs".into(),
-                reason: "invalid BEEF at byte 7: NoInputs".into()
+                reason: "invalid BEEF at byte 43: NoInputs".into()
             }
         );
         assert!(!err.is_server_side());
         let shown = err.to_string();
         assert!(
-            shown.contains("offset 7") && shown.contains("NoInputs"),
+            shown.contains("offset 43") && shown.contains("NoInputs"),
             "{shown}"
         );
         assert!(asked.is_empty());
@@ -2449,7 +2471,7 @@ mod tests {
             assert_eq!(
                 description,
                 format!(
-                    "Not judged: this host declined memory for the script of input 1 of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof, or pay with other coins.",
+                    "Not judged: this host declined memory for the script of input 1 of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof; do not pay a second time for it.",
                     t = "ab".repeat(32)
                 )
             );
@@ -2478,7 +2500,7 @@ mod tests {
         assert_eq!(
             memory_decline("Stack", None).memory_decline_body().unwrap()["description"],
             format!(
-                "Not judged: this host declined memory for a script of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof, or pay with other coins.",
+                "Not judged: this host declined memory for a script of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof; do not pay a second time for it.",
                 t = "ab".repeat(32)
             )
         );
@@ -2580,7 +2602,7 @@ mod tests {
             error.size_decline_body().unwrap(),
             serde_json::json!({
                 "code": "ERR_PAYMENT_SIZE",
-                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
                 "size": 614_401,
             })
@@ -2589,7 +2611,7 @@ mod tests {
             size_decline(None).size_decline_body().unwrap(),
             serde_json::json!({
                 "code": "ERR_PAYMENT_SIZE",
-                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
             })
         );
@@ -2864,7 +2886,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(reason_of(&err), UnverifiableReason::InvalidBeef { offset: 7, kind, .. } if kind == "NoInputs"),
+            matches!(reason_of(&err), UnverifiableReason::InvalidBeef { offset: 43, kind, .. } if kind == "NoInputs"),
             "a transaction with no input is invalid bytes, even by name: {err}"
         );
 

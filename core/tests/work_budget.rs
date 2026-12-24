@@ -58,5 +58,6 @@ fn work_budget_fixtures_read_the_same_subject() {
 
 #[path = "support/subject_read.rs"]
 mod subject_read;
+use subject_read::atomic;
 
 include!("support/work_budget.rs");

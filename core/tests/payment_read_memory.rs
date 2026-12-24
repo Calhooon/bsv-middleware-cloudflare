@@ -27,8 +27,8 @@ use bsv_middleware_core::{
 use bsv_sdk::primitives::PrivateKey;
 use bsv_sdk::script::{LockingScript, UnlockingScript};
 use bsv_sdk::transaction::{
-    Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput, BEEF_V1,
-    BEEF_V2,
+    Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
+    ATOMIC_BEEF, BEEF_V1, BEEF_V2,
 };
 
 struct Counting;
@@ -119,6 +119,14 @@ fn subject(pay: &[u8], empty_outputs: usize) -> Transaction {
     subject
 }
 
+/// `beef` under the Atomic prefix naming `subject`.
+fn atomic(subject: &Transaction, beef: &[u8]) -> Vec<u8> {
+    let mut v = ATOMIC_BEEF.to_le_bytes().to_vec();
+    v.extend_from_slice(&bsv_sdk::primitives::sha256d(&subject.to_binary()));
+    v.extend_from_slice(beef);
+    v
+}
+
 /// One parent (one input from outside the BEEF, `outputs` empty-script
 /// outputs), proven when `bump_leaves > 0` by a BUMP whose level 0 holds
 /// `bump_leaves` leaves; one subject of `inputs` inputs spending the parent's
@@ -162,7 +170,7 @@ fn payment(outputs: usize, inputs: usize, bump_leaves: usize, pay: &[u8]) -> (Ve
     });
     beef.merge_raw_tx(parent.to_binary(), bump).unwrap();
     beef.merge_raw_tx(subject.to_binary(), None).unwrap();
-    (beef.to_binary().unwrap(), subject.id())
+    (atomic(&subject, &beef.to_binary().unwrap()), subject.id())
 }
 
 /// One subject of `empty_outputs + 1` outputs.
@@ -170,7 +178,7 @@ fn many_outputs(empty_outputs: usize, pay: &[u8]) -> (Vec<u8>, String) {
     let subject = subject(pay, empty_outputs);
     let mut beef = Beef::new();
     beef.merge_raw_tx(subject.to_binary(), None).unwrap();
-    (beef.to_binary().unwrap(), subject.id())
+    (atomic(&subject, &beef.to_binary().unwrap()), subject.id())
 }
 
 fn write_varint(n: u64, out: &mut Vec<u8>) {
@@ -213,7 +221,7 @@ fn many_tiny(tiny: usize, v1: bool, pay: &[u8]) -> (Vec<u8>, String) {
             body.extend_from_slice(&entry);
         }
     }
-    (body, subject.id())
+    (atomic(&subject, &body), subject.id())
 }
 
 /// The largest count `n` whose payment `make(n)` still fits the header.

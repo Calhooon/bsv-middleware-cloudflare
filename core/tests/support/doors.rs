@@ -253,7 +253,7 @@ pub fn typed_renders(refusal: &PaymentRefusal) {
             let kind = match typed {
                 ReaderRefusal::Invalid(_) => "Invalid",
                 ReaderRefusal::Spend { .. } => "Spend",
-                ReaderRefusal::EveryEra { .. } => "EveryEra",
+                ReaderRefusal::Declined { .. } => "Declined",
                 ReaderRefusal::Context { .. } => "Context",
                 ReaderRefusal::Memory { .. } => "Memory",
                 ReaderRefusal::NotJudged { .. } => "NotJudged",

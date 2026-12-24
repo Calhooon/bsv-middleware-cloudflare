@@ -1067,11 +1067,16 @@ impl WorkerStorageClient {
     /// no answer (`NoAnswer`: it may have been taken). A host ends a
     /// payment's record only on a credit; a refusal's code chooses what it
     /// tells its buyer, never the record's end. At the wallet storage server,
-    /// `ERR_SPEND_REFUSED` (the server's relay rules refuse the transaction
-    /// as presented: ask for a new payment, keep this payment's record),
-    /// `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE` and `ERR_NOT_JUDGED` (present
-    /// the same payment again) come before anything is stored, while
-    /// `ERR_TX_REFUSED` and `-32603` can come after the payment was stored
+    /// `ERR_SPEND_REFUSED` (the server's relay rules refuse the transaction it
+    /// names, as presented: where that is the payment or one it rests on, a
+    /// new payment may be asked for, the refused one's record kept; where it
+    /// is another transaction of the bundle, the same payment is presented
+    /// again without it), `ERR_NOT_FINAL` and `ERR_IMMATURE_COINBASE` (the
+    /// same payment again, never a new one) and `ERR_NOT_JUDGED` (no verdict:
+    /// never replaced by a new payment on this answer alone) come before
+    /// anything is stored. A refused argument (`-32602`, no `data.code`) is
+    /// the same payment again once it is whole. `ERR_TX_REFUSED` and `-32603`
+    /// can come after the payment was stored
     /// and may still be credited: a host handles those as `NoAnswer`.
     pub async fn internalize_action_typed(
         &mut self,

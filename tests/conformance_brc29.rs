@@ -44,6 +44,9 @@ use bsv_sdk::transaction::{
 };
 use serde_json::{json, Value};
 
+#[path = "support/atomic.rs"]
+mod atomic;
+
 const PINNED: &str = include_str!("../conformance/brc29-payment-vectors.json");
 /// SHA-256 of the pinned copy: the owner's file (blob `8eede32d` of the
 /// stack review repository), byte for byte.
@@ -97,12 +100,19 @@ fn lookup_answer(lookup: &Value, height: u32) -> Result<String, String> {
     }
 }
 
+/// The payment of `case` as a payer presents it: the vector's BEEF under the
+/// Atomic prefix naming its subject. The vectors are written as plain BEEF,
+/// which no door takes.
+fn presented(case: &Value) -> Vec<u8> {
+    atomic::atomic_form(&hex::decode(s(&case["transaction"], "beef_hex")).unwrap())
+}
+
 /// Run one case: `stage: "config"` through `verify_brc29_payment` with the
 /// case's `header_url` (the gate refuses before any network work), every
 /// other stage through `verify_brc29_payment_with_header_lookup` with the
 /// case's lookup.
 async fn run_case(case: &Value) -> Outcome {
-    let tx = hex::decode(s(&case["transaction"], "beef_hex")).unwrap();
+    let tx = presented(case);
     let server_key = s(case, "server_private_key");
     let sender = s(case, "sender_identity_key");
     let prefix = s(case, "derivation_prefix");
@@ -323,7 +333,7 @@ async fn every_brc29_vector_gives_its_word() {
         // check alone on every `stage: "output"` case and must get the same
         // word.
         if s(case, "stage") == "output" {
-            let tx = hex::decode(s(&case["transaction"], "beef_hex")).unwrap();
+            let tx = presented(case);
             let pure = verify_brc29_payment_output(
                 s(case, "server_private_key"),
                 s(case, "sender_identity_key"),

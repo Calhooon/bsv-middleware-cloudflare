@@ -2,44 +2,60 @@
 //! the library's reader admits, each judged by the library's stream
 //! verifier alone and by a host's door.
 //!
-//! A form is a set of transactions written as a BEEF: V1, V2 or Atomic;
-//! each transaction written one to three times, each copy naming the BUMP
-//! that carries it or not (now and then naming one that does not carry
-//! it); in V2 now and then a transaction's id alone, of any transaction,
-//! anywhere; the entries in any order, so a proven child is now and then
-//! written ahead of its parent and raw transactions are written above a
-//! proven one; now and then a 64-byte transaction; a subject that pays the
-//! server's script and one that does not. Coins are proven on both sides
-//! of each activation, and the tip is on both sides of each activation or
-//! not named.
+//! A form is a set of transactions written as a BEEF: Atomic, V1 or V2, and
+//! now and then with no Atomic prefix; each transaction written one to three
+//! times, each copy naming the BUMP that carries it or not (now and then
+//! naming one that does not carry it); in V2 now and then a transaction's id
+//! alone, of any transaction, anywhere; the entries in any order, so a proven
+//! child is now and then written ahead of its parent and raw transactions are
+//! written above a proven one; now and then a 64-byte transaction; a subject
+//! that pays the server's script and one that does not. A BUMP holds one of
+//! the bundle's transactions, or two or three of one block, and now and then
+//! one more proves a transaction the payment does not write. Inputs unlock
+//! with nothing, a push, a script that is not a push, or a real signature,
+//! right and wrong. The subject now and then has a lock time and now and then
+//! rests on a coinbase, each on both sides of its rule. Coins are proven on
+//! both sides of each activation, and the tip is on both sides of each
+//! activation or not named.
 //!
-//! The line of judgment, for every form: the door answers taken ONLY where
-//! the library's verifier alone answers valid, the transaction the door
-//! took is the one the verifier judged, and every unproven transaction that
-//! transaction rests on passes under every era its coins' intervals touch
-//! ([`crate::coin_era`]); with a header source that confirms none of the
-//! form's roots, the door takes nothing. The other direction is a count:
-//! the forms the verifier alone takes and the door does not, by the door's
-//! class.
+//! No lock here carries an upgradable NOP: the standard word refuses one in
+//! every era, so it would add nothing to a lock that fails in every era; the
+//! kit's `rule` cases hold it.
+//!
+//! The line of judgment, for every form: with no Atomic prefix the door
+//! answers `NotAtomic`; the door answers taken ONLY where the library's
+//! verifier alone answers valid, the transaction the door took is the one
+//! the verifier judged, it is final, every coinbase it rests on is mature,
+//! and every unproven transaction it rests on passes under every era its
+//! coins' intervals touch ([`crate::coin_era`]); with a header source that
+//! confirms none of the form's roots, the door takes nothing. The other
+//! direction is a count: the forms the verifier alone takes and the door
+//! does not, by the door's class.
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 
 use bsv_sdk::block::ChainParams;
+use bsv_sdk::primitives::bsv::sighash::{
+    compute_sighash_dispatched_for_signing, SighashParams, TxInput, TxOutput,
+};
 use bsv_sdk::primitives::{sha256d, to_var_int};
 use bsv_sdk::script::Word;
 use bsv_sdk::transaction::beef_stream::{AsyncStreamVerifier, ChainTip};
 use bsv_sdk::transaction::{verify_input, ChainTracker, ChainTrackerError, InputRules, Verdict};
 
 use super::{
-    bump_of, display, expected_script, server_script, Case, Class, ANY_ERA, CHRONICLE, GENESIS,
-    MTP, NEWER_ONLY, NOW, OLDER_ONLY, PRICE, SATS,
+    bump_of, display, expected_script, p2pk, push, server_script, signer, Case, Class, ANY_ERA,
+    CHRONICLE, GENESIS, MTP, NEWER_ONLY, NOW, OLDER_ONLY, PRICE, SATS,
 };
 use crate::coin_era::{self, Creator, Era};
 use crate::payment_verify::{SliceSource, DEFAULT_STACK_MEMORY_LIMIT};
 
 /// The property's seed by default, named so a run can be repeated.
 pub const EVERY_FORM_SEED: u64 = 0x0083_4C0F_0E5E_ED01;
+
+/// The class of a payment written with no Atomic prefix.
+pub(super) const NOT_ATOMIC: &str = "NotAtomic";
 
 const V1: u32 = 0xEFBE_0001;
 const V2: u32 = 0xEFBE_0002;
@@ -52,9 +68,12 @@ const ANY_ERA_4: [u8; 4] = [0x51, 0x61, 0x61, 0x61];
 /// `OP_0 OP_NOP OP_NOP OP_NOP`: fails in every era, four bytes.
 const NO_ERA_4: [u8; 4] = [0x00, 0x61, 0x61, 0x61];
 
-/// `OP_NOP1 OP_1`: an upgradable NOP, which the standard word refuses or
-/// takes by the spend's era and the spending transaction's version.
-const UPGRADABLE_NOP: [u8; 2] = [0xb0, 0x51];
+/// `OP_5 OP_EQUAL`: passes where the unlocking script leaves 5.
+const LEAVES_FIVE: [u8; 2] = [0x55, 0x87];
+/// The blocks a coinbase waits before it is spent.
+const COINBASE_MATURITY: u32 = 100;
+/// A lock time at or past this is a time, below it a height.
+const LOCK_TIME_IS_A_TIME: u32 = 500_000_000;
 
 /// A lock that passes for a coin after Chronicle only, with `n` rounds of
 /// work in the branch it runs.
@@ -84,6 +103,16 @@ impl Rng {
     }
 }
 
+/// How an input unlocks the output it spends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Key {
+    /// These bytes (none: an empty unlocking script).
+    Bytes(Vec<u8>),
+    /// A signature under `scope` by the key [`p2pk`] names; `wrong`: over
+    /// another digest.
+    Sign { scope: u32, wrong: bool },
+}
+
 /// One transaction of a set: the outputs of the set's earlier transactions
 /// it spends (none: it spends a coin from outside the payment), the locks
 /// of its outputs, and the height of the block that mined it with whether
@@ -93,11 +122,28 @@ struct T {
     /// The transaction's version: 1, or 2 (Chronicle's rules differ).
     version: u32,
     spends: Vec<(usize, u32)>,
+    /// How each of `spends` is unlocked.
+    keys: Vec<Key>,
     locks: Vec<Vec<u8>>,
     mined: Option<u32>,
     carried: bool,
     /// It also spends a coin from outside the payment.
     outside: bool,
+    /// It is a block's coinbase.
+    coinbase: bool,
+    /// Its lock time, and whether its inputs' sequences leave it in force.
+    lock_time: u32,
+    in_force: bool,
+}
+
+impl T {
+    fn sequence(&self) -> u32 {
+        if self.in_force {
+            u32::MAX - 1
+        } else {
+            u32::MAX
+        }
+    }
 }
 
 /// How one copy of a transaction is written.
@@ -121,6 +167,11 @@ struct Form {
     version: u32,
     atomic: bool,
     tip: Option<u32>,
+    /// A BUMP of several transactions holds half of its block; else all.
+    half_a_block: bool,
+    /// The height of a BUMP that proves a transaction the payment does not
+    /// write, and whether it is written ahead of the others.
+    stranger: Option<(u32, bool)>,
 }
 
 struct Written {
@@ -129,6 +180,8 @@ struct Written {
     /// Each carried proof's height and root (display hex).
     roots: Vec<(u32, String)>,
     bump_of: Vec<Option<u64>>,
+    /// How many BUMPs hold several of the set's transactions.
+    shared: usize,
 }
 
 /// Each output's amount: a coin from outside the payment gives `SATS`; a
@@ -146,24 +199,69 @@ fn values(set: &[T]) -> Vec<Vec<u64>> {
     values
 }
 
-/// Every sequence final, lock time 0.
-fn raw_tx(version: u32, inputs: &[([u8; 32], u32)], locks: &[Vec<u8>], sats: &[u64]) -> Vec<u8> {
-    let mut o = version.to_le_bytes().to_vec();
+/// A raw transaction: `inputs` with their unlocking scripts.
+fn raw_tx(t: &T, inputs: &[([u8; 32], u32, Vec<u8>)], sats: &[u64]) -> Vec<u8> {
+    let mut o = t.version.to_le_bytes().to_vec();
     o.extend(to_var_int(inputs.len() as u64));
-    for (txid, vout) in inputs {
+    for (txid, vout, unlock) in inputs {
         o.extend_from_slice(txid);
         o.extend_from_slice(&vout.to_le_bytes());
-        o.push(0);
-        o.extend_from_slice(&u32::MAX.to_le_bytes());
+        o.extend(to_var_int(unlock.len() as u64));
+        o.extend_from_slice(unlock);
+        o.extend_from_slice(&t.sequence().to_le_bytes());
     }
-    o.extend(to_var_int(locks.len() as u64));
-    for (lock, sats) in locks.iter().zip(sats) {
+    o.extend(to_var_int(t.locks.len() as u64));
+    for (lock, sats) in t.locks.iter().zip(sats) {
         o.extend_from_slice(&sats.to_le_bytes());
         o.extend(to_var_int(lock.len() as u64));
         o.extend_from_slice(lock);
     }
-    o.extend_from_slice(&0u32.to_le_bytes());
+    o.extend_from_slice(&t.lock_time.to_le_bytes());
     o
+}
+
+/// The signature of `t`'s input `vin` under `scope`, pushed.
+fn signature(
+    t: &T,
+    outpoints: &[([u8; 32], u32)],
+    sats: &[u64],
+    (vin, lock, worth): (usize, &[u8], u64),
+    (scope, wrong): (u32, bool),
+) -> Vec<u8> {
+    let inputs: Vec<TxInput> = outpoints
+        .iter()
+        .map(|(txid, vout)| TxInput {
+            txid: *txid,
+            output_index: *vout,
+            script: Vec::new(),
+            sequence: t.sequence(),
+        })
+        .collect();
+    let outputs: Vec<TxOutput> = t
+        .locks
+        .iter()
+        .zip(sats)
+        .map(|(lock, sats)| TxOutput {
+            satoshis: *sats,
+            script: lock.clone(),
+        })
+        .collect();
+    let mut digest = compute_sighash_dispatched_for_signing(&SighashParams {
+        version: t.version as i32,
+        inputs: &inputs,
+        outputs: &outputs,
+        locktime: t.lock_time,
+        input_index: vin,
+        subscript: lock,
+        satoshis: worth,
+        scope,
+    });
+    if wrong {
+        digest = sha256d(&digest);
+    }
+    let mut der = signer().sign(&digest).expect("signs").to_der();
+    der.push(scope as u8);
+    push(&der)
 }
 
 /// The coin from outside the payment that transaction `k` spends.
@@ -192,18 +290,81 @@ fn raws(set: &[T], salt: u32) -> Vec<Vec<u8>> {
     let mut raws = Vec::new();
     let values = values(set);
     for (k, t) in set.iter().enumerate() {
-        let inputs: Vec<([u8; 32], u32)> = inputs_of(t)
-            .into_iter()
+        let spent = inputs_of(t);
+        let outpoints: Vec<([u8; 32], u32)> = spent
+            .iter()
             .map(|i| match i {
-                Some((p, v)) => (ids[p], v),
+                Some((p, v)) => (ids[*p], *v),
+                None if t.coinbase => ([0; 32], u32::MAX),
                 None => (outside(salt, k), 0),
             })
             .collect();
-        let raw = raw_tx(t.version, &inputs, &t.locks, &values[k]);
+        let inputs: Vec<([u8; 32], u32, Vec<u8>)> = outpoints
+            .iter()
+            .zip(&spent)
+            .enumerate()
+            .map(|(vin, ((txid, vout), input))| {
+                let unlock = match (input, t.keys.get(vin)) {
+                    (None, _) if t.coinbase => {
+                        let mut own = salt.to_le_bytes().to_vec();
+                        own.push(k as u8);
+                        push(&own)
+                    }
+                    (Some(_), Some(Key::Bytes(bytes))) => bytes.clone(),
+                    (Some((p, v)), Some(Key::Sign { scope, wrong })) => signature(
+                        t,
+                        &outpoints,
+                        &values[k],
+                        (vin, &set[*p].locks[*v as usize], values[*p][*v as usize]),
+                        (*scope, *wrong),
+                    ),
+                    _ => Vec::new(),
+                };
+                (*txid, *vout, unlock)
+            })
+            .collect();
+        let raw = raw_tx(t, &inputs, &values[k]);
         ids.push(sha256d(&raw));
         raws.push(raw);
     }
     raws
+}
+
+/// A BUMP of `ids`, one to three transactions of one block, and its root
+/// (display hex): the block's only transactions, or, `half`, of two the
+/// first half of a block of four.
+fn block(height: u32, ids: &[[u8; 32]], half: bool) -> (Vec<u8>, String) {
+    let node = |left: &[u8; 32], right: &[u8; 32]| sha256d(&[*left, *right].concat());
+    let mut bump = to_var_int(u64::from(height));
+    let leaf = |bump: &mut Vec<u8>, at: usize, id: &[u8; 32]| {
+        bump.extend_from_slice(&[at as u8, 2]);
+        bump.extend_from_slice(id);
+    };
+    match ids {
+        [a, b] => {
+            bump.extend_from_slice(&[if half { 2 } else { 1 }, 2]);
+            leaf(&mut bump, 0, a);
+            leaf(&mut bump, 1, b);
+            let mut root = node(a, b);
+            if half {
+                let sibling = sha256d(&root);
+                bump.extend_from_slice(&[1, 1, 0]);
+                bump.extend_from_slice(&sibling);
+                root = node(&root, &sibling);
+            }
+            (bump, display(root))
+        }
+        [a, b, c] => {
+            // The third's sibling is itself; the level above is computed.
+            bump.extend_from_slice(&[2, 4]);
+            for (at, id) in ids.iter().enumerate() {
+                leaf(&mut bump, at, id);
+            }
+            bump.extend_from_slice(&[3, 1, 0]);
+            (bump, display(node(&node(a, b), &node(c, c))))
+        }
+        one => (bump_of(height, one[0]), display(one[0])),
+    }
 }
 
 fn beef(version: u32, bumps: &[Vec<u8>], entries: &[(Name, Option<u64>, &[u8])]) -> Vec<u8> {
@@ -247,16 +408,38 @@ impl Form {
         let raws = raws(&self.set, self.salt);
         let mut bumps = Vec::new();
         let mut roots = Vec::new();
-        let mut bump_of_tx = Vec::new();
-        for (t, raw) in self.set.iter().zip(&raws) {
-            match t.mined {
-                Some(h) if t.carried => {
-                    bump_of_tx.push(Some(bumps.len() as u64));
-                    bumps.push(bump_of(h, sha256d(raw)));
-                    roots.push((h, display(sha256d(raw))));
-                }
-                _ => bump_of_tx.push(None),
+        let mut shared = 0;
+        let stranger = |bumps: &mut Vec<Vec<u8>>, roots: &mut Vec<(u32, String)>, h: u32| {
+            let id = sha256d(&[&self.salt.to_le_bytes()[..], b"not written"].concat());
+            bumps.push(bump_of(h, id));
+            roots.push((h, display(id)));
+        };
+        if let Some((h, true)) = self.stranger {
+            stranger(&mut bumps, &mut roots, h);
+        }
+        // The carried transactions of one height are one block's, in one BUMP.
+        let mut bump_of_tx = vec![None; self.set.len()];
+        for k in 0..self.set.len() {
+            let Some(h) = self.set[k].mined.filter(|_| self.set[k].carried) else {
+                continue;
+            };
+            if bump_of_tx[k].is_some() {
+                continue;
             }
+            let of_block: Vec<usize> = (k..self.set.len())
+                .filter(|j| self.set[*j].carried && self.set[*j].mined == Some(h))
+                .collect();
+            let ids: Vec<[u8; 32]> = of_block.iter().map(|j| sha256d(&raws[*j])).collect();
+            for j in &of_block {
+                bump_of_tx[*j] = Some(bumps.len() as u64);
+            }
+            shared += usize::from(ids.len() > 1);
+            let (bump, root) = block(h, &ids, self.half_a_block);
+            bumps.push(bump);
+            roots.push((h, root));
+        }
+        if let Some((h, false)) = self.stranger {
+            stranger(&mut bumps, &mut roots, h);
         }
         let entries: Vec<(Name, Option<u64>, &[u8])> = self
             .copies
@@ -286,6 +469,7 @@ impl Form {
             raws,
             roots,
             bump_of: bump_of_tx,
+            shared,
         }
     }
 
@@ -331,6 +515,15 @@ impl Form {
     }
 }
 
+impl Written {
+    /// The highest height of any proof the payment carries, whatever it
+    /// proves: a 64-byte transaction and one not written among them. The
+    /// check's own rule.
+    fn highest(&self) -> Option<u32> {
+        self.roots.iter().map(|(h, _)| *h).max()
+    }
+}
+
 /// The heights coins are proven at: on both sides of each activation.
 const HEIGHTS: [u32; 8] = [
     600_000,
@@ -351,29 +544,61 @@ const HEIGHTS: [u32; 8] = [
 /// output is spent once in the set (in one set of two, three locks in four
 /// pass in every era and the rest after Chronicle alone). Locks: one that passes in every era,
 /// one that fails in every era, one for the older era only, one for the
-/// newer only, and one for the newer only with work in it; a transaction
-/// of one input and one output now and then 64 bytes long. Heights keep
-/// the chain's order: none is below a mined transaction it rests on.
+/// newer only, one for the newer only with work in it, one that asks its
+/// unlocking script for a number and one for a signature; a transaction
+/// of one input and one output now and then 64 bytes long; a root now and
+/// then a coinbase. Heights keep the chain's order: none is below a mined
+/// transaction it rests on, and now and then two or three are one block's.
 fn draw_set(r: &mut Rng) -> Vec<T> {
     // One set in two is gentle: three locks in four pass in every era, the
     // rest after Chronicle alone, so the spend's era alone decides it.
     let gentle = r.below(2) == 0;
     let lock = move |r: &mut Rng| -> Vec<u8> {
         if gentle {
-            return if r.below(4) == 0 {
-                NEWER_ONLY.to_vec()
-            } else {
-                ANY_ERA.to_vec()
+            return match r.below(8) {
+                0 | 1 => NEWER_ONLY.to_vec(),
+                2 => LEAVES_FIVE.to_vec(),
+                3 => p2pk(),
+                _ => ANY_ERA.to_vec(),
             };
         }
-        match r.below(13) {
+        match r.below(14) {
             0..=4 => ANY_ERA.to_vec(),
             5 => NO_ERA.to_vec(),
             6 | 7 => OLDER_ONLY.to_vec(),
             8 | 9 => NEWER_ONLY.to_vec(),
-            10 => UPGRADABLE_NOP.to_vec(),
+            10 => LEAVES_FIVE.to_vec(),
+            11 => p2pk(),
             _ => newer_only_of(1 + r.below(3) as usize),
         }
+    };
+    // What unlocks `lock`: in a gentle set mostly what it asks for.
+    let key = move |r: &mut Rng, lock: &[u8]| -> Key {
+        let right = r.below(if gentle { 8 } else { 3 }) != 0;
+        if lock == LEAVES_FIVE {
+            return Key::Bytes(match (right, r.below(3)) {
+                (true, _) => vec![0x55],
+                (false, 0) => vec![0x54],
+                // `OP_4 OP_1ADD`: leaves 5 and is not a push.
+                (false, 1) => vec![0x54, 0x8b],
+                (false, _) => Vec::new(),
+            });
+        }
+        if lock == p2pk() {
+            let (scope, wrong) = match (right, r.below(3)) {
+                (true, 0) => (0x61, false),
+                (true, _) => (0x41, false),
+                (false, 0) => (0x01, false),
+                (false, _) => (0x41, true),
+            };
+            return Key::Sign { scope, wrong };
+        }
+        // `OP_NOP`: leaves nothing and is not a push.
+        Key::Bytes(if r.below(16) == 0 {
+            vec![0x61]
+        } else {
+            Vec::new()
+        })
     };
     let short = |r: &mut Rng| -> Vec<u8> {
         match r.below(4) {
@@ -410,10 +635,14 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         set.push(T {
             version: 1,
             spends: Vec::new(),
+            keys: Vec::new(),
             locks,
             mined: Some(height(r)),
             carried: r.below(12) != 0,
             outside: false,
+            coinbase: r.below(8) == 0,
+            lock_time: 0,
+            in_force: false,
         });
     }
     for _ in 0..r.below(5) {
@@ -431,15 +660,23 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         } else {
             (0..1 + r.below(3)).map(|_| lock(r)).collect()
         };
+        let keys = spends
+            .iter()
+            .map(|(p, v)| key(r, &set[*p].locks[*v as usize]))
+            .collect();
         let mined = (r.below(3) == 0).then(|| height(r));
         unspent.extend((0..locks.len() as u32).map(|v| (k, v)));
         set.push(T {
             version: 1 + u32::from(r.below(3) == 0),
             spends,
+            keys,
             locks,
             mined,
             carried: r.below(5) != 0,
             outside,
+            coinbase: false,
+            lock_time: 0,
+            in_force: false,
         });
     }
     let spent: HashSet<usize> = set
@@ -450,6 +687,10 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         .filter(|k| !spent.contains(k))
         .map(|k| (k, r.below(set[k].locks.len() as u64) as u32))
         .collect();
+    let keys = spends
+        .iter()
+        .map(|(p, v)| key(r, &set[*p].locks[*v as usize]))
+        .collect();
     let mined = (r.below(8) == 0).then(|| height(r));
     let locks = match r.below(8) {
         0 if spends.len() == 1 => vec![ANY_ERA_4.to_vec()],
@@ -459,10 +700,14 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
     set.push(T {
         version: 1 + u32::from(r.below(2) == 0),
         spends,
+        keys,
         locks,
         mined,
         carried: true,
         outside: false,
+        coinbase: false,
+        lock_time: 0,
+        in_force: false,
     });
     // The chain's order: a transaction is mined above every mined
     // transaction it rests on (its proof's height drawn again where not).
@@ -479,7 +724,34 @@ fn draw_set(r: &mut Rng) -> Vec<T> {
         }
         above.push(t.mined.unwrap_or(0).max(floor));
     }
+    // One set in two: two or three carried transactions are of one block,
+    // where the chain's order allows it. A block has one coinbase.
+    let carried: Vec<usize> = (0..set.len())
+        .filter(|k| set[*k].mined.is_some() && set[*k].carried)
+        .collect();
+    if carried.len() > 1 && r.below(2) == 0 {
+        let block = set[carried[r.below(carried.len() as u64) as usize]].mined;
+        for _ in 0..1 + r.below(2) {
+            let k = carried[r.below(carried.len() as u64) as usize];
+            let own = std::mem::replace(&mut set[k].mined, block);
+            let of_block = set.iter().filter(|t| t.carried && t.mined == block);
+            let coinbases = of_block.clone().filter(|t| t.coinbase).count();
+            if !in_chains_order(&set) || coinbases > 1 || of_block.count() > 3 {
+                set[k].mined = own;
+            }
+        }
+    }
     set
+}
+
+/// No transaction is mined below one it rests on.
+fn in_chains_order(set: &[T]) -> bool {
+    let mut above: Vec<u32> = Vec::new();
+    set.iter().all(|t| {
+        let floor = t.spends.iter().map(|(p, _)| above[*p]).max().unwrap_or(0);
+        above.push(t.mined.unwrap_or(0).max(floor));
+        t.mined.is_none_or(|h| h >= floor)
+    })
 }
 
 /// The tips a form is judged at: on both sides of each activation, now,
@@ -494,7 +766,7 @@ const TIPS: [Option<u32>; 7] = [
     Some(NOW),
 ];
 
-/// A form drawn freely: BEEF V2 or, one in four, V1; one in two Atomic;
+/// A form drawn freely: BEEF V2 or, one in four, V1; three in four Atomic;
 /// each transaction written one to three times, each copy naming its
 /// carried proof or not, now and then naming a BUMP that does not carry
 /// it; in V2 now and then a transaction's id alone, any transaction; the
@@ -502,14 +774,31 @@ const TIPS: [Option<u32>; 7] = [
 /// subject moved to be the last written in full, and in one of two V2
 /// forms with no prefix, the id alone of a proven transaction written
 /// after every entry. The tip: now, a block or two behind the newest
-/// proof (a header source that lags its own roots), or one of [`TIPS`].
-fn draw_form(set: Vec<T>, r: &mut Rng, salt: u32) -> Form {
+/// proof (a header source that lags its own roots), or one of [`TIPS`];
+/// where the set has a carried coinbase, one time in two about the height
+/// it matures at. One form in six carries a proof of a transaction it does
+/// not write, below or above every other. One subject in four that is not
+/// mined has a lock time, about the spend's height or the tip's median time,
+/// most of them in force.
+fn draw_form(mut set: Vec<T>, r: &mut Rng, salt: u32) -> Form {
     let version = if r.below(4) == 0 { V1 } else { V2 };
-    let atomic = r.below(2) == 0;
-    let n_bumps = set
+    let atomic = r.below(4) != 0;
+    let proofs: HashSet<u32> = set
         .iter()
-        .filter(|t| t.mined.is_some() && t.carried)
-        .count() as u64;
+        .filter(|t| t.carried)
+        .filter_map(|t| t.mined)
+        .collect();
+    let stranger = (r.below(6) == 0).then(|| {
+        let mut h = match (r.below(2), proofs.iter().max()) {
+            (0, Some(newest)) => newest + 1,
+            _ => HEIGHTS[2 + r.below(HEIGHTS.len() as u64 - 2) as usize],
+        };
+        while set.iter().any(|t| t.mined == Some(h)) {
+            h += 1;
+        }
+        (h, r.below(2) == 0)
+    });
+    let n_bumps = proofs.len() as u64 + u64::from(stranger.is_some());
     let mut copies = Vec::new();
     for (k, t) in set.iter().enumerate() {
         let n = match r.below(20) {
@@ -601,11 +890,28 @@ fn draw_form(set: Vec<T>, r: &mut Rng, salt: u32) -> Form {
     // Now one time in three; one in six, a header source a block or two
     // behind the payment's newest proof; any other tip, or none, otherwise.
     let newest = set.iter().filter_map(|t| t.mined).max();
-    let tip = match (r.below(6), newest) {
-        (0 | 1, _) => Some(NOW),
-        (2, Some(h)) => Some(h - 1 - r.below(2) as u32),
+    let coinbase = set
+        .iter()
+        .find(|t| t.coinbase && t.carried)
+        .and_then(|t| t.mined);
+    let tip = match (r.below(6), newest, coinbase) {
+        (3.., _, Some(h)) => Some(h + COINBASE_MATURITY - 3 + r.below(4) as u32),
+        (0 | 1, _, _) => Some(NOW),
+        (2, Some(h), _) => Some(h - 1 - r.below(2) as u32),
         _ => TIPS[r.below(TIPS.len() as u64) as usize],
     };
+    if set[subject].mined.is_none() && r.below(4) == 0 {
+        let highest = proofs.iter().copied().chain(stranger.map(|(h, _)| h)).max();
+        let spend = coin_era::spend_height(tip, highest, &ChainParams::mainnet());
+        set[subject].lock_time = match r.below(6) {
+            0 | 1 => spend - 1,
+            2 => spend,
+            3 => spend + 1,
+            4 => MTP - 1,
+            _ => MTP,
+        };
+        set[subject].in_force = r.below(5) != 0;
+    }
     let mut form = Form {
         set,
         salt,
@@ -613,6 +919,8 @@ fn draw_form(set: Vec<T>, r: &mut Rng, salt: u32) -> Form {
         version,
         atomic,
         tip,
+        half_a_block: r.below(2) == 0,
+        stranger,
     };
     // A wrong place that is the carrying BUMP's own is a true claim.
     let w = form.write();
@@ -694,7 +1002,19 @@ fn creator(form: &Form, w: &Written, k: usize) -> Creator {
     }
 }
 
-/// Every unproven transaction `judged` rests on, each input read by the
+/// Whether `t` may be in a block at `spend`, over a tip of median time [`MTP`].
+fn is_final(t: &T, spend: u32) -> bool {
+    !t.in_force
+        || t.lock_time
+            < if t.lock_time < LOCK_TIME_IS_A_TIME {
+                spend
+            } else {
+                MTP
+            }
+}
+
+/// `judged` is final, no coinbase it rests on is immature, and
+/// every unproven transaction `judged` rests on, each input read by the
 /// library's one-input door under every era its coin's interval touches
 /// (a proven coin: its proof's era), the spend at `spend`: `Ok` where every
 /// reading passes, else what does not.
@@ -704,11 +1024,14 @@ fn every_era_passes(
     judged: usize,
     chain: &ChainParams,
 ) -> Result<(), String> {
-    let highest = (0..form.set.len()).filter_map(|k| form.proven(w, k)).max();
+    let highest = w.highest();
     let spend = coin_era::spend_height(form.tip, highest, chain);
     let spend_word = form
         .tip
         .map(|t| t.max(highest.unwrap_or(0)).saturating_add(1));
+    if form.proven(w, judged).is_none() && !is_final(&form.set[judged], spend) {
+        return Err(format!("transaction {judged} is not final at {spend}"));
+    }
     let mut seen = HashSet::new();
     let mut stack = vec![judged];
     while let Some(k) = stack.pop() {
@@ -721,6 +1044,12 @@ fn every_era_passes(
                     "transaction {k} spends a coin from outside the payment"
                 ));
             };
+            let mined = form.set[p].mined.filter(|_| form.set[p].coinbase);
+            if mined.is_some_and(|h| spend < h + COINBASE_MATURITY) {
+                return Err(format!(
+                    "transaction {k} input {vin}: a coinbase not mature at {spend}"
+                ));
+            }
             let lock = &form.set[p].locks[vout as usize];
             let sats = values(&form.set)[p][vout as usize];
             let at: Vec<(Era, Option<u32>)> = match creator(form, w, p) {
@@ -791,6 +1120,8 @@ pub struct FormReport {
     pub strict_plain: BTreeMap<String, u64>,
     /// How many forms drew each dimension.
     pub dimensions: BTreeMap<&'static str, u64>,
+    /// Of those, how many the door took.
+    pub taken: BTreeMap<&'static str, u64>,
 }
 
 /// The verifier's verdict by kind: valid, the kind of a refusal of the
@@ -842,7 +1173,21 @@ where
             .iter()
             .map(|raw| display(sha256d(raw)))
             .collect::<Vec<_>>();
-        for (dim, drawn) in [
+        let spend = coin_era::spend_height(form.tip, w.highest(), &chain);
+        let timed = form.set[subject].in_force;
+        let coinbase_spent = |mature: bool| {
+            form.set.iter().any(|t| {
+                t.mined.is_none()
+                    && t.spends.iter().any(|(p, _)| {
+                        let p = &form.set[*p];
+                        p.coinbase
+                            && p.mined
+                                .is_some_and(|h| (spend >= h + COINBASE_MATURITY) == mature)
+                    })
+            })
+        };
+        let unlocks = |f: &dyn Fn(&Key) -> bool| form.set.iter().any(|t| t.keys.iter().any(f));
+        let dimensions = [
             ("BEEF V1", form.version == V1),
             ("BEEF V2", form.version == V2),
             ("Atomic", form.atomic),
@@ -931,10 +1276,39 @@ where
                 "a tip after Chronicle",
                 form.tip.is_some_and(|t| t + 1 >= CHRONICLE),
             ),
-        ] {
-            if drawn {
-                *report.dimensions.entry(dim).or_default() += 1;
-            }
+            ("a BUMP of several of its transactions", w.shared > 0),
+            ("a proof of nothing written", form.stranger.is_some()),
+            (
+                "a lock time in force, final",
+                timed && is_final(&form.set[subject], spend),
+            ),
+            (
+                "a lock time in force, not final",
+                timed && !is_final(&form.set[subject], spend),
+            ),
+            ("a mature coinbase spent", coinbase_spent(true)),
+            ("an immature coinbase spent", coinbase_spent(false)),
+            (
+                "an unlocking script that pushes",
+                unlocks(&|key| matches!(key, Key::Bytes(b) if b.len() == 1 && b != &[0x61])),
+            ),
+            (
+                "an unlocking script that is not a push",
+                unlocks(
+                    &|key| matches!(key, Key::Bytes(b) if b.contains(&0x61) || b.contains(&0x8b)),
+                ),
+            ),
+            (
+                "a signature that verifies",
+                unlocks(&|key| matches!(key, Key::Sign { wrong: false, .. })),
+            ),
+            (
+                "a signature over another digest",
+                unlocks(&|key| matches!(key, Key::Sign { wrong: true, .. })),
+            ),
+        ];
+        for (dim, _) in dimensions.iter().filter(|(_, drawn)| *drawn) {
+            *report.dimensions.entry(dim).or_default() += 1;
         }
         let case = Case {
             name: format!("form {n}"),
@@ -950,14 +1324,19 @@ where
         none.roots = w.roots.iter().map(|(h, _)| (*h, "00".repeat(32))).collect();
         let got = door(case).await;
         let got_none = door(none).await;
-        let highest = (0..form.set.len()).filter_map(|k| form.proven(&w, k)).max();
-        let verifier_tip = form.tip.map(|t| t.max(highest.unwrap_or(0)));
+        let verifier_tip = form.tip.map(|t| t.max(w.highest().unwrap_or(0)));
         let verdict = library_verdict(&w.bytes, &w.roots, verifier_tip, &chain).await;
         *report.classes.entry(kind(&got)).or_default() += 1;
         *report.library.entry(verdict_kind(&verdict)).or_default() += 1;
         let judged = form.judged();
         let mut wrong = Vec::new();
+        if !form.atomic && got != Class::Other(NOT_ATOMIC.into()) {
+            wrong.push(format!("a BEEF with no prefix is answered {got}"));
+        }
         if let Class::Taken { txid } = &got {
+            for (dim, _) in dimensions.iter().filter(|(_, drawn)| *drawn) {
+                *report.taken.entry(dim).or_default() += 1;
+            }
             if !verdict.is_valid() {
                 wrong.push("taken where the verifier alone does not take".to_string());
             } else if judged.map(|k| &ids[k]) != Some(txid) {
@@ -984,7 +1363,7 @@ where
         if matches!(got_none, Class::Taken { .. }) {
             wrong.push("taken with no root confirmed".into());
         }
-        if verdict.is_valid() && pays && !matches!(got, Class::Taken { .. }) {
+        if form.atomic && verdict.is_valid() && pays && !matches!(got, Class::Taken { .. }) {
             *report.strict.entry(kind(&got)).or_default() += 1;
             if form.plain() {
                 *report.strict_plain.entry(kind(&got)).or_default() += 1;
@@ -1007,7 +1386,9 @@ where
                             t.mined,
                             t.carried,
                             t.outside,
-                            t.locks.len()
+                            t.locks.len(),
+                            t.keys.clone(),
+                            (t.coinbase, t.lock_time, t.in_force),
                         ))
                         .collect::<Vec<_>>(),
                     form.copies,

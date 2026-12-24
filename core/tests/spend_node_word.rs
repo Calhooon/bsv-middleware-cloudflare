@@ -53,7 +53,7 @@ fn tx(version: u32, inputs: &[([u8; 32], u32, Vec<u8>)], outputs: &[(u64, Vec<u8
 /// another.
 const AFTER_CHRONICLE: u64 = 950_000;
 
-/// The payment a spend of `lock` makes: a V2 BEEF of the funding transaction
+/// The payment a spend of `lock` makes: an Atomic BEEF (V2) of the funding transaction
 /// (proven by a one-leaf BUMP after Chronicle) and the unproven spend paying
 /// the server at output 0, written in that order.
 fn payment(lock: Vec<u8>, version: u32, unlock: Vec<u8>) -> (Vec<u8>, String) {
@@ -65,7 +65,9 @@ fn payment_at(height: u64, lock: Vec<u8>, version: u32, unlock: Vec<u8>) -> (Vec
     let funding = tx(1, &[([0xAA; 32], 0, vec![0x51])], &[(PRICE, lock)]);
     let id = sha256d(&funding);
     let spend = tx(version, &[(id, 0, unlock)], &[(PRICE, server_script())]);
-    let mut v = 0xEFBE_0002u32.to_le_bytes().to_vec();
+    let mut v = 0x0101_0101u32.to_le_bytes().to_vec();
+    v.extend_from_slice(&sha256d(&spend));
+    v.extend_from_slice(&0xEFBE_0002u32.to_le_bytes());
     v.push(1);
     v.extend(to_var_int(height));
     v.extend_from_slice(&[1, 1, 0, 2]);

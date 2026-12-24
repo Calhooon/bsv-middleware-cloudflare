@@ -173,7 +173,7 @@ pub enum PaymentResult {
 ///    written by bsv-rs's `Beef::to_binary_atomic`, and
 ///    [`PaymentContext::tx`] is that Atomic BEEF in base64. The verifier a
 ///    host calls itself ([`verify_brc29_payment`](crate::payment_verify::verify_brc29_payment),
-///    [`verify_payment_output`]) also reads a BEEF with no prefix.
+///    [`verify_payment_output`]) holds a payment to the same form.
 /// 4. **The paying output is read.** Like the reference (2.1.9's
 ///    `parseAtomicPayment` reads output 0's satoshis and refuses below the
 ///    price), output 0 is read and compared with the price before
@@ -1256,7 +1256,7 @@ fn door_reply(decision: PaymentDecision, transports: Transports) -> DoorReply {
         PaymentDecision::InvalidPrefix => (error(INVALID_PREFIX), Vec::new()),
         PaymentDecision::ReplayedPrefix => (error(REPLAYED), Vec::new()),
         PaymentDecision::PrefixUsedByAnotherTransaction => (
-            error("The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; request a fresh challenge."),
+            error("The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized for this payment. Do not pay again on this answer: ask this service what became of the payment that used the prefix."),
             Vec::new(),
         ),
         PaymentDecision::PrefixStoreUnavailable { detail } => {
@@ -1400,7 +1400,7 @@ fn wallet_error_line(txid: &str, derivation_prefix: &str, error: &dyn std::fmt::
 }
 
 /// The description of a wallet call that ended in an error: the door's own.
-const WALLET_ERROR: &str = "The payment could not be accepted. Nothing was served. Present this same payment again; if it is refused again, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
+const WALLET_ERROR: &str = "The payment could not be accepted. Nothing was served. Present this same payment again, and do not pay a second time for it: the payment already sent is the host's to settle or return.";
 
 /// The description of a payment that carries the Atomic BEEF prefix and
 /// cannot be read.
@@ -1471,9 +1471,9 @@ fn not_covered_description(detail: &str) -> String {
 }
 
 /// The description of a derivation prefix this door does not verify: no
-/// challenge rides with it, so it says how to get one, and whose the payment
+/// challenge rides with it, so it says what to present, and whose the payment
 /// already sent is.
-const INVALID_PREFIX: &str = "The X-BSV-Payment-Derivation-Prefix header is not valid: ask for a new challenge by sending the request again without a payment; a payment already sent is the host's to settle or return.";
+const INVALID_PREFIX: &str = "The X-BSV-Payment-Derivation-Prefix header is not valid: present this same payment again with the derivation prefix of the challenge it pays, and do not pay a second time for it. A payment already sent is the host's to settle or return.";
 
 /// The description of a payment that is not an Atomic BEEF: what to send.
 const NOT_ATOMIC: &str = "The payment transaction is not an Atomic BEEF: send the payment as Atomic BEEF (BRC-95), the form a BRC-100 wallet's createAction returns.";
@@ -2607,7 +2607,7 @@ mod tests {
             assert_eq!(body["size"], 614_401);
             assert_eq!(
                 body["description"],
-                "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+                "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it."
             );
             assert_eq!(body.as_object().unwrap().len(), 4, "{body}");
             let body = size_decline_body(None, 614_400);
@@ -3445,6 +3445,62 @@ mod tests {
             assert_wallet_rejected_body(&reply_body(at_b), &header);
         }
 
+        /// Words that ask a payer for a new payment. A text may deny one ("do not
+        /// pay again"); none asks for it.
+        fn asks_for_a_new_payment(text: &str) -> bool {
+            let text = text.to_lowercase().replace("do not pay again", "");
+            [
+                "other coins",
+                "another payment",
+                "ask for a new",
+                "fresh challenge",
+                "fresh quote",
+                "new transaction",
+                "pay again",
+            ]
+            .iter()
+            .any(|words| text.contains(words))
+        }
+
+        /// No answer to a payment presented at this door asks for a new one.
+        #[test]
+        fn no_answer_to_a_payment_asks_for_a_new_one() {
+            let asking: Vec<String> = [
+                PaymentDecision::MalformedHeader,
+                PaymentDecision::InvalidPrefix,
+                PaymentDecision::ReplayedPrefix,
+                PaymentDecision::PrefixUsedByAnotherTransaction,
+                PaymentDecision::PrefixStoreUnavailable {
+                    detail: "store".into(),
+                },
+                PaymentDecision::WalletRejected {
+                    txid: "t".into(),
+                    derivation_prefix: "p".into(),
+                    derivation_suffix: "s".into(),
+                    sender_identity_key: "k".into(),
+                },
+                PaymentDecision::InternalizeError,
+                PaymentDecision::NotCovered {
+                    description: "short".into(),
+                },
+                PaymentDecision::InvalidPayment {
+                    description: NOT_ATOMIC.into(),
+                },
+                PaymentDecision::HeaderServiceUnavailable {
+                    description: "no answer".into(),
+                },
+                PaymentDecision::SizeNotJudged {
+                    size: None,
+                    budget: 1,
+                },
+            ]
+            .into_iter()
+            .map(|decision| reply_body(decision)["description"].to_string())
+            .filter(|text| asks_for_a_new_payment(text))
+            .collect();
+            assert!(asking.is_empty(), "{asking:#?}");
+        }
+
         /// A wallet that throws is the reference's 400 `ERR_PAYMENT_FAILED`
         /// with the door's own sentence: what was served, what to present
         /// next, whose the payment is. The wallet's text is not in the body.
@@ -3466,7 +3522,7 @@ mod tests {
             assert_eq!(body["code"], "ERR_PAYMENT_FAILED");
             assert_eq!(
                 body["description"],
-                "The payment could not be accepted. Nothing was served. Present this same payment again; if it is refused again, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return."
+                "The payment could not be accepted. Nothing was served. Present this same payment again, and do not pay a second time for it: the payment already sent is the host's to settle or return."
             );
             assert!(!body.to_string().contains("wallet down"), "{body}");
         }
@@ -4059,12 +4115,12 @@ mod tests {
         }
 
         /// A prefix this door does not verify is answered with no challenge,
-        /// so its words say what to do next, at both renderers.
+        /// so its words say what to present, at both renderers.
         #[test]
-        fn a_refused_prefix_says_how_to_get_a_new_challenge() {
+        fn a_refused_prefix_says_what_to_present() {
             assert_eq!(
                 INVALID_PREFIX,
-                "The X-BSV-Payment-Derivation-Prefix header is not valid: ask for a new challenge by sending the request again without a payment; a payment already sent is the host's to settle or return."
+                "The X-BSV-Payment-Derivation-Prefix header is not valid: present this same payment again with the derivation prefix of the challenge it pays, and do not pay a second time for it. A payment already sent is the host's to settle or return."
             );
             let src = include_str!("payment.rs");
             let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];

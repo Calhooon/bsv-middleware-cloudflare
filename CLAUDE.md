@@ -17,7 +17,7 @@ Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no in
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.8.3 on `bsv-rs = "0.9.6"` / core 0.5.2 on `bsv-rs = "0.9.5"` (caret, so a later 0.9 patch resolves), Rust 1.88.
+Current release: adapter 0.8.3 and core 0.5.2, both on `bsv-rs = "0.9.15"` (caret, so a later 0.9 patch resolves), Rust 1.88.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build
@@ -113,9 +113,10 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
   is `Err(PaymentVerifyError::Unverifiable { reason })` there, and the reason splits the class:
   `is_server_side()` is true for `HeaderLookupFailed { height }` alone (a header service that could not answer:
   fail-closed since 0.4.0 by the ruling of 2026-10-08, 503 at the host with the quote kept, the same payment retried);
-  every other reason is the payer's (`InvalidBeef { offset, kind }`, `SpendRefused { txid, input }`,
+  every other reason is the payer's (`NotAtomic`, `InvalidBeef { offset, kind }`, `SpendRefused { txid, input }`,
   `NoProof { txid }`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`:
-  400 with the quote kept, another payment; the no-root ruling of 2026-10-09: the server never fetches a missing
+  400 with the quote kept, the same payment again once it is whole, but where a spend of it or of one it rests on is
+  refused, `ERR_SPEND_REFUSED`; the no-root ruling of 2026-10-09: the server never fetches a missing
   proof). `PaymentFault` (an `Err`) is the host's own fault alone (the server's key, a byte source that failed):
   500; a payer's bytes never produce one. The named structural-only opt-out is the one function that serves with
   roots unchecked, by name (`RootsUnchecked { satoshis, roots }`), outside `accept_verdict`. `NoHeaderService` is a
@@ -226,7 +227,7 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 |---|---|
 | Express auth middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/auth-express-middleware/` |
 | Express payment middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/payment-express-middleware/` |
-| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.9.6"` (adapter), `"0.9.5"` (core 0.5.0) |
+| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.9.15"` (both crates) |
 
 ## The Durable Object session backend (0.3.3)
 

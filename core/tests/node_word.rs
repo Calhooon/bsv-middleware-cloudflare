@@ -93,6 +93,7 @@ fn assert_clean(door: &str, report: &payment::Report) {
     // under and two lock times about its spend height.
     assert_eq!(report.count("row"), 9 * 4);
     assert_eq!(report.count("root"), 3);
+    assert_eq!(report.count("form"), 3);
     assert_eq!(report.count("settled"), 8 * 4 * 3);
     assert_eq!(report.count("found"), 1);
 }
@@ -224,6 +225,7 @@ async fn every_form_against_the_librarys_own_verdict() {
         report.strict_plain
     );
     println!("forms drawing each dimension: {:?}", report.dimensions);
+    println!("  of them taken by the check: {:?}", report.taken);
     println!("{} of {count} forms differ", report.differ.len());
     for d in report.differ.iter().take(10) {
         println!(
@@ -236,6 +238,67 @@ async fn every_form_against_the_librarys_own_verdict() {
         "{} of {count} forms differ",
         report.differ.len()
     );
+}
+
+/// A payment whose proven parent is given by its id alone is not judged:
+/// the answer carries the wallet server's members and says what to present,
+/// through the word and through the typed refusal, which render alike.
+#[tokio::test]
+async fn a_parent_by_id_alone_is_not_judged_at_every_door() {
+    use bsv_middleware_core::{PaymentVerdict, ReaderRefusal};
+    let b = payment::over_a_parent_by_id_alone();
+    let case = b.case("a parent by its id alone", Some(payment::NOW));
+    let subject = bsv_sdk::primitives::sha256d(&b.subject);
+    let mut shown = subject;
+    shown.reverse();
+    let txid = hex::encode(shown);
+    let headers = case.headers();
+    let refusal = verify_brc29_script_payment_stream_with_limits(
+        &case.expected_script,
+        &mut SliceSource::new(&case.bytes),
+        0,
+        PRICE,
+        Some(&headers),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    let PaymentVerdict::Unverifiable { reason } = &refusal.verdict else {
+        panic!("{refusal:?}");
+    };
+    let answer = reason.node_answer().expect("a spend's answer");
+    assert_eq!(
+        answer.data(),
+        serde_json::json!({
+            "code": "ERR_NOT_JUDGED", "cause": "other", "txid": txid, "input": 0
+        })
+    );
+    assert_eq!(
+        reason.to_string(),
+        format!("Not judged here (other): input 0 of transaction {txid}: the input's parent is given by its id alone: present the same payment again with that transaction's bytes, ahead of the transaction that spends it. No verdict on the payment: do not pay a second time for it.")
+    );
+    assert!(
+        matches!(&refusal.typed, Some(typed @ ReaderRefusal::Declined { input: Some(0), txid, .. })
+            if *txid == subject && typed.reason() == *reason),
+        "{refusal:?}"
+    );
+    let word = bsv_middleware_core::verify_brc29_payment(
+        payment::SERVER_KEY,
+        &payment::sender(),
+        payment::PREFIX,
+        payment::SUFFIX,
+        &case.bytes,
+        0,
+        PRICE,
+        Some(&headers),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(word, refusal.verdict);
 }
 
 /// The rule alone, carried with the rule's file: this crate's floor,

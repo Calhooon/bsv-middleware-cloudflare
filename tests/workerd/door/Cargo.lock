@@ -144,9 +144,9 @@ dependencies = [
 
 [[package]]
 name = "bsv-rs"
-version = "0.9.6"
+version = "0.9.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90a0740319badbf237c7694331bcd287c74c6d17174e4d275c03cdddd0559ea0"
+checksum = "6fa97d67f2668975dfedc29f3cfb4e50be45ed1a9a0f41675958ba8bc3f7e530"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -155,6 +155,7 @@ dependencies = [
  "bs58",
  "cbc",
  "crypto-bigint",
+ "ecdsa",
  "futures",
  "futures-timer",
  "getrandom 0.4.4",
@@ -163,8 +164,6 @@ dependencies = [
  "indexmap",
  "js-sys",
  "k256",
- "num-bigint",
- "num-integer",
  "num-traits",
  "p256",
  "pbkdf2",
@@ -813,25 +812,6 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
-name = "num-bigint"
-version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-integer"
-version = "0.1.47"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
-dependencies = [
- "num-traits",
-]
 
 [[package]]
 name = "num-traits"

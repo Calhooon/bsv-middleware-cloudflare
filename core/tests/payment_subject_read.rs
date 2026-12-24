@@ -5,7 +5,8 @@
 //! subject alone (`Transaction::from_beef_subject`). The reference read kept
 //! for comparison is `Transaction::from_beef`, which also links the subject's
 //! input ancestry. Both pick the subject the same way: the Atomic BEEF's
-//! named transaction, otherwise the last entry. This differential pin runs the
+//! named transaction. A body with no Atomic prefix is refused, and its Atomic
+//! form, naming its last entry, is compared. This differential pin runs the
 //! two reads side by side (`support/subject_read.rs`) over the 22 conformance
 //! vectors, the shapes the crate's own fixtures build, and generated BEEFs of
 //! every shape the selection can meet: Atomic BEEF naming the tip, an ancestor
@@ -537,7 +538,7 @@ fn a_shared_parent_reads_the_same_subject() {
     println!("shared parent: {tally:?}");
     assert_eq!(tally.link_bound_only, 2, "{tally:?}");
     for proven in [false, true] {
-        let beef = shared_parent(1, 64 * 1024, 300, proven);
+        let beef = subject_read::atomic_form(&shared_parent(1, 64 * 1024, 300, proven));
         assert_eq!(
             bsv_middleware_core::verify_payment_output(
                 SERVER_KEY, &sender, PREFIX, SUFFIX, &beef, 0, REQUIRED

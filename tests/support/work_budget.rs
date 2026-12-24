@@ -122,7 +122,7 @@ fn vector_payment(case: &Value) -> Payment {
         sender: s(case, "sender_identity_key").into(),
         prefix: s(case, "derivation_prefix").into(),
         suffix: s(case, "derivation_suffix").into(),
-        beef: hex::decode(s(&case["transaction"], "beef_hex")).unwrap(),
+        beef: atomic::atomic_form(&hex::decode(s(&case["transaction"], "beef_hex")).unwrap()),
         output_index: case["output_index"].as_u64().unwrap() as usize,
         required: case["required_satoshis"].as_u64().unwrap(),
         roots,
@@ -281,9 +281,13 @@ fn honest(k: usize, hops: usize) -> Payment {
     }
 }
 
+/// Atomic BEEF: the proven parent, then `unproven`, the last its subject.
 fn beef(parent: &[u8], unproven: &[Vec<u8>], height: u32, root: &[u8; 32]) -> Vec<u8> {
+    let subject = unproven.last().map_or(parent, Vec::as_slice);
     let mut w = Writer::new();
-    w.write_u32_le(0xefbe_0002)
+    w.write_u32_le(0x0101_0101)
+        .write_bytes(&sha256d(subject))
+        .write_u32_le(0xefbe_0002)
         .write_var_int(1)
         .write_var_int(u64::from(height))
         .write_bytes(&[1, 1, 0, 2])
@@ -402,54 +406,19 @@ async fn vectors_keep_their_words_with_default_and_fleet_budget() {
 
 // The work figures below are the LIBRARY's (bsv-rs's accounting of a
 // script's work), not this crate's: a test pins them so a change of that
-// accounting is read here, not missed. bsv-rs 0.9.15 (Calhooon/bsv-rs#1793)
-// also charges the scriptCode a signature check builds, which moves both
-// figures. This crate's requirement admits both lines, so each figure is
-// pinned per line. The earlier line's figures are removed when this
-// repository's bsv-rs requirement moves to 0.9.15 or later.
+// accounting is read here, not missed.
 
-/// The honest one-input P2PKH payment's smallest work limit on bsv-rs up to
-/// 0.9.14 (the scriptCode a signature check builds is not charged).
-const HONEST_SMALLEST_LIMIT_TO_0_9_14: u64 = 490;
-/// The same payment's smallest work limit from bsv-rs 0.9.15: the 25-byte
-/// P2PKH scriptCode its one signature check builds is charged too.
-const HONEST_SMALLEST_LIMIT_FROM_0_9_15: u64 = 515;
-/// The hostile body's decline text on bsv-rs up to 0.9.14: the four
-/// opcodes before its opening signature check (measured, the same in each run).
-const HOSTILE_WORK_DONE_TO_0_9_14: &str = "work_done: 4 }";
-/// The hostile body's decline text from bsv-rs 0.9.15: the same four plus
-/// the 360,002-byte scriptCode its opening signature check builds (measured,
-/// the same in each run).
-const HOSTILE_WORK_DONE_FROM_0_9_15: &str = "work_done: 360006 }";
-
-/// Whether the bsv-rs this test is built against is 0.9.15 or later, read
-/// from the library itself: its ProtoWallet's BRC-100 version,
-/// `bsv-rs-<its CARGO_PKG_VERSION>`.
-async fn charges_script_code() -> bool {
-    use bsv_sdk::wallet::{ProtoWallet, WalletInterface};
-    let version = ProtoWallet::new(None)
-        .get_version(None)
-        .await
-        .unwrap()
-        .version;
-    let numbers: Vec<u64> = version
-        .strip_prefix("bsv-rs-")
-        .unwrap_or_else(|| panic!("not a bsv-rs version: {version}"))
-        .split(['.', '-', '+'])
-        .take(3)
-        .map(|n| n.parse().unwrap_or_else(|_| panic!("{version}")))
-        .collect();
-    assert_eq!(numbers.len(), 3, "{version}");
-    (numbers[0], numbers[1], numbers[2]) >= (0, 9, 15)
-}
+/// The honest one-input P2PKH payment's smallest work limit: the 25-byte
+/// scriptCode its one signature check builds is part of it.
+const HONEST_SMALLEST_LIMIT: u64 = 515;
+/// The hostile body's decline text: the four opcodes before its opening
+/// signature check and the 360,002-byte scriptCode that check builds
+/// (measured, the same in each run).
+const HOSTILE_WORK_DONE: &str = "work_done: 360006 }";
 
 #[tokio::test]
 async fn honest_p2pkh_verifies_at_its_smallest_limit_and_declines_one_under() {
-    let n = if charges_script_code().await {
-        HONEST_SMALLEST_LIMIT_FROM_0_9_15
-    } else {
-        HONEST_SMALLEST_LIMIT_TO_0_9_14
-    };
+    let n = HONEST_SMALLEST_LIMIT;
     let p = honest(1, 1);
     assert_eq!(smallest_limit(&p).await, n);
     assert!(verifies(&p, Some(n)).await);
@@ -501,11 +470,6 @@ async fn hostile_body_declines_at_one_million() {
         .unwrap()
         .unwrap_err()
         .is_size_decline());
-    let work_done = if charges_script_code().await {
-        HOSTILE_WORK_DONE_FROM_0_9_15
-    } else {
-        HOSTILE_WORK_DONE_TO_0_9_14
-    };
     let figure = Some(2 * 1024 * 1024);
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
@@ -520,7 +484,7 @@ async fn hostile_body_declines_at_one_million() {
         assert!(
             reason.contains("work resource bound")
                 && reason.contains("budget: 1000000, ")
-                && reason.contains(work_done),
+                && reason.contains(HOSTILE_WORK_DONE),
             "{reason}"
         );
         // Under the budget named the decline is the host's work decline.
@@ -803,7 +767,10 @@ async fn mining_refusals_reach_the_correct_class() {
     // Two one-leaf BUMPs, two proven parents, one subject; the headers
     // carry both roots.
     let mut w = Writer::new();
-    w.write_u32_le(0xefbe_0002).write_var_int(2);
+    w.write_u32_le(0x0101_0101)
+        .write_bytes(&sha256d(&subject))
+        .write_u32_le(0xefbe_0002)
+        .write_var_int(2);
     for (height, r) in [(PROVEN_AT, root), (PROVEN_AT + 1, second_root)] {
         w.write_var_int(u64::from(height))
             .write_bytes(&[1, 1, 0, 2])
@@ -1163,7 +1130,7 @@ async fn each_memory_resource_is_not_judged_422_with_its_body_at_the_service_doo
 /// The decline's one description, word for word, with this door's values.
 fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
     format!(
-        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
     )
 }
 
@@ -1685,7 +1652,7 @@ fn size_description(size: Option<u64>, budget: u64) -> String {
             "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment"
         ),
     };
-    format!("{head}: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.")
+    format!("{head}: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.")
 }
 
 /// The 413 answer of one door: the typed reason, the class, and the body's
