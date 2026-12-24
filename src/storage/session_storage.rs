@@ -19,6 +19,20 @@ use crate::error::Result;
 use crate::types::StoredSession;
 use async_trait::async_trait;
 
+/// What a store answers of a request's nonce
+/// ([`SessionStorage::consume_request_nonce`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NonceUse {
+    /// Its first use, now recorded.
+    Fresh,
+    /// Used before within the session: a replay, refused.
+    Used,
+    /// Recording it would take the session's record past its bound in bytes:
+    /// nothing recorded, the request refused.
+    PastBound,
+}
+
 /// Pluggable backing store for BRC-103/104 authentication sessions.
 ///
 /// Implementations must be `Send + Sync` so they can be shared across the
@@ -90,22 +104,38 @@ pub trait SessionStorage {
         ttl_seconds: Option<u64>,
     ) -> Result<bool>;
 
+    /// [`Self::try_consume_nonce`] for a request's nonce, telling a store
+    /// that has no room for it from one that has seen it: what the middleware
+    /// asks, once the request's signature has verified. The default is
+    /// `try_consume_nonce`'s answer; a store whose record of a session is
+    /// bounded in bytes overrides it to answer [`NonceUse::PastBound`].
+    async fn consume_request_nonce(
+        &self,
+        scope: &str,
+        nonce: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<NonceUse> {
+        Ok(
+            if self.try_consume_nonce(scope, nonce, ttl_seconds).await? {
+                NonceUse::Fresh
+            } else {
+                NonceUse::Used
+            },
+        )
+    }
+
     /// Best-effort release of a previously consumed nonce.
     ///
     /// Only for auth request nonces; payment-prefix release must retain a txid
     /// binding through `PaymentPrefixStore::release_prefix`.
     async fn release_nonce(&self, scope: &str, nonce: &str) -> Result<()>;
 
-    /// The hot path's two questions — "is this session live?" and "has this
-    /// request nonce been seen?" — in ONE storage round trip, for a backend
-    /// that can answer both from one place (the Durable Object backend).
-    /// The default says "not supported" (`None`) and the
-    /// middleware falls back to `get_session` then `try_consume_nonce`, in
-    /// that order, so a backend that does not override this is byte-for-byte
-    /// unchanged. An override consumes the request nonce BEFORE the signature
-    /// is verified: harmless (an unverifiable request's nonce is nobody
-    /// else's) and it never weakens the replay refusal. `Some((None, _))` =
-    /// no such live session (nothing consumed).
+    /// "Is this session live?" and "has this request nonce been seen?" in one
+    /// storage round trip, for a host that has already verified the request.
+    /// The middleware does not call it: it asks [`Self::get_session`],
+    /// verifies the signature, then asks [`Self::consume_request_nonce`], in
+    /// that order over every store. The default says "not supported"
+    /// (`None`). `Some((None, _))` = no such live session (nothing consumed).
     async fn get_session_and_consume(
         &self,
         _session_nonce: &str,
@@ -210,12 +240,22 @@ pub(crate) struct MemorySessionStorage {
     nonces: std::cell::RefCell<std::collections::HashSet<String>>,
     fail_consume: std::cell::Cell<bool>,
     fail_release: std::cell::Cell<bool>,
+    calls: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
 impl MemorySessionStorage {
     fn nonce_key(scope: &str, nonce: &str) -> String {
         format!("{}:{}", scope, nonce)
+    }
+
+    /// How many times the store was called, by any method.
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.get()
+    }
+
+    fn called(&self) {
+        self.calls.set(self.calls.get() + 1);
     }
 
     /// Make `try_consume_nonce` fail with a storage error (fail-closed path).
@@ -245,6 +285,7 @@ impl MemorySessionStorage {
 #[async_trait(?Send)]
 impl SessionStorage for MemorySessionStorage {
     async fn get_session(&self, session_nonce: &str) -> Result<Option<StoredSession>> {
+        self.called();
         Ok(self.sessions.borrow().get(session_nonce).cloned())
     }
 
@@ -252,6 +293,7 @@ impl SessionStorage for MemorySessionStorage {
         &self,
         identity_key_hex: &str,
     ) -> Result<Option<StoredSession>> {
+        self.called();
         Ok(self
             .sessions
             .borrow()
@@ -262,6 +304,7 @@ impl SessionStorage for MemorySessionStorage {
     }
 
     async fn save_session(&self, session: &StoredSession) -> Result<()> {
+        self.called();
         self.sessions
             .borrow_mut()
             .insert(session.session_nonce.clone(), session.clone());
@@ -278,6 +321,7 @@ impl SessionStorage for MemorySessionStorage {
         nonce: &str,
         _ttl_seconds: Option<u64>,
     ) -> Result<bool> {
+        self.called();
         if self.fail_consume.get() {
             return Err(crate::error::AuthCloudflareError::KvError(
                 "injected consume fault".to_string(),
@@ -292,6 +336,7 @@ impl SessionStorage for MemorySessionStorage {
     }
 
     async fn release_nonce(&self, scope: &str, nonce: &str) -> Result<()> {
+        self.called();
         if self.fail_release.get() {
             return Err(crate::error::AuthCloudflareError::KvError(
                 "injected release fault".to_string(),
@@ -308,9 +353,20 @@ impl SessionStorage for MemorySessionStorage {
 mod tests {
     use super::*;
 
-    /// A backend that does not override the combined hot-path
-    /// call answers "not supported", and the middleware keeps its two-step
-    /// order (`get_session`, then `try_consume_nonce`) for it.
+    /// A backend that does not override `consume_request_nonce` answers it by
+    /// its `try_consume_nonce`: fresh once, used after, a fault an `Err`.
+    #[tokio::test]
+    async fn a_request_nonce_is_consumed_by_try_consume_nonce_by_default() {
+        let store = MemorySessionStorage::default();
+        let ask = || store.consume_request_nonce("s", "r", Some(60));
+        assert_eq!(ask().await.unwrap(), NonceUse::Fresh);
+        assert_eq!(ask().await.unwrap(), NonceUse::Used);
+        store.fail_consume(true);
+        assert!(ask().await.is_err());
+    }
+
+    /// A backend that does not override the combined call answers "not
+    /// supported".
     #[test]
     fn the_combined_hot_path_call_is_unsupported_by_default() {
         let rt = tokio::runtime::Builder::new_current_thread()

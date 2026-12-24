@@ -99,8 +99,8 @@ class CoinlessWallet extends ProtoWallet {
 }
 
 const mf = new Miniflare({
-  workers: ['door', 'storage'].map(role => ({
-    name: role,
+  workers: ['door', 'storage', 'door-do'].map(name => ({ name, role: name.split('-')[0] })).map(({ name, role }) => ({
+    name,
     modules: true,
     scriptPath: resolve(here, 'door/build/worker/shim.mjs'),
     modulesRules: [
@@ -108,9 +108,10 @@ const mf = new Miniflare({
       { type: 'CompiledWasm', include: ['**/*.wasm'] }
     ],
     compatibilityDate: '2024-01-01',
-    bindings: { ROLE: role },
+    bindings: { ROLE: role, SESSIONS: name === 'door-do' ? 'durable-object' : 'kv' },
+    ...(name === 'door-do' ? { durableObjects: { AUTH_SESSION_STORE: 'AuthSessionStore' } } : {}),
     kvNamespaces: role === 'door'
-      ? { AUTH_SESSIONS: 'door-sessions', PREFIXES: 'door-prefixes' }
+      ? { AUTH_SESSIONS: `${name}-sessions`, PREFIXES: 'door-prefixes' }
       : { AUTH_SESSIONS: 'storage-sessions' },
     ...(role === 'door' ? { d1Databases: { CLAIMS: 'door-claims' } } : {}),
     ...(role === 'door' ? { outboundService: 'storage' } : {})
@@ -496,6 +497,122 @@ try {
       assert.equal(response.status, 200, `${length}: ${await response.clone().text()}`)
       assert.equal((await json(response)).yourNonce, nonce)
     }
+  })
+
+  // The two doors: sessions in KV, and in the Durable Object store.
+  const DOORS = ['door', 'door-do']
+  const askDoor = async (door, url, init) => await (await mf.getWorker(door)).fetch(String(url), init)
+  const refusedAs = async (response, status, code) => {
+    const text = await response.text()
+    assert.equal(response.status, status, text)
+    assert.equal(JSON.parse(text).code, code)
+    return JSON.parse(text)
+  }
+  /** The reference client's own general request at `door`, as it left the client: never sent. */
+  const generalRequest = async door => {
+    let general
+    const holding = async (url, init = {}) => {
+      if (String(url).endsWith('/.well-known/auth')) return await askDoor(door, url, init)
+      general = { url: String(url), init }
+      throw new Error('held')
+    }
+    await assert.rejects(new AuthFetch(new CoinlessWallet(), undefined, undefined, undefined, {}, holding).fetch(`${DOOR}/paid`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ask: 'a lighthouse' }),
+      allowPayments: false
+    }))
+    assert.ok(general, 'the client wrote its request')
+    return (changed = {}) => {
+      const headers = new Headers(general.init.headers)
+      for (const [name, value] of Object.entries(changed)) headers.set(name, value)
+      return [door, general.url, { ...general.init, headers: Object.fromEntries(headers) }]
+    }
+  }
+  const nonceOf = bytes => Utils.toBase64(Array.from(randomBytes(bytes)))
+  const NOT_NONCES = [nonceOf(65), 'not base64!']
+
+  // The nonces a request carries: base64 of at most 64 bytes, or the caller's
+  // 400 ERR_AUTH_MALFORMED (the reference's code and status, auth-express-
+  // middleware/src/index.ts:926-937 at 57c5f130). The request is then served
+  // with the nonces its client wrote.
+  await check('a nonce over-long or not base64: 400 ERR_AUTH_MALFORMED; the request as written: served', async () => {
+    for (const door of DOORS) {
+      const request = await generalRequest(door)
+      for (const name of ['x-bsv-auth-nonce', 'x-bsv-auth-your-nonce']) {
+        for (const nonce of NOT_NONCES) {
+          const body = await refusedAs(await askDoor(...request({ [name]: nonce })), 400, 'ERR_AUTH_MALFORMED')
+          assert.ok(body.description.includes(name), body.description)
+        }
+      }
+      await refusedAs(await askDoor(...request()), 402, 'ERR_PAYMENT_REQUIRED')
+    }
+  })
+
+  await check('a handshake\'s nonce over-long or not base64, or its body over 1 MiB: 400 ERR_AUTH_MALFORMED, no session kept', async () => {
+    for (const door of DOORS) {
+      const kv = await mf.getKVNamespace('AUTH_SESSIONS', door)
+      const kept = async () => (await kv.list()).keys.length
+      const before = await kept()
+      const handshake = async (initialNonce, more = {}) => await askDoor(door, `${DOOR}/.well-known/auth`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          version: '0.1',
+          messageType: 'initialRequest',
+          identityKey: PrivateKey.fromRandom().toPublicKey().toString(),
+          initialNonce,
+          requestedCertificates: { certifiers: [], types: {} },
+          ...more
+        })
+      })
+      for (const nonce of NOT_NONCES) await refusedAs(await handshake(nonce), 400, 'ERR_AUTH_MALFORMED')
+      await refusedAs(await handshake(nonceOf(48), { padding: 'x'.repeat(1024 * 1024) }), 400, 'ERR_AUTH_MALFORMED')
+      assert.equal(await kept(), before)
+      const taken = await handshake(nonceOf(48))
+      assert.equal(taken.status, 200, await taken.text())
+      assert.ok(await kept() > before)
+    }
+  })
+
+  // A request's nonce is used once its signature verifies (Peer.ts:1424-1435
+  // at 57c5f130): a request refused at its signature leaves it unused.
+  await check('a request refused at its signature leaves its nonce unused; a used nonce is refused', async () => {
+    for (const door of DOORS) {
+      const request = await generalRequest(door)
+      const [, , { headers }] = request()
+      const signature = headers['x-bsv-auth-signature']
+      const other = signature.slice(0, -2) + (signature.endsWith('00') ? '01' : '00')
+      await refusedAs(await askDoor(...request({ 'x-bsv-auth-signature': other })), 401, 'ERR_INVALID_AUTH')
+      await refusedAs(await askDoor(...request()), 402, 'ERR_PAYMENT_REQUIRED')
+      await refusedAs(await askDoor(...request()), 401, 'ERR_REPLAYED_REQUEST')
+    }
+  })
+
+  // The Durable Object's cell is bounded in bytes, inside the platform's
+  // 128 KiB for one value: a nonce it has no room for is the caller's 400,
+  // and the session is served on.
+  await check('a session\'s cell at its byte bound: 400 ERR_AUTH_MALFORMED, then the same request served', async () => {
+    const request = await generalRequest('door-do')
+    const objects = await mf.getDurableObjectNamespace('AUTH_SESSION_STORE', 'door-do')
+    const cell = objects.get(objects.idFromName(request()[2].headers['x-bsv-auth-your-nonce']))
+    const post = async (path, nonce) =>
+      await cell.fetch(`https://auth-session-store${path}`, { method: 'POST', body: JSON.stringify({ nonce, ttl_seconds: 3600 }) })
+    const filler = []
+    for (let size = 120_000; size >= 1;) {
+      const nonce = String(filler.length % 10).repeat(size)
+      const answer = await post('/consume', nonce)
+      await answer.text()
+      if (answer.status === 200) filler.push(nonce)
+      else {
+        assert.equal(answer.status, 413)
+        size = Math.floor(size / 2)
+      }
+    }
+    await refusedAs(await askDoor(...request()), 400, 'ERR_AUTH_MALFORMED')
+    assert.equal((await post('/release', filler[0])).status, 204)
+    await refusedAs(await askDoor(...request()), 402, 'ERR_PAYMENT_REQUIRED')
+    return `${filler.reduce((sum, nonce) => sum + nonce.length, 0)} characters of nonces held`
   })
 
   // The storage client's typed error: the storage server's refusal of a

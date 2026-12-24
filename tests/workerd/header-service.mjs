@@ -31,6 +31,11 @@ const URL_BASE = 'https://headers.test'
  * height held; a status; `malformed` or `error`; with none it has no such
  * route. `reads` is how many single reads it answers before it answers 429.
  * `retryAfter` is the `Retry-After` of its 429, when it names one.
+ *
+ * Four answers a door does not wait for or read to their end, as `mode` or as
+ * `many`: `silent` (no answer), `stalled` (a body that begins and never ends),
+ * `long` (the right answer, then spaces past the door's bound) and `endless`
+ * (a body that keeps coming).
  */
 const STUB = `
 let mode = 'none', header = {}, asked = [], bodies = [], held = {}, many = null, reads = null, retryAfter = null
@@ -39,6 +44,18 @@ const refused = status => new Response('no', {
 })
 /** An 80-byte header carrying \`root\` (display hex), as hex. */
 const headerHex = root => '01000000' + '00'.repeat(32) + root.match(/../g).reverse().join('') + '00'.repeat(12)
+const forever = () => new Promise(resolve => setTimeout(resolve, 120000))
+const spaces = new Uint8Array(65536).fill(32)
+/** \`right\`'s text under a mode that has no end the door reads, or none. */
+const unended = async (kind, right) => {
+  if (kind === 'silent') { await forever(); return new Response('late') }
+  if (kind === 'long') return new Response(right + ' '.repeat(262144))
+  if (kind !== 'stalled' && kind !== 'endless') return null
+  return new Response(new ReadableStream({
+    start: controller => controller.enqueue(new TextEncoder().encode(right)),
+    pull: async controller => { if (kind === 'stalled') await forever(); else controller.enqueue(spaces.slice()) }
+  }))
+}
 export default {
   async fetch (request) {
     const url = new URL(request.url)
@@ -58,8 +75,9 @@ export default {
       if (/^[0-9]+$/.test(many)) return refused(Number(many))
       if (many === 'malformed') return new Response('<html>')
       if (many === 'error') return Response.json({ status: 'error', value: null })
-      return success(JSON.parse(body).heights.filter(height => height in held)
-        .map(height => ({ height, hex: headerHex(held[height]) })))
+      const headers = JSON.parse(body).heights.filter(height => height in held)
+        .map(height => ({ height, hex: headerHex(held[height]) }))
+      return await unended(many, JSON.stringify({ status: 'success', value: headers })) ?? success(headers)
     }
     if (reads !== null && url.pathname === '/findHeaderHexForHeight' && reads-- <= 0) {
       return refused(429)
@@ -69,6 +87,8 @@ export default {
     if (mode === 'malformed') return new Response('<html>')
     if (mode === 'not-found') return Response.json({ status: 'success' })
     if (mode === 'error') return Response.json({ status: 'error', value: null })
+    const unread = await unended(mode, JSON.stringify({ status: 'success', value: { merkleRoot: header.root } }))
+    if (unread !== null) return unread
     if (url.pathname === '/findChainTipHeaderHex') {
       return success({ height: 967896, time: 1765000000, hash: 'aa'.repeat(32), previousHash: 'bb'.repeat(32) })
     }
@@ -106,7 +126,7 @@ const TIP = '/findChainTipHeaderHex'
 const CASES = [
   ['good', { status: 200, satoshis: 100 }, [HEADER, TIP]],
   ['other-root', { status: 400, code: 'ERR_PAYMENT_INVALID' }, [HEADER]],
-  ...['not-found', 'error', 'malformed', 'throws', '400', '404', '429', '500', '503']
+  ...['not-found', 'error', 'malformed', 'throws', 'silent', 'stalled', 'long', 'endless', '400', '404', '429', '500', '503']
     .map(mode => [mode, { status: 503, code: 'ERR_HEADER_SERVICE_UNAVAILABLE' }, [HEADER]])
 ]
 
@@ -133,7 +153,11 @@ try {
       await (await call(name, '/stub', { method: 'POST', body: JSON.stringify({ mode, header }) })).text()
     }
     const query = url === null ? '' : `?url=${encodeURIComponent(url)}`
+    const asked = Date.now()
     const answer = await (await call(worker, `${path}${query}`)).json()
+    const waited = Date.now() - asked
+    // The door waits 10 seconds for an answer, and no longer.
+    if (['silent', 'stalled'].includes(mode)) assert.ok(waited >= 9_000 && waited < 20_000, `waited ${waited} ms`)
     return {
       answer,
       byName: await (await call('by-name', '/stub')).json(),
@@ -232,7 +256,7 @@ try {
   await manyCheck('300 heights read one at a time, the tenth read answers 429: ten reads, not judged', 300,
     () => ({ many: '404', reads: 9 }), UNANSWERED, { [MANY]: 1, [ONE]: 10 },
     ({ answer }) => assert.match(answer.text, /height 900009/))
-  for (const many of ['429', '400', '500', '503', 'malformed', 'error']) {
+  for (const many of ['429', '400', '500', '503', 'malformed', 'error', 'silent', 'stalled', 'long', 'endless']) {
     await manyCheck(`300 heights, the route for many answers ${many}: no further call, not judged`, 300,
       () => ({ many }), UNANSWERED, { [MANY]: 1 },
       ({ answer }) => assert.match(answer.text, /height 900000/))

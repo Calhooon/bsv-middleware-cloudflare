@@ -37,9 +37,17 @@
 //! SQLite put-if-absent) eliminates windows 1 and 2 entirely; retaining
 //! nonce records for the whole session lifetime eliminates window 3.
 //!
+//! ## A malformed request is the caller's 400 (0.8.5)
+//!
+//! `x-bsv-auth-nonce`, `x-bsv-auth-your-nonce` and the nonces of a handshake
+//! message (`initialNonce` among them) are base64 of at most
+//! [`NONCE_BYTES_LIMIT`] bytes, and a handshake's body is at most
+//! [`HANDSHAKE_BODY_BYTES_LIMIT`] bytes. A request past either is answered
+//! 400 `ERR_AUTH_MALFORMED` before any call to the session store.
+//!
 //! ## Refusals are the middleware's own 401 (0.4.1)
 //!
-//! Every authentication refusal `process_auth*` decides is an
+//! Every other authentication refusal `process_auth*` decides is an
 //! `Ok(AuthResult::Response(..))`: status 401, the body
 //! `{"status":"error","code":..,"description":..}` (the reference's `message`
 //! field for `UNAUTHORIZED`), the CORS headers, unsigned (there is no session
@@ -72,7 +80,7 @@
 //! ```
 
 use crate::error::{AuthCloudflareError, Result};
-use crate::storage::{KvSessionStorage, SessionStorage};
+use crate::storage::{KvSessionStorage, NonceUse, SessionStorage};
 use crate::transport::cloudflare::body_text;
 use crate::transport::{auth_headers, CloudflareTransport, HttpResponseData};
 use crate::types::{current_time_ms, AuthContext, ErrorResponse, StoredSession};
@@ -232,17 +240,32 @@ pub enum AuthResult {
 
 const ORIGINATOR: &str = "bsv-auth-cloudflare";
 
+/// The most bytes a nonce of an auth message decodes to: the per-request
+/// nonce, the session nonce it names and the handshake's own. The
+/// reference's client writes 32 for a request and 48 for a session.
+pub const NONCE_BYTES_LIMIT: usize = 64;
+
+/// The most bytes read of a handshake's body (1 MiB, the figure the
+/// reference's client reads of a handshake's answer). A host's own smaller
+/// `BodyBounds::max_request_body_bytes` holds first, with its 413.
+pub const HANDSHAKE_BODY_BYTES_LIMIT: u64 = 1024 * 1024;
+
 use crate::middleware::session_lane as lane;
 use crate::storage::session_storage::LaneVerifyAsk;
 
 /// Why the door refused a request: rendered by [`refusal_response`] as the
-/// middleware's own 401 (0.4.1). Before, three of these were an `Err` every
+/// middleware's own answer, a 401 (0.4.1) but for a malformed request's 400. Before, three of these were an `Err` every
 /// host rendered as a generic 500, and the clients that re-handshake on 401
 /// only (`AuthFetch` among them) never recovered a stale session. A fault
 /// (storage, the server's own key, the transport, the SDK) is never one of
 /// these: it stays `Err`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AuthRefusal {
+    /// A nonce that is not base64 of at most [`NONCE_BYTES_LIMIT`] bytes, or
+    /// a handshake body over [`HANDSHAKE_BODY_BYTES_LIMIT`], told before any
+    /// call to the session store; or a nonce the session's store has no room
+    /// for → 400 `ERR_AUTH_MALFORMED`, the reason after the reference's text.
+    Malformed(String),
     /// No BRC-104 auth headers and `allow_unauthenticated` is off →
     /// `UNAUTHORIZED` (the reference's body: the `message` field).
     NoAuthHeaders,
@@ -280,13 +303,19 @@ enum RefusalBody {
 }
 
 impl AuthRefusal {
-    /// Every refusal is a 401.
-    const STATUS: u16 = 401;
+    /// The caller's 400 for a malformed request; every other refusal is a 401.
+    fn status(&self) -> u16 {
+        match self {
+            Self::Malformed(_) => 400,
+            _ => 401,
+        }
+    }
 
     /// The wire code (the reference's where it has one; `ERR_REPLAYED_REQUEST`
     /// is this crate's).
     fn code(&self) -> &'static str {
         match self {
+            Self::Malformed(_) => "ERR_AUTH_MALFORMED",
             Self::NoAuthHeaders => "UNAUTHORIZED",
             Self::SessionNotFound => "ERR_SESSION_NOT_FOUND",
             Self::Replayed => "ERR_REPLAYED_REQUEST",
@@ -301,6 +330,9 @@ impl AuthRefusal {
     /// The body's text (the 0.3 wire texts where a 401 already existed).
     fn description(&self) -> String {
         match self {
+            Self::Malformed(reason) => {
+                format!("The authentication request is malformed: {reason}.")
+            }
             Self::NoAuthHeaders => "Mutual-authentication failed!".into(),
             Self::InvalidMessage(reason) | Self::InvalidSignature(reason) => reason.clone(),
             Self::SessionNotFound => "No authenticated session found".into(),
@@ -350,7 +382,7 @@ enum GeneralJudgement {
     /// Verified over its session (the per-request nonce consumed, the
     /// liveness touched): the session the answer is signed for.
     Accepted(StoredSession),
-    /// Refused: the door answers 401 and serves nothing.
+    /// Refused: the door answers the refusal and serves nothing.
     Refused(AuthRefusal),
 }
 
@@ -366,14 +398,71 @@ fn settle(outcome: Result<AuthResult>) -> Result<AuthResult> {
     }
 }
 
-/// Render a refusal as the middleware's own answer: 401, the wire body, the
+/// Render a refusal as the middleware's own answer: its status, the wire body, the
 /// CORS headers, unsigned (there is no session to sign with, as the 0.3 401s
 /// already were). The ONE place a refusal becomes a `Response`.
 fn refusal_response(refusal: &AuthRefusal) -> Result<Response> {
     let response = Response::from_json(&refusal.body())
         .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-        .with_status(AuthRefusal::STATUS);
+        .with_status(refusal.status());
     Ok(add_cors_headers(response))
+}
+
+/// Whether `text` is standard base64 of at most [`NONCE_BYTES_LIMIT`] bytes,
+/// its padding whole or left out.
+fn is_nonce_shaped(text: &str) -> bool {
+    // The longest text of that many bytes, padding included.
+    if text.len() > NONCE_BYTES_LIMIT.div_ceil(3) * 4 {
+        return false;
+    }
+    let digits = text.trim_end_matches('=');
+    let padding = text.len() - digits.len();
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        && digits.len() % 4 != 1
+        && (padding == 0 || (padding <= 2 && text.len() % 4 == 0))
+        && digits.len() * 3 / 4 <= NONCE_BYTES_LIMIT
+}
+
+/// The refusal of a message one of whose nonces is not of a nonce's shape:
+/// asked of a general message and of a handshake message before any call to
+/// the session store. A nonce left out is judged later, where it is missed.
+fn malformed_nonce(message: &AuthMessage) -> Option<AuthRefusal> {
+    [
+        ("x-bsv-auth-nonce", &message.nonce),
+        ("x-bsv-auth-your-nonce", &message.your_nonce),
+        ("initialNonce", &message.initial_nonce),
+    ]
+    .into_iter()
+    .find(|(_, nonce)| nonce.as_deref().is_some_and(|n| !is_nonce_shaped(n)))
+    .map(|(name, _)| {
+        AuthRefusal::Malformed(format!(
+            "{name} is not base64 of at most {NONCE_BYTES_LIMIT} bytes"
+        ))
+    })
+}
+
+/// The bounds a handshake's body is read under: the host's, the body itself
+/// at most [`HANDSHAKE_BODY_BYTES_LIMIT`].
+fn handshake_bounds(bounds: BodyBounds) -> BodyBounds {
+    let most = bounds
+        .max_request_body_bytes
+        .min(HANDSHAKE_BODY_BYTES_LIMIT);
+    bounds.with_max_request_body_bytes(most)
+}
+
+/// The malformed refusal of a handshake body the read ended on, where the
+/// handshake's own bound ended it and not the host's.
+fn handshake_body_malformed(refusal: &BodyRefusal, bounds: BodyBounds) -> Option<AuthRefusal> {
+    match refusal {
+        BodyRefusal::TooLarge { budget, .. } if *budget < bounds.max_request_body_bytes => {
+            Some(AuthRefusal::Malformed(format!(
+                "a handshake's body is at most {HANDSHAKE_BODY_BYTES_LIMIT} bytes"
+            )))
+        }
+        _ => None,
+    }
 }
 
 /// Render a body the layer did not read (or stopped reading): 413
@@ -600,7 +689,7 @@ async fn authenticate<S: SessionStorage + ?Sized>(
     })
 }
 
-/// Judge a general message over the store: the session it names, its
+/// Judge a general message over the store: its nonces' shape, the session it names, its
 /// identity binding (NEW-1), its signature under the SESSION's identity, its
 /// per-request nonce (single-use), then the liveness touch. Every
 /// refusal is a value ([`AuthRefusal`], rendered 401 by the door); `Err` is a
@@ -617,36 +706,22 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
 ) -> Result<GeneralJudgement> {
     use GeneralJudgement::Refused;
 
+    // The nonces' shape, before any call to the session store.
+    if let Some(refusal) = malformed_nonce(message) {
+        return Ok(Refused(refusal));
+    }
+
     // Get session by peer's identity key or nonce
     let identity_key_hex = message.identity_key.to_hex();
     let session_nonce = message.your_nonce.as_ref().or(message.nonce.as_ref());
 
-    // The combined hot path: a backend that answers "is this session live?" and "has
-    // this request nonce been seen?" from ONE place (the Durable Object
-    // backend) answers both in one round trip here; every other backend says
-    // "unsupported" and takes the two-step path below, unchanged. The nonce
-    // is then consumed before the signature check — harmless (an
-    // unverifiable request's nonce is nobody else's) and never weaker.
-    let request_nonce_opt = message.nonce.as_deref().filter(|n| !n.is_empty());
-    let mut combined_fresh: Option<bool> = None;
-    let session = if let Some(nonce) = session_nonce {
-        match request_nonce_opt {
-            Some(rn) => match session_storage
-                .get_session_and_consume(nonce, rn, Some(options.session_ttl_seconds))
+    let session = match session_nonce {
+        Some(nonce) => session_storage.get_session(nonce).await?,
+        None => {
+            session_storage
+                .get_session_by_identity(&identity_key_hex)
                 .await?
-            {
-                Some((s, fresh)) => {
-                    combined_fresh = Some(fresh);
-                    s
-                }
-                None => session_storage.get_session(nonce).await?,
-            },
-            None => session_storage.get_session(nonce).await?,
         }
-    } else {
-        session_storage
-            .get_session_by_identity(&identity_key_hex)
-            .await?
     };
 
     let Some(session) = session else {
@@ -717,9 +792,9 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
     // (unique per session), so identical client nonces across sessions don't
     // collide.
     //
-    // Placement: after signature verification (unauthenticated garbage must
-    // not write to the nonce store) and before ANY side effect (liveness
-    // touch, handler execution).
+    // Placement: after signature verification, whatever the store (the
+    // reference's order too: `Peer.ts:1424-1435` at ts-stack 57c5f130), and
+    // before ANY side effect (liveness touch, handler execution).
     //
     // TTL: the nonce record lives `session_ttl_seconds`. See the module docs
     // for the exact residual-replay window this leaves under KV and under
@@ -736,20 +811,21 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
     // silently disable replay protection. Each nonce key is unique, so this
     // write cannot hit Cloudflare KV's ~1-write/sec/key limit the way the
     // (shared-key) liveness touch could.
-    let nonce_fresh = match combined_fresh {
-        Some(fresh) => fresh, // consumed in the one-round-trip read above (W-D)
-        None => {
-            session_storage
-                .try_consume_nonce(
-                    &session.session_nonce,
-                    request_nonce,
-                    Some(options.session_ttl_seconds),
-                )
-                .await?
+    match session_storage
+        .consume_request_nonce(
+            &session.session_nonce,
+            request_nonce,
+            Some(options.session_ttl_seconds),
+        )
+        .await?
+    {
+        NonceUse::Fresh => {}
+        NonceUse::Used => return Ok(Refused(AuthRefusal::Replayed)),
+        NonceUse::PastBound => {
+            return Ok(Refused(AuthRefusal::Malformed(
+                "x-bsv-auth-nonce is longer than the session has room for".into(),
+            )))
         }
-    };
-    if !nonce_fresh {
-        return Ok(Refused(AuthRefusal::Replayed));
     }
 
     // Update session last activity (but NOT peer_nonce).
@@ -955,9 +1031,16 @@ async fn handle_handshake_request<S: SessionStorage + ?Sized>(
     // The body, bounded and counted, before any session or signature work:
     // the declared length, then the read, each chunk charged to the total,
     // within the deadline.
-    let body = match CloudflareTransport::read_body(&mut req, bounds).await? {
+    let body = match CloudflareTransport::read_body(&mut req, handshake_bounds(bounds)).await? {
         Ok(body) => body,
-        Err(refusal) => return Ok(AuthResult::Response(body_refusal_response(&refusal)?)),
+        Err(refusal) => {
+            return Ok(AuthResult::Response(
+                match handshake_body_malformed(&refusal, bounds) {
+                    Some(malformed) => refusal_response(&malformed)?,
+                    None => body_refusal_response(&refusal)?,
+                },
+            ))
+        }
     };
 
     // Parse the handshake message from body
@@ -965,6 +1048,11 @@ async fn handle_handshake_request<S: SessionStorage + ?Sized>(
         AuthCloudflareError::InvalidAuthentication(format!("Invalid auth message: {}", e))
     })?;
     drop(body);
+
+    // The nonces' shape, before any call to the session store.
+    if let Some(refusal) = malformed_nonce(&message) {
+        return Ok(AuthResult::Response(refusal_response(&refusal)?));
+    }
 
     match message.message_type {
         MessageType::InitialRequest => {
@@ -1657,6 +1745,7 @@ pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
     let why = || "why".to_string();
     let mut errors = Vec::new();
     for refusal in [
+        AuthRefusal::Malformed(why()),
         AuthRefusal::NoAuthHeaders,
         AuthRefusal::InvalidMessage(why()),
         AuthRefusal::SessionNotFound,
@@ -1667,7 +1756,8 @@ pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
         AuthRefusal::Replayed,
     ] {
         match refusal {
-            AuthRefusal::NoAuthHeaders
+            AuthRefusal::Malformed(_)
+            | AuthRefusal::NoAuthHeaders
             | AuthRefusal::InvalidMessage(_)
             | AuthRefusal::SessionNotFound
             | AuthRefusal::SessionNotAuthenticated
@@ -1677,7 +1767,7 @@ pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
             | AuthRefusal::Replayed => {}
         }
         let body = serde_json::to_value(refusal.body()).unwrap();
-        errors.push((AuthRefusal::STATUS, refusal.code(), body));
+        errors.push((refusal.status(), refusal.code(), body));
     }
     for refusal in [
         BodyRefusal::TooLarge {
@@ -2411,10 +2501,11 @@ mod tests {
     // 0.4.1: an authentication refusal is the door's own 401, never an Err
     // ===========================================
 
+    use crate::storage::do_session::SessionCell;
     use crate::storage::session_storage::MemorySessionStorage;
 
-    const SERVER_SESSION_NONCE: &str = "server-session-nonce";
-    const CLIENT_HANDSHAKE_NONCE: &str = "client-handshake-nonce";
+    const SERVER_SESSION_NONCE: &str = "c2VydmVyLXNlc3Npb24tbm9uY2U=";
+    const CLIENT_HANDSHAKE_NONCE: &str = "Y2xpZW50LWhhbmRzaGFrZS1ub25jZQ==";
     const OTHER_KEY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000003";
 
     /// The server's record of the session `client_hex`'s handshake opened.
@@ -2482,14 +2573,14 @@ mod tests {
     #[tokio::test]
     async fn an_honest_general_message_is_accepted_and_its_nonce_consumed() {
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
-        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "nonce-1");
+        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bm9uY2UtMQ==");
         match judge(&store, &msg).await.unwrap() {
             GeneralJudgement::Accepted(session) => {
                 assert_eq!(session.peer_identity_key, test_key(CLIENT_KEY_HEX).to_hex());
             }
             GeneralJudgement::Refused(r) => panic!("refused: {r:?}"),
         }
-        assert!(store.is_consumed(SERVER_SESSION_NONCE, "nonce-1"));
+        assert!(store.is_consumed(SERVER_SESSION_NONCE, "bm9uY2UtMQ=="));
         // The liveness touch (past the half-TTL mark) wrote the caller's clock.
         let touched = store
             .get_session(SERVER_SESSION_NONCE)
@@ -2505,7 +2596,7 @@ mod tests {
     async fn a_message_naming_another_identity_is_refused_401_not_err() {
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
         // The attacker names its own key and signs honestly for it.
-        let msg = general_message(OTHER_KEY_HEX, OTHER_KEY_HEX, "nonce-1");
+        let msg = general_message(OTHER_KEY_HEX, OTHER_KEY_HEX, "bm9uY2UtMQ==");
         let refusal = refused(judge(&store, &msg).await);
         assert_eq!(refusal, AuthRefusal::IdentityNotSessions);
         assert_eq!(refusal.code(), "ERR_INVALID_AUTH");
@@ -2524,7 +2615,7 @@ mod tests {
     async fn a_bad_or_missing_signature_is_refused_401_not_err() {
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
         // Another key's signature under the session's identity.
-        let forged = general_message(CLIENT_KEY_HEX, OTHER_KEY_HEX, "nonce-1");
+        let forged = general_message(CLIENT_KEY_HEX, OTHER_KEY_HEX, "bm9uY2UtMQ==");
         let refusal = refused(judge(&store, &forged).await);
         assert!(
             matches!(refusal, AuthRefusal::InvalidSignature(_)),
@@ -2533,14 +2624,14 @@ mod tests {
         assert_eq!(refusal.code(), "ERR_INVALID_AUTH");
         assert_eq!(refusal.description(), "Invalid message signature");
         // A tampered payload.
-        let mut tampered = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "nonce-2");
+        let mut tampered = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bm9uY2UtMg==");
         tampered.payload = Some(vec![9, 9, 9]);
         assert!(matches!(
             refused(judge(&store, &tampered).await),
             AuthRefusal::InvalidSignature(_)
         ));
         // No signature at all (the core's "Message not signed" was an Err too).
-        let mut unsigned = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "nonce-3");
+        let mut unsigned = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bm9uY2UtMw==");
         unsigned.signature = None;
         let refusal = refused(judge(&store, &unsigned).await);
         assert_eq!(
@@ -2557,7 +2648,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_whose_handshake_never_completed_is_refused_401_not_err() {
         let store = store_with(session_for(CLIENT_KEY_HEX, false)).await;
-        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "nonce-1");
+        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bm9uY2UtMQ==");
         let refusal = refused(judge(&store, &msg).await);
         assert_eq!(refusal, AuthRefusal::SessionNotAuthenticated);
         assert_eq!(refusal.code(), "ERR_INVALID_AUTH");
@@ -2567,7 +2658,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_session_is_refused_session_not_found() {
         let store = MemorySessionStorage::default();
-        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "nonce-1");
+        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bm9uY2UtMQ==");
         let refusal = refused(judge(&store, &msg).await);
         assert_eq!(refusal, AuthRefusal::SessionNotFound);
         assert_eq!(refusal.code(), "ERR_SESSION_NOT_FOUND");
@@ -2587,7 +2678,7 @@ mod tests {
     #[tokio::test]
     async fn a_replayed_nonce_is_refused_replayed_request() {
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
-        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "nonce-1");
+        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bm9uY2UtMQ==");
         assert!(matches!(
             judge(&store, &msg).await.unwrap(),
             GeneralJudgement::Accepted(_)
@@ -2598,24 +2689,272 @@ mod tests {
         assert_eq!(store.consumed_count(), 1);
     }
 
+    /// A text that is base64 of `bytes` bytes.
+    fn nonce_of(bytes: usize) -> String {
+        bsv_sdk::primitives::to_base64(&vec![0xA5; bytes])
+    }
+
+    /// A nonce over-long, and three that are not base64.
+    fn not_nonces() -> [String; 4] {
+        [
+            nonce_of(NONCE_BYTES_LIMIT + 1),
+            "not base64!".into(),
+            "nonce-1".into(),
+            "QUJD=".into(),
+        ]
+    }
+
+    /// The shape: base64 of at most 64 bytes, the reference's 32 and 48
+    /// among them, the padding whole or left out.
+    #[test]
+    fn a_nonce_is_base64_of_at_most_64_bytes() {
+        for bytes in 0..=NONCE_BYTES_LIMIT {
+            let text = nonce_of(bytes);
+            assert!(is_nonce_shaped(&text), "{bytes} bytes");
+            assert!(is_nonce_shaped(text.trim_end_matches('=')), "{bytes} bytes");
+        }
+        for bytes in [65, 66, 67, 96, 4096] {
+            let text = nonce_of(bytes);
+            assert!(!is_nonce_shaped(&text), "{bytes} bytes");
+            assert!(!is_nonce_shaped(text.trim_end_matches('=')), "{bytes}");
+        }
+        for text in not_nonces().iter().map(String::as_str).chain([
+            "A", "AAAAA", "AA=", "A===", "====", "AA=A", "AAA-", "AAA_", " AAA", "AAA\n",
+        ]) {
+            assert!(!is_nonce_shaped(text), "{text:?}");
+        }
+    }
+
+    /// `x-bsv-auth-nonce`, over-long or not base64: 400 `ERR_AUTH_MALFORMED`,
+    /// the session store never called.
+    #[tokio::test]
+    async fn a_malformed_auth_nonce_is_the_callers_400_before_any_storage_call() {
+        for nonce in not_nonces() {
+            let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
+            let calls = store.calls();
+            let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, &nonce);
+            let refusal = refused(judge(&store, &msg).await);
+            assert_eq!(refusal.status(), 400, "{nonce}");
+            assert_eq!(refusal.code(), "ERR_AUTH_MALFORMED");
+            assert_eq!(
+                refusal.description(),
+                "The authentication request is malformed: x-bsv-auth-nonce is not base64 of \
+                 at most 64 bytes."
+            );
+            assert_eq!(store.calls(), calls, "no call to the session store");
+        }
+    }
+
+    /// `x-bsv-auth-your-nonce`, over-long or not base64: the same.
+    #[tokio::test]
+    async fn a_malformed_your_nonce_is_the_callers_400_before_any_storage_call() {
+        for nonce in not_nonces() {
+            let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
+            let calls = store.calls();
+            let mut msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bm9uY2UtMQ==");
+            msg.your_nonce = Some(nonce.clone());
+            let refusal = refused(judge(&store, &msg).await);
+            assert_eq!(refusal.status(), 400, "{nonce}");
+            assert_eq!(refusal.code(), "ERR_AUTH_MALFORMED");
+            assert!(refusal.description().contains("x-bsv-auth-your-nonce"));
+            assert_eq!(store.calls(), calls, "no call to the session store");
+        }
+    }
+
+    /// The handshake's `initialNonce`, over-long or not base64: the same
+    /// refusal, told ahead of the handlers that hold the store (their order
+    /// is `each_place_bounds_the_body_before_any_session_or_signature_work`).
+    #[test]
+    fn a_malformed_initial_nonce_is_the_callers_400_before_any_storage_call() {
+        for nonce in not_nonces() {
+            let mut msg = AuthMessage::new(MessageType::InitialRequest, test_key(CLIENT_KEY_HEX));
+            msg.initial_nonce = Some(nonce.clone());
+            let refusal = malformed_nonce(&msg).unwrap_or_else(|| panic!("{nonce}: taken"));
+            assert_eq!(refusal.status(), 400);
+            assert_eq!(refusal.code(), "ERR_AUTH_MALFORMED");
+            assert!(refusal.description().contains("initialNonce"));
+        }
+        for bytes in [32, 48] {
+            let mut msg = AuthMessage::new(MessageType::InitialRequest, test_key(CLIENT_KEY_HEX));
+            msg.initial_nonce = Some(nonce_of(bytes));
+            assert_eq!(malformed_nonce(&msg), None, "{bytes} bytes");
+        }
+    }
+
+    /// A handshake's body is read to 1 MiB; one over it is the caller's 400,
+    /// and a host's own smaller bound keeps its 413.
+    #[test]
+    fn a_handshakes_body_is_bounded_and_past_it_the_callers_400() {
+        use crate::transport::cloudflare::read_untimed;
+        use bsv_middleware_core::body_bound::BodyLedger;
+        let count: &'static BodyLedger = Box::leak(Box::new(BodyLedger::new()));
+        let read = |bounds: BodyBounds, declared: bool, len: usize| {
+            let declared = declared.then(|| len.to_string());
+            futures::executor::block_on(read_untimed(
+                count,
+                declared.as_deref(),
+                handshake_bounds(bounds),
+                || {
+                    Ok(Some(futures::stream::iter(vec![Ok::<_, String>(vec![
+                        7u8;
+                        len
+                    ])])))
+                },
+            ))
+            .unwrap()
+            .map(|body| body.len())
+        };
+        let limit = HANDSHAKE_BODY_BYTES_LIMIT as usize;
+        let hosts = BodyBounds::default();
+        for declared in [true, false] {
+            assert_eq!(read(hosts, declared, limit), Ok(limit));
+            let over = read(hosts, declared, limit + 1).unwrap_err();
+            let refusal = handshake_body_malformed(&over, hosts).expect("the caller's 400");
+            assert_eq!(refusal.status(), 400);
+            assert_eq!(refusal.code(), "ERR_AUTH_MALFORMED");
+            let smaller = hosts.with_max_request_body_bytes(64);
+            let over = read(smaller, declared, 65).unwrap_err();
+            assert_eq!(over.status(), 413);
+            assert_eq!(handshake_body_malformed(&over, smaller), None);
+        }
+        assert_eq!(count.held(), 0);
+    }
+
+    /// The Durable Object's cell behind the door: one session's
+    /// [`SessionCell`], asked as `DoSessionStorage` asks its object.
+    struct CellStore(std::cell::RefCell<SessionCell>);
+
+    #[async_trait::async_trait(?Send)]
+    impl SessionStorage for CellStore {
+        async fn get_session(&self, _: &str) -> Result<Option<StoredSession>> {
+            Ok(self.0.borrow().get(NOW_MS).cloned())
+        }
+        async fn get_session_by_identity(&self, _: &str) -> Result<Option<StoredSession>> {
+            Ok(None)
+        }
+        async fn save_session(&self, session: &StoredSession) -> Result<()> {
+            self.0.borrow_mut().save(session.clone(), 3_600, NOW_MS);
+            Ok(())
+        }
+        async fn update_session(&self, session: &StoredSession) -> Result<()> {
+            self.save_session(session).await
+        }
+        async fn try_consume_nonce(&self, _: &str, n: &str, ttl: Option<u64>) -> Result<bool> {
+            Ok(self.0.borrow_mut().consume(n, ttl, NOW_MS))
+        }
+        async fn consume_request_nonce(
+            &self,
+            _: &str,
+            n: &str,
+            ttl: Option<u64>,
+        ) -> Result<NonceUse> {
+            Ok(self.0.borrow_mut().consume_bounded(n, ttl, NOW_MS))
+        }
+        async fn release_nonce(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn get_session_and_consume(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<u64>,
+        ) -> Result<Option<(Option<StoredSession>, bool)>> {
+            panic!("the door asks the session, then the signature, then the nonce")
+        }
+    }
+
+    async fn cell_store() -> CellStore {
+        let store = CellStore(Default::default());
+        let mut session = session_for(CLIENT_KEY_HEX, true);
+        session.last_update = NOW_MS;
+        store.save_session(&session).await.unwrap();
+        store
+    }
+
+    async fn judge_cell(store: &CellStore, msg: &AuthMessage) -> Result<GeneralJudgement> {
+        judge_general_message(&test_wallet(SERVER_KEY_HEX), msg, store, &door(), NOW_MS).await
+    }
+
+    /// A request refused at its signature leaves the session's cell as it
+    /// was, and the nonce it carried is still the client's to use; a nonce
+    /// used is refused the second time.
+    #[tokio::test]
+    async fn a_request_refused_at_its_signature_leaves_the_sessions_cell_as_it_was() {
+        let store = cell_store().await;
+        let before = store.0.borrow().clone();
+        let nonce = nonce_of(32);
+        let forged = general_message(CLIENT_KEY_HEX, OTHER_KEY_HEX, &nonce);
+        let refusal = refused(judge_cell(&store, &forged).await);
+        assert!(matches!(refusal, AuthRefusal::InvalidSignature(_)));
+        assert_eq!(*store.0.borrow(), before);
+        let honest = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, &nonce);
+        assert!(matches!(
+            judge_cell(&store, &honest).await.unwrap(),
+            GeneralJudgement::Accepted(_)
+        ));
+        assert_eq!(
+            refused(judge_cell(&store, &honest).await),
+            AuthRefusal::Replayed
+        );
+        assert_eq!(store.0.borrow().consumed.len(), 1);
+    }
+
+    /// A cell at its byte bound answers the next nonce it has no room for
+    /// 400, unchanged, and goes on serving the session.
+    #[tokio::test]
+    async fn a_cell_at_its_byte_bound_answers_an_over_long_nonce_400_and_goes_on_serving() {
+        let store = cell_store().await;
+        store.0.borrow_mut().fill_leaving(nonce_of(32).len() + 17);
+        let before = store.0.borrow().clone();
+        let long = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, &nonce_of(NONCE_BYTES_LIMIT));
+        let refusal = refused(judge_cell(&store, &long).await);
+        assert_eq!(refusal.status(), 400);
+        assert_eq!(refusal.code(), "ERR_AUTH_MALFORMED");
+        assert_eq!(*store.0.borrow(), before, "the cell as it was");
+        let next = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, &nonce_of(32));
+        assert!(matches!(
+            judge_cell(&store, &next).await.unwrap(),
+            GeneralJudgement::Accepted(_)
+        ));
+    }
+
+    /// Whatever the store, the door asks the session, then the signature,
+    /// then the nonce: the one order the general path is written in.
+    #[test]
+    fn the_nonce_is_consumed_after_the_signature_verifies_in_every_store() {
+        let whole = include_str!("auth.rs");
+        let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
+        let judge = fn_body(src, "async fn judge_general_message_digest<");
+        let at = |step: &str| judge.find(step).unwrap_or_else(|| panic!("{step}"));
+        assert!(at("malformed_nonce(message)") < at("session_storage.get_session(nonce)"));
+        assert!(at("session_storage.get_session(nonce)") < at("match signature_valid {"));
+        assert!(at("match signature_valid {") < at(".consume_request_nonce("));
+        assert!(!judge.contains("get_session_and_consume"));
+    }
+
     /// The compatibility proof: a storage fault is still an `Err` (the host's
     /// 500), never dressed as a refusal; replay protection fails closed.
     #[tokio::test]
     async fn a_storage_fault_is_still_an_err_never_a_refusal() {
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
         store.fail_consume(true);
-        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "nonce-1");
+        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bm9uY2UtMQ==");
         let err = judge(&store, &msg).await.unwrap_err();
         assert!(matches!(err, AuthCloudflareError::KvError(_)), "{err:?}");
         assert_eq!(err.status_code(), 500);
     }
 
-    /// Every refusal is a 401 with the code the reference (or the 0.3 wire)
+    /// Every refusal is a 401 (a malformed request's a 400) with the code the reference (or the 0.3 wire)
     /// gave it, and the door settles exactly the 401-class errors raised
     /// below it: the class `AuthCloudflareError::status_code` has declared.
     #[test]
-    fn every_refusal_is_a_401_with_its_code_and_only_the_401_class_settles() {
+    fn every_refusal_has_its_status_and_code_and_only_the_401_class_settles() {
         let table = [
+            (
+                AuthRefusal::Malformed("why".into()),
+                "ERR_AUTH_MALFORMED",
+                "The authentication request is malformed: why.",
+            ),
             (
                 AuthRefusal::NoAuthHeaders,
                 "UNAUTHORIZED",
@@ -2657,8 +2996,12 @@ mod tests {
                 "The request nonce has already been used (replay rejected).",
             ),
         ];
-        assert_eq!(AuthRefusal::STATUS, 401);
         for (refusal, code, description) in table {
+            let status = match refusal {
+                AuthRefusal::Malformed(_) => 400,
+                _ => 401,
+            };
+            assert_eq!(refusal.status(), status, "{refusal:?}");
             assert_eq!(refusal.code(), code, "{refusal:?}");
             assert_eq!(refusal.description(), description, "{refusal:?}");
         }
@@ -2700,10 +3043,10 @@ mod tests {
     }
 
     /// Structural: every door answers through `settle` (the general path, and
-    /// the lane's handshake call), the ONE renderer sets 401 and appends CORS,
+    /// the lane's handshake call), the ONE renderer sets the refusal's status and appends CORS,
     /// and no refusal is raised as an `Err` inside the general path.
     #[test]
-    fn every_refusal_leaves_the_door_as_a_401_response_with_cors() {
+    fn every_refusal_leaves_the_door_as_a_response_with_cors() {
         fn body_of<'a>(src: &'a str, name: &str) -> &'a str {
             let from = &src[src.find(name).unwrap_or_else(|| panic!("{name}"))..];
             &from[..from.find("\n}\n").unwrap()]
@@ -2731,9 +3074,9 @@ mod tests {
         );
         let render = body_of(src, "fn refusal_response(");
         assert!(
-            render.contains(".with_status(AuthRefusal::STATUS)")
+            render.contains(".with_status(refusal.status())")
                 && render.contains("add_cors_headers(response)"),
-            "one renderer: 401 + CORS"
+            "one renderer: the refusal's status + CORS"
         );
         assert_eq!(
             src.matches(".with_status(401)").count(),
@@ -2762,7 +3105,7 @@ mod tests {
     async fn digest_authenticates_without_a_payload_copy_and_keeps_replay_protection() {
         use bsv_sdk::primitives::hash::sha256;
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
-        let mut message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "digest-nonce");
+        let mut message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "ZGlnZXN0LW5vbmNl");
         let digest: [u8; 32] = sha256(&message.signing_data());
         message.payload = None;
         let wallet = test_wallet(SERVER_KEY_HEX);
@@ -3051,7 +3394,7 @@ mod tests {
             other => panic!("refused unsigned: {other:?}"),
         }
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
-        let mut unsigned = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "unsigned-nonce");
+        let mut unsigned = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "dW5zaWduZWQtbm9uY2U=");
         unsigned.signature = None;
         match judge(&store, &unsigned).await {
             Ok(GeneralJudgement::Refused(refusal)) => {
@@ -3368,7 +3711,8 @@ mod tests {
         // reference bound the boundary): the door reads it too.
         let body = b"--b\r\n\r\n1\r\n--b--\r\n";
         let request_id = [9u8; 32];
-        let mut message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "media-type-nonce");
+        let mut message =
+            general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bWVkaWEtdHlwZS1ub25jZQ==");
         message.payload = Some(bsv_middleware_core::brc104::build_request_payload(
             &request_id,
             "POST",
@@ -3446,7 +3790,8 @@ mod tests {
             "multipart/form-data; boundary=b; boundary=b",
             "multipart/form-data; boundary=\"b;c\"",
         ] {
-            let message = signed_by_media_type_alone(&request_id, "changed-boundary-nonce", body);
+            let message =
+                signed_by_media_type_alone(&request_id, "Y2hhbmdlZC1ib3VuZGFyeS1ub25jZQ==", body);
             let judged = judged_at_the_door(
                 &message,
                 &request_id,
@@ -3495,7 +3840,8 @@ mod tests {
                 &b"--b\r\n\r\n1\r\n--b--\r\n"[..],
             ),
         ] {
-            let message = signed_by_media_type_alone(&request_id, "true-boundary-nonce", body);
+            let message =
+                signed_by_media_type_alone(&request_id, "dHJ1ZS1ib3VuZGFyeS1ub25jZQ==", body);
             let judged = judged_at_the_door(
                 &message,
                 &request_id,
@@ -3534,7 +3880,7 @@ mod tests {
                 &b"--b--\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n"[..],
             ),
         ] {
-            let message = signed_by_media_type_alone(&request_id, "prefix-boundary-nonce", body);
+            let message = signed_by_media_type_alone(&request_id, "cHJlZml4LWJvdW5kYXJ5LW5vbmNl", body);
             let judged = judged_at_the_door(
                 &message,
                 &request_id,
@@ -3558,7 +3904,8 @@ mod tests {
             ("multipart/form-data; boundary=b", &b"--b--"[..]),
             ("multipart/form-data; boundary=b", &b"--b--\r\n"[..]),
         ] {
-            let message = signed_by_media_type_alone(&request_id, "true-boundary-nonce", body);
+            let message =
+                signed_by_media_type_alone(&request_id, "dHJ1ZS1ib3VuZGFyeS1ub25jZQ==", body);
             let judged = judged_at_the_door(
                 &message,
                 &request_id,
@@ -3716,7 +4063,10 @@ mod tests {
         }
         let whole = include_str!("auth.rs");
         let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
-        let read_call = "CloudflareTransport::read_body(&mut req, bounds)";
+        let read_calls = [
+            "CloudflareTransport::read_body(&mut req, bounds)",
+            "CloudflareTransport::read_body(&mut req, handshake_bounds(bounds))",
+        ];
         let places: [(&str, &[&str]); 3] = [
             (
                 "async fn authenticate<",
@@ -3730,6 +4080,7 @@ mod tests {
                 "async fn handle_handshake_request<",
                 &[
                     "serde_json::from_str(",
+                    "malformed_nonce(&message)",
                     "handle_initial_request(",
                     "handle_certificate_response(",
                     "handle_certificate_request(",
@@ -3742,8 +4093,9 @@ mod tests {
         ];
         for (place, later) in places {
             let body = body_of(src, place);
-            let read = body
-                .find(read_call)
+            let read = read_calls
+                .iter()
+                .find_map(|call| body.find(call))
                 .unwrap_or_else(|| panic!("{place}: the bounded read with the host's figures"));
             let refused = read
                 + body[read..]
@@ -3784,7 +4136,7 @@ mod tests {
         use bsv_middleware_core::body_bound::BodyLedger;
         let count: &'static BodyLedger = Box::leak(Box::new(BodyLedger::new()));
         let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
-        let message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "later-nonce");
+        let message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "bGF0ZXItbm9uY2U=");
         let judged = async {
             let body = read_untimed(count, Some("64"), BodyBounds::new(1024, 4096), || {
                 Ok(Some(futures::stream::iter(vec![Ok::<_, String>(vec![

@@ -15,7 +15,8 @@
 //! per-request nonces live in ONE strongly consistent, in-memory object with
 //! transactional storage behind it. The two hot-path questions the middleware
 //! asks per request — "is this session live?" and "has this request nonce been
-//! seen?" — are answered by the SAME object, so the replay guard is an atomic
+//! seen?" — are answered by the SAME object, the second once the request's
+//! signature has verified, so the replay guard is an atomic
 //! put-if-absent and a request costs two same-colo DO round trips (~ms) and no
 //! KV write. Cloudflare KV stays the COLD path: the identity → session index
 //! (the handshake writes it; the no-session-nonce lookup reads it), the cold
@@ -49,7 +50,7 @@
 use crate::error::{AuthCloudflareError, Result};
 use crate::middleware::session_lane::{hex32, HttpCall, LaneRecord, Refusal, LANE_IDLE_MS};
 use crate::storage::kv_session::KvSessionStorage;
-use crate::storage::session_storage::{LaneVerdict, LaneVerifyAsk, SessionStorage};
+use crate::storage::session_storage::{LaneVerdict, LaneVerifyAsk, NonceUse, SessionStorage};
 use crate::types::{current_time_ms, StoredSession};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,11 @@ pub const NONCE_MIN_TTL_SECONDS: u64 = 60;
 /// The most nonces one session cell remembers (≈ 64 KiB of a 128 KiB value at
 /// 44-char nonces); beyond it the earliest-expiring generation is evicted.
 pub const CONSUMED_CAP: usize = 1_024;
+/// The most bytes one session's stored cell holds, counted as its JSON text:
+/// 120 KiB, under the Durable Object's 128 KiB for one value. A session with
+/// [`CONSUMED_CAP`] nonces at the longest the auth door takes (64 bytes, 88
+/// characters) is about 105 KiB.
+pub const CELL_BYTES_LIMIT: usize = 120 * 1024;
 
 /// The pure state one `AuthSessionStore` holds for ONE session nonce.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -175,10 +181,26 @@ impl SessionCell {
     /// live session is the residual, and the cell stays under the Durable
     /// Object's 128 KiB value cap). Expired ones are pruned first, so a nonce
     /// whose memory lapsed is fresh again.
+    ///
+    /// `false` too, with nothing recorded, for a nonce that would take the
+    /// cell past [`CELL_BYTES_LIMIT`]; [`Self::consume_bounded`] tells the two
+    /// apart.
     pub fn consume(&mut self, nonce: &str, ttl_seconds: Option<u64>, now_ms: u64) -> bool {
+        self.consume_bounded(nonce, ttl_seconds, now_ms) == NonceUse::Fresh
+    }
+
+    /// [`Self::consume`], telling a nonce already used from one the cell has
+    /// no room for: [`NonceUse::PastBound`] where the cell holding it would be
+    /// over [`CELL_BYTES_LIMIT`], the cell then keeping every nonce it held.
+    pub fn consume_bounded(
+        &mut self,
+        nonce: &str,
+        ttl_seconds: Option<u64>,
+        now_ms: u64,
+    ) -> NonceUse {
         self.prune(now_ms);
         if self.consumed.contains_key(nonce) {
-            return false;
+            return NonceUse::Used;
         }
         let ttl = ttl_seconds
             .unwrap_or(NONCE_MIN_TTL_SECONDS)
@@ -187,13 +209,25 @@ impl SessionCell {
             .saturating_add(ttl.saturating_mul(1000))
             .max(self.expires_at_ms);
         self.consumed.insert(nonce.to_string(), until);
-        self.evict_past_cap();
-        true
+        let evicted = self.evict_past_cap();
+        if self.stored_bytes() > CELL_BYTES_LIMIT {
+            self.consumed.remove(nonce);
+            self.consumed.extend(evicted);
+            return NonceUse::PastBound;
+        }
+        NonceUse::Fresh
+    }
+
+    /// The cell's size as [`CELL_BYTES_LIMIT`] counts it.
+    fn stored_bytes(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |cell| cell.len())
     }
 
     /// Keep the consumed set under `CONSUMED_CAP`: the earliest-expiring
     /// entries go first (the oldest generation under the session-life rule).
-    fn evict_past_cap(&mut self) {
+    /// The entries let go are answered.
+    fn evict_past_cap(&mut self) -> Vec<(String, u64)> {
+        let mut evicted = Vec::new();
         while self.consumed.len() > CONSUMED_CAP {
             let Some(oldest) = self
                 .consumed
@@ -203,8 +237,9 @@ impl SessionCell {
             else {
                 break;
             };
-            self.consumed.remove(&oldest);
+            evicted.extend(self.consumed.remove_entry(&oldest));
         }
+        evicted
     }
 
     /// Forget a consumed nonce (the payment path's release on a failed
@@ -218,7 +253,7 @@ impl SessionCell {
         self.consumed.retain(|_, exp| *exp > now_ms);
     }
 
-    /// The hot path in one step: the live session (if any) AND the
+    /// Both questions in one step: the live session (if any) AND the
     /// put-if-absent of the request nonce. An absent or expired cell consumes
     /// NOTHING (`(None, false)`): a nonce is only ever burnt against a live
     /// session. Returns whether the nonce was fresh.
@@ -273,7 +308,6 @@ pub struct NonceBody {
     pub ttl_seconds: Option<u64>,
 }
 
-/// `POST /consume` answer.
 /// `PUT /lane` — the minted lane, stored under its id.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LanePutBody {
@@ -289,12 +323,13 @@ pub struct LaneVerifyBody {
     pub idle_ms: Option<u64>,
 }
 
+/// `POST /consume` answer; a nonce the cell has no room for is answered 413.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConsumeAnswer {
     pub fresh: bool,
 }
 
-/// `POST /session-consume` answer: the hot path's two questions in one.
+/// `POST /session-consume` answer: the session and the nonce in one.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionConsumeAnswer {
     pub session: Option<StoredSession>,
@@ -383,13 +418,19 @@ impl DurableObject for AuthSessionStore {
             }
             (Method::Post, "/consume") => {
                 let body: NonceBody = req.json().await?;
-                let fresh = cell.consume(&body.nonce, body.ttl_seconds, now);
+                let used = cell.consume_bounded(&body.nonce, body.ttl_seconds, now);
+                let fresh = used == NonceUse::Fresh;
                 if fresh {
                     self.store(&cell)
                         .await
                         .map_err(|e| worker::Error::from(e.to_string()))?;
                 }
-                json_status(&ConsumeAnswer { fresh }, 200)
+                let status = if used == NonceUse::PastBound {
+                    413
+                } else {
+                    200
+                };
+                json_status(&ConsumeAnswer { fresh }, status)
             }
             (Method::Post, "/release") => {
                 let body: NonceBody = req.json().await?;
@@ -592,6 +633,24 @@ impl SessionStorage for DoSessionStorage {
         nonce: &str,
         ttl_seconds: Option<u64>,
     ) -> Result<bool> {
+        match self
+            .consume_request_nonce(scope, nonce, ttl_seconds)
+            .await?
+        {
+            NonceUse::Fresh => Ok(true),
+            NonceUse::Used => Ok(false),
+            NonceUse::PastBound => Err(AuthCloudflareError::KvError(
+                "auth-session-store: the session's cell has no room for the nonce".into(),
+            )),
+        }
+    }
+
+    async fn consume_request_nonce(
+        &self,
+        scope: &str,
+        nonce: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<NonceUse> {
         match route_scope(scope) {
             ScopeRoute::Kv => unreachable!("nonce scopes use Durable Objects"),
             ScopeRoute::Do => {
@@ -602,16 +661,23 @@ impl SessionStorage for DoSessionStorage {
                 let mut resp = self
                     .call(scope, Method::Post, "/consume", Some(body))
                     .await?;
-                if resp.status_code() != 200 {
-                    return Err(AuthCloudflareError::KvError(format!(
-                        "auth-session-store consume answered {}",
-                        resp.status_code()
-                    )));
+                match resp.status_code() {
+                    200 => {}
+                    413 => return Ok(NonceUse::PastBound),
+                    status => {
+                        return Err(AuthCloudflareError::KvError(format!(
+                            "auth-session-store consume answered {status}"
+                        )))
+                    }
                 }
                 let answer: ConsumeAnswer = resp.json().await.map_err(|e| {
                     AuthCloudflareError::KvError(format!("auth-session-store consume body: {e}"))
                 })?;
-                Ok(answer.fresh)
+                Ok(if answer.fresh {
+                    NonceUse::Fresh
+                } else {
+                    NonceUse::Used
+                })
             }
         }
     }
@@ -727,8 +793,68 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
+impl SessionCell {
+    /// Fill the cell with one long nonce so that `room` bytes are left under
+    /// [`CELL_BYTES_LIMIT`].
+    pub(crate) fn fill_leaving(&mut self, room: usize) {
+        self.consumed.insert(String::new(), u64::MAX);
+        let nonce = "A".repeat(CELL_BYTES_LIMIT - room - self.stored_bytes());
+        self.consumed.remove("");
+        self.consumed.insert(nonce, u64::MAX);
+        assert_eq!(self.stored_bytes(), CELL_BYTES_LIMIT - room);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stored cell is at most `CELL_BYTES_LIMIT` bytes: a nonce that would
+    /// pass it is not recorded, the cell as it was; one that fits is; a used
+    /// one is still refused as used.
+    #[test]
+    fn a_cell_is_bounded_in_bytes_and_keeps_what_it_held_at_the_bound() {
+        let mut c = SessionCell::default();
+        // A nonce of 44 characters is 44 + 17 bytes of the cell: its two
+        // quotes, a colon, a comma and a 13-digit time.
+        let now = 1_700_000_000_000;
+        c.save(session("n1"), 3_600, now);
+        assert_eq!(c.consume_bounded("r1", Some(60), now), NonceUse::Fresh);
+        c.fill_leaving(44 + 17);
+        let before = c.clone();
+        let (long, fits) = ("B".repeat(45), "C".repeat(44));
+        assert_eq!(c.consume_bounded(&long, Some(60), now), NonceUse::PastBound);
+        assert!(!c.consume(&long, Some(60), now));
+        assert_eq!(c, before);
+        assert_eq!(c.consume_bounded(&fits, Some(60), now), NonceUse::Fresh);
+        assert_eq!(c.stored_bytes(), CELL_BYTES_LIMIT);
+        assert_eq!(c.consume_bounded(&fits, Some(60), now), NonceUse::Used);
+        assert_eq!(c.consume_bounded("r1", Some(60), now), NonceUse::Used);
+    }
+
+    /// A session at the count's cap with every nonce at the longest the door
+    /// takes is under the bound, and takes the next one for its oldest; one
+    /// the bound refuses there lets nothing go.
+    #[test]
+    fn a_full_session_of_the_longest_nonces_is_under_the_byte_bound() {
+        let now = 1_700_000_000_000;
+        let mut c = SessionCell::default();
+        let mut longest = session(&"A".repeat(88));
+        longest.peer_nonce = Some("A".repeat(88));
+        longest.created_at = now;
+        longest.last_update = now;
+        c.save(longest, 3_600, now);
+        for i in 0..=CONSUMED_CAP {
+            let nonce = format!("{i:088}");
+            assert_eq!(c.consume_bounded(&nonce, None, now), NonceUse::Fresh);
+        }
+        assert_eq!(c.consumed.len(), CONSUMED_CAP);
+        assert!(c.stored_bytes() < CELL_BYTES_LIMIT, "{}", c.stored_bytes());
+        let before = c.clone();
+        let long = "B".repeat(CELL_BYTES_LIMIT);
+        assert_eq!(c.consume_bounded(&long, None, now), NonceUse::PastBound);
+        assert_eq!(c, before);
+    }
 
     /// A session built by hand: `StoredSession::new` reads the JS clock, which
     /// does not exist under native `cargo test`.

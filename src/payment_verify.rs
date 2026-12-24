@@ -35,6 +35,12 @@
 //! script runs. A refusal of the bytes names the offset and
 //! the reader's kind. This crate carries no count bound.
 //!
+//! A call to the header service, by URL or by a service binding, ends within
+//! [`HEADER_SERVICE_TIMEOUT`], and at most [`HEADER_ANSWER_BYTES_LIMIT`] bytes
+//! of one header's answer and [`HEADERS_ANSWER_BYTES_LIMIT`] of many headers'
+//! are read. Past any of them the lookup is unanswered (`HeaderLookupFailed`),
+//! as for a status of 400 or more: the payment is not judged, and never taken.
+//!
 //! ## What the words map to (0.5.0)
 //!
 //! | core | adapter | a host answers |
@@ -227,8 +233,12 @@
 //! carrying at least the quoted satoshis, inside a valid, spendable, proven
 //! BEEF.
 
+use crate::transport::cloudflare::body_timer;
+use futures::future::Either;
+use futures::{Stream, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::time::Duration;
 
 use bsv_middleware_core::{
     HeaderService, LookupFn, MerkleRoot, PaymentFault, PaymentVerdict, ServiceError,
@@ -964,7 +974,58 @@ where
     answer.try_into().map_err(|e| Unsent::Fetch(e.to_string()))
 }
 
-/// `GET url`, sent by [`send`].
+/// How long one call to a header service takes at most, from the request to
+/// the last byte of its answer. Past it the call has no answer: the payment
+/// is not judged (503 `ERR_HEADER_SERVICE_UNAVAILABLE`) and never taken.
+pub const HEADER_SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most bytes read of an answer that carries one header, the tip or the
+/// chain's name. One header's answer with every number at its largest is 362
+/// bytes.
+pub const HEADER_ANSWER_BYTES_LIMIT: usize = 16 * 1024;
+
+/// The most bytes read of an answer that carries many headers. The answer
+/// for the 1,000 heights one call asks is at most 191,030 bytes: 190 for each
+/// `{"height":4294967295,"hex":"<160 digits>"}`, 999 commas and 31 around
+/// them.
+pub const HEADERS_ANSWER_BYTES_LIMIT: usize = 256 * 1024;
+
+/// `call`'s answer, or none once `timer` ends: [`HEADER_SERVICE_TIMEOUT`]
+/// passed.
+async fn in_time<T>(
+    timer: impl Future<Output = ()>,
+    call: impl Future<Output = std::result::Result<T, Unsent>>,
+) -> std::result::Result<T, Unsent> {
+    futures::pin_mut!(timer, call);
+    match futures::future::select(call, timer).await {
+        Either::Left((answer, _)) => answer,
+        Either::Right(((), _)) => Err(Unsent::Fetch(format!(
+            "no answer within {} seconds",
+            HEADER_SERVICE_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// An answer's body as text, read as it arrives to at most `limit` bytes:
+/// past them the read ends and the answer is one that cannot be read.
+async fn read_answer<S, E>(body: S, limit: usize) -> std::result::Result<String, String>
+where
+    S: Stream<Item = std::result::Result<Vec<u8>, E>>,
+    E: std::fmt::Display,
+{
+    futures::pin_mut!(body);
+    let mut read = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if chunk.len() > limit - read.len() {
+            return Err(format!("the answer is more than {limit} bytes"));
+        }
+        read.extend_from_slice(&chunk);
+    }
+    String::from_utf8(read).map_err(|e| e.to_string())
+}
+
+/// `GET url`, sent by [`send`]: one header's answer.
 async fn get(
     service: Option<&worker::Fetcher>,
     url: String,
@@ -973,11 +1034,12 @@ async fn get(
         service,
         worker::Request::new(&url, worker::Method::Get)
             .map_err(|e| Unsent::Request(e.to_string()))?,
+        HEADER_ANSWER_BYTES_LIMIT,
     )
     .await
 }
 
-/// `POST url` with the JSON `body`, sent by [`send`].
+/// `POST url` with the JSON `body`, sent by [`send`]: many headers' answer.
 async fn post(
     service: Option<&worker::Fetcher>,
     url: String,
@@ -995,15 +1057,30 @@ async fn post(
     send(
         service,
         request().map_err(|e| Unsent::Request(e.to_string()))?,
+        HEADERS_ANSWER_BYTES_LIMIT,
     )
     .await
 }
 
 /// `request`, through `service` where there is one and by Workers `fetch`
-/// otherwise: the one place the two ways of reaching a header service differ.
+/// otherwise, its answer within [`HEADER_SERVICE_TIMEOUT`] and at most `limit`
+/// bytes: the one place the two ways of reaching a header service differ.
 async fn send(
     service: Option<&worker::Fetcher>,
     request: worker::Request,
+    limit: usize,
+) -> std::result::Result<Answer, Unsent> {
+    in_time(
+        body_timer(HEADER_SERVICE_TIMEOUT),
+        send_and_read(service, request, limit),
+    )
+    .await
+}
+
+async fn send_and_read(
+    service: Option<&worker::Fetcher>,
+    request: worker::Request,
+    limit: usize,
 ) -> std::result::Result<Answer, Unsent> {
     let mut response = match service {
         None => worker::Fetch::Request(request)
@@ -1024,7 +1101,11 @@ async fn send(
     let body = if status >= 400 {
         Ok(String::new())
     } else {
-        response.text().await.map_err(|e| e.to_string())
+        match response.stream() {
+            Ok(body) => read_answer(body, limit).await,
+            // An answer with no body reads as an empty one.
+            Err(_) => Ok(String::new()),
+        }
     };
     Ok(Answer {
         status,
@@ -3628,6 +3709,153 @@ mod host_header_service_tests {
             PaymentVerifyError::NoHeaderService.retry_after_seconds(),
             None
         );
+    }
+
+    /// One header's largest answer and 1,000 headers' are inside the bounds.
+    #[test]
+    fn the_answers_bounds_hold_one_header_and_a_thousand() {
+        let (most, hash) = (u32::MAX, "0".repeat(64));
+        let one = serde_json::json!({"status": "success", "value": {
+            "version": most, "previousHash": hash, "merkleRoot": hash, "time": most,
+            "bits": most, "nonce": most, "height": most, "hash": hash}});
+        assert_eq!(one.to_string().len(), 362);
+        let header = serde_json::json!({"height": most, "hex": "0".repeat(160)});
+        let many = serde_json::json!({"status": "success", "value": vec![header; 1000]});
+        assert_eq!(many.to_string().len(), 191_030);
+        assert!(362 < HEADER_ANSWER_BYTES_LIMIT && 191_030 < HEADERS_ANSWER_BYTES_LIMIT);
+    }
+
+    /// What `send` answers for a call that takes no time but `takes`, against
+    /// a timer that has or has not ended.
+    async fn sent(ends: bool, answers: bool) -> std::result::Result<Answer, Unsent> {
+        let timer = async {
+            if !ends {
+                std::future::pending::<()>().await
+            }
+        };
+        let call = async {
+            if !answers {
+                std::future::pending::<()>().await
+            }
+            answer(200, r#"{"status":"success","value":{"merkleRoot":"ab"}}"#)
+        };
+        in_time(timer, call).await
+    }
+
+    /// A header service that never answers, asked by URL and by binding, for
+    /// one height, for many and for the tip: the lookup ends at the time
+    /// limit with the fault a status of 400 or more gives, and the payment is
+    /// not judged.
+    #[tokio::test]
+    async fn a_header_service_that_never_answers_ends_at_the_time_limit() {
+        assert_eq!(HEADER_SERVICE_TIMEOUT, Duration::from_secs(10));
+        for base in BASES {
+            assert_eq!(
+                header_root_from(base, 7, |_| sent(false, true)).await,
+                Ok("ab".to_string()),
+                "an answer in time is read"
+            );
+            let one = header_root_from(base, 7, |_| sent(true, false)).await;
+            let one = one.unwrap_err();
+            assert_eq!(one, "fetch height 7: no answer within 10 seconds");
+            let many = header_roots_from(base, &[7], |_, _| sent(true, false)).await;
+            let many = many.unwrap_err();
+            assert_eq!(many, "fetch heights: no answer within 10 seconds");
+            let tip = chaintracks_from(base, "getChain", |_| sent(true, false)).await;
+            assert_eq!(tip.unwrap_err().reason(), "no answer within 10 seconds");
+            for reason in [one, many] {
+                not_judged_for(reason);
+            }
+        }
+    }
+
+    /// The check's answer where a root's lookup ended with `reason`.
+    fn not_judged_for(reason: String) {
+        let error = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::HeaderLookupFailed { height: 7, reason },
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.response_class(),
+            (503, "ERR_HEADER_SERVICE_UNAVAILABLE")
+        );
+    }
+
+    /// An answer read as it arrives, in chunks of `chunk` bytes, and how many
+    /// chunks were read.
+    async fn read_in(
+        body: &str,
+        chunk: usize,
+        limit: usize,
+    ) -> (std::result::Result<String, String>, usize) {
+        let pulled = std::cell::Cell::new(0);
+        let chunks: Vec<_> = body.as_bytes().chunks(chunk).map(<[u8]>::to_vec).collect();
+        let chunks = futures::stream::iter(chunks).map(|c| {
+            pulled.set(pulled.get() + 1);
+            Ok::<_, String>(c)
+        });
+        let read = read_answer(chunks, limit).await;
+        (read, pulled.get())
+    }
+
+    /// An answer at its bound is read, one byte past it is not, by URL and by
+    /// binding, for one height and for many: the lookup ends with the fault a
+    /// status of 400 or more gives, and the payment is not judged.
+    #[tokio::test]
+    async fn an_answer_past_its_byte_bound_is_not_read() {
+        let one = r#"{"status":"success","value":{"merkleRoot":"ab"}}"#;
+        let many = r#"{"status":"success","value":[]}"#;
+        let padded = |body: &str, to: usize| format!("{body}{}", " ".repeat(to - body.len()));
+        for base in BASES {
+            for chunk in [1000, 65_536, usize::MAX] {
+                let limit = HEADER_ANSWER_BYTES_LIMIT;
+                for (to, want) in [
+                    (limit, Ok("ab".to_string())),
+                    (
+                        limit + 1,
+                        Err(format!(
+                            "read response: the answer is more than {limit} bytes"
+                        )),
+                    ),
+                ] {
+                    let (body, _) = read_in(&padded(one, to), chunk, limit).await;
+                    let given = Answer {
+                        status: 200,
+                        body,
+                        retry_after: None,
+                    };
+                    let got = header_root_from(base, 7, |_| std::future::ready(Ok(given))).await;
+                    assert_eq!(got, want);
+                    if let Err(reason) = got {
+                        not_judged_for(reason);
+                    }
+                }
+                let limit = HEADERS_ANSWER_BYTES_LIMIT;
+                for (to, want) in [
+                    (limit, Ok(Some(HashMap::new()))),
+                    (
+                        limit + 1,
+                        Err(format!(
+                            "read response: the answer is more than {limit} bytes"
+                        )),
+                    ),
+                ] {
+                    let (body, _) = read_in(&padded(many, to), chunk, limit).await;
+                    let given = Answer {
+                        status: 200,
+                        body,
+                        retry_after: None,
+                    };
+                    let got =
+                        header_roots_from(base, &[7], |_, _| std::future::ready(Ok(given))).await;
+                    assert_eq!(got, want);
+                }
+            }
+        }
+        // The read ends at the chunk that passes the bound.
+        let (read, pulled) = read_in(&"x".repeat(10_000), 10, 95).await;
+        assert!(read.is_err());
+        assert_eq!(pulled, 10);
     }
 
     #[test]

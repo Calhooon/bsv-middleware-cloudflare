@@ -110,7 +110,7 @@ where
 
 /// The Worker's timer for a body's deadline (`setTimeout`, through
 /// `worker::Delay`), at most `i32::MAX` milliseconds, the most it takes.
-fn body_timer(deadline: std::time::Duration) -> worker::Delay {
+pub(crate) fn body_timer(deadline: std::time::Duration) -> worker::Delay {
     worker::Delay::from(deadline.min(std::time::Duration::from_millis(i32::MAX as u64)))
 }
 
