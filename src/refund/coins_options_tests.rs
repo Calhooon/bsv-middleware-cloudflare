@@ -1,0 +1,325 @@
+//! A refund from the server's own coins under the host's options: the cap
+//! for a storage server's charge, the fee rate, what the answer names, and
+//! the refusal a host reads. The stand-in storage server is `coins_tests`'.
+
+use super::coins_tests::{
+    action, add_output, asked_script, charge, wallet, Storage, ANOTHER_SCRIPT, ASKED, CHANGE, COIN,
+    FEE,
+};
+use super::payment::{RefundStorage, Refusal};
+use super::{
+    issue_refund, issue_refund_with_derivation, issue_refund_with_options, refund_from_coins,
+    refund_from_coins_with, BesideRefund, RefundError, RefundInfo, RefundOptions, RefundSpend,
+    RefusedAction, RefusedRule, Sent, StorageCharge, REFUND_FEE_BOUND_SATS_PER_KB,
+};
+use bsv_sdk::primitives::to_base64;
+use serde_json::{json, Value};
+
+/// The refund's steps over `storage` under `options`.
+async fn run<S: RefundStorage>(
+    storage: &mut S,
+    options: &RefundOptions,
+) -> Result<Sent, RefundError> {
+    let script = asked_script();
+    refund_from_coins_with(storage, &wallet(), &script, ASKED, "r", &[], options).await
+}
+
+/// `action` is not signed under `options`, and is aborted: the rule it did
+/// not keep.
+async fn refused(action: Value, options: &RefundOptions) -> RefusedRule {
+    let mut storage = Storage::building(action);
+    let Err(err) = run(&mut storage, options).await else {
+        panic!("signed");
+    };
+    assert!(storage.handed.is_none());
+    assert_eq!(storage.calls, ["createAction", "abortAction ref"]);
+    let refused = err.refused_action().expect("a refused action");
+    assert_eq!(refused.abort_error, None);
+    refused.rule
+}
+
+fn commission(satoshis: u64, cap: Option<u64>) -> RefusedRule {
+    RefusedRule::Charge {
+        satoshis,
+        purpose: "storage-commission".into(),
+        cap,
+    }
+}
+
+#[tokio::test]
+async fn a_built_refund_carries_only_the_outputs_asked_the_wallets_change_and_a_charge_within_the_cap(
+) {
+    let options = RefundOptions::new().with_storage_charge_cap(1_000);
+    for satoshis in [1, 1_000] {
+        let mut built = action();
+        add_output(&mut built, charge(satoshis));
+        let mut storage = Storage::building(built);
+        let Ok(sent) = run(&mut storage, &options).await else {
+            panic!("not signed");
+        };
+        let expected = RefundSpend {
+            fee: FEE,
+            charge: Some(StorageCharge {
+                satoshis,
+                purpose: "storage-commission".into(),
+            }),
+            change: CHANGE - satoshis,
+        };
+        assert_eq!(sent.spend, expected);
+        assert_eq!(COIN, ASKED + FEE + satoshis + expected.change);
+        let handed = storage.handed.unwrap();
+        assert_eq!(handed.id(), sent.txid);
+        assert_eq!(handed.outputs().len(), 3);
+        assert_eq!(handed.outputs()[2].satoshis, Some(satoshis));
+        let script = hex::encode(handed.outputs()[2].locking_script.to_binary());
+        assert_eq!(script, ANOTHER_SCRIPT);
+    }
+
+    // An output that states no purpose is no charge.
+    let mut built = action();
+    let mut unnamed = charge(10);
+    unnamed["purpose"] = Value::Null;
+    add_output(&mut built, unnamed);
+    let (vout, satoshis) = (2, 10);
+    assert_eq!(
+        refused(built, &options).await,
+        RefusedRule::UnknownOutput { vout, satoshis }
+    );
+}
+
+#[tokio::test]
+async fn a_charge_above_the_cap_is_refused_and_named() {
+    let options = RefundOptions::new().with_storage_charge_cap(1_000);
+    let mut built = action();
+    add_output(&mut built, charge(1_001));
+    let rule = refused(built, &options).await;
+    assert_eq!(rule, commission(1_001, Some(1_000)));
+}
+
+#[tokio::test]
+async fn a_charge_with_no_cap_set_is_refused_and_named() {
+    let mut built = action();
+    add_output(&mut built, charge(1));
+    let rule = refused(built, &RefundOptions::new()).await;
+    assert_eq!(rule, commission(1, None));
+}
+
+#[tokio::test]
+async fn a_refund_carries_one_charge_at_most() {
+    let options = RefundOptions::new().with_storage_charge_cap(1_000);
+    let mut built = action();
+    add_output(&mut built, charge(10));
+    add_output(&mut built, charge(20));
+    assert_eq!(
+        refused(built, &options).await,
+        RefusedRule::SecondCharge {
+            satoshis: 20,
+            purpose: "storage-commission".into(),
+        }
+    );
+}
+
+/// The answer names the fee and the change where there is no charge.
+#[tokio::test]
+async fn the_answer_names_the_fee_and_the_change() {
+    let options = RefundOptions::new().with_storage_charge_cap(1_000);
+    for options in [RefundOptions::new(), options] {
+        let Ok(sent) = run(&mut Storage::building(action()), &options).await else {
+            panic!("not signed");
+        };
+        let expected = RefundSpend {
+            fee: FEE,
+            charge: None,
+            change: CHANGE,
+        };
+        assert_eq!(sent.spend, expected);
+    }
+}
+
+#[tokio::test]
+async fn the_fee_is_within_the_hosts_rate() {
+    // 225 bytes at 102 satoshis per 1,000 bytes, rounded up: 23.
+    let options = RefundOptions::new().with_fee_rate(102);
+    assert!(run(&mut Storage::building(action()), &options)
+        .await
+        .is_ok());
+
+    let mut built = action();
+    built["outputs"][1]["satoshis"] = json!(CHANGE - 1);
+    let (satoshis, bound) = (FEE + 1, FEE);
+    assert_eq!(
+        refused(built.clone(), &options).await,
+        RefusedRule::Fee { satoshis, bound }
+    );
+    let options = RefundOptions::new().with_fee_rate(REFUND_FEE_BOUND_SATS_PER_KB);
+    assert!(run(&mut Storage::building(built), &options).await.is_ok());
+}
+
+/// The bound counts a charge as a P2PKH output, whatever its script's
+/// length.
+#[tokio::test]
+async fn the_fee_bound_does_not_grow_with_a_charges_script() {
+    let options = RefundOptions::new().with_storage_charge_cap(1_000);
+    let mut built = action();
+    let mut long = charge(10);
+    long["lockingScript"] = json!("51".repeat(10_000));
+    add_output(&mut built, long);
+    built["outputs"][1]["satoshis"] = json!(CHANGE - 10 - 1_000);
+    // 259 bytes at 500 satoshis per 1,000 bytes, rounded up.
+    let (satoshis, bound) = (FEE + 1_000, 130);
+    assert_eq!(
+        refused(built, &options).await,
+        RefusedRule::Fee { satoshis, bound }
+    );
+}
+
+/// A storage server whose `abortAction` fails.
+struct AbortFails(Storage);
+
+impl RefundStorage for AbortFails {
+    async fn create_action(&mut self, args: Value) -> Result<Value, Refusal> {
+        self.0.create_action(args).await
+    }
+
+    async fn abort_action(&mut self, reference: &str) {
+        self.0.abort_action(reference).await;
+    }
+
+    async fn try_abort_action(&mut self, reference: &str) -> Result<(), String> {
+        self.0.abort_action(reference).await;
+        Err("connection reset".into())
+    }
+
+    async fn process_action(&mut self, args: Value) -> Result<Value, String> {
+        self.0.process_action(args).await
+    }
+
+    async fn relinquish_output(&mut self, output: &str) {
+        self.0.relinquish_output(output).await;
+    }
+}
+
+#[tokio::test]
+async fn an_abort_that_fails_is_told_in_the_error() {
+    let options = RefundOptions::new();
+    let mut charged = action();
+    add_output(&mut charged, charge(7));
+    let mut storage = AbortFails(Storage::building(charged));
+    let Err(err) = run(&mut storage, &options).await else {
+        panic!("signed");
+    };
+    let refused = err.refused_action().unwrap();
+    assert_eq!(refused.rule, commission(7, None));
+    assert_eq!(refused.abort_error.as_deref(), Some("connection reset"));
+    assert!(err.to_string().contains("connection reset"), "{err}");
+
+    let mut unsignable = action();
+    unsignable["inputs"][0]["derivationSuffix"] = json!("b3RoZXI=");
+    let mut no_beef = action();
+    no_beef["inputBeef"] = json!([1, 2, 3]);
+    for built in [unsignable, no_beef] {
+        let mut storage = AbortFails(Storage::building(built));
+        let Err(err) = run(&mut storage, &options).await else {
+            panic!("signed");
+        };
+        assert!(
+            matches!(
+                err,
+                RefundError::Signing(_) | RefundError::BeefConstruction(_)
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("connection reset"), "{err}");
+        assert!(storage.0.handed.is_none());
+        assert_eq!(storage.0.calls, ["createAction", "abortAction ref"]);
+    }
+
+    // An action the server gave no reference for cannot be aborted.
+    let mut unnamed = action();
+    unnamed["outputs"][0]["satoshis"] = json!(ASKED + 1);
+    unnamed["reference"] = Value::Null;
+    let mut storage = Storage::building(unnamed);
+    let Err(err) = run(&mut storage, &options).await else {
+        panic!("signed");
+    };
+    let refused = err.refused_action().unwrap();
+    assert_eq!(refused.rule, RefusedRule::AskedOutput);
+    assert!(refused.abort_error.is_some());
+}
+
+/// A refusal is read back whole whatever words the server stated, and a
+/// server's own refusal is not read as one.
+#[test]
+fn a_refused_action_is_read_from_the_clients_own_answer_alone() {
+    for purpose in ["", "a \"charge\"", " [refused: {}]", "[[]] \\u005b \n"] {
+        let refused = RefusedAction {
+            rule: RefusedRule::Charge {
+                satoshis: 5,
+                purpose: purpose.into(),
+                cap: Some(4),
+            },
+            abort_error: Some(purpose.into()),
+        };
+        let err = RefundError::from(refused.clone());
+        assert!(matches!(err, RefundError::CreateAction(_)));
+        assert_eq!(err.refused_action(), Some(refused.clone()));
+
+        let RefundError::CreateAction(text) = err else {
+            unreachable!()
+        };
+        let from_the_server = RefundError::CreateAction(format!("Transport error: {text}"));
+        assert_eq!(from_the_server.refused_action(), None);
+        assert_eq!(RefundError::Signing(text).refused_action(), None);
+    }
+}
+
+/// The fee and the rest of a refund's outputs, read from the receipt the
+/// calls without options return.
+#[tokio::test]
+async fn a_receipt_tells_its_fee_and_its_other_outputs() {
+    let script = asked_script();
+    let mut storage = Storage::building(action());
+    let (txid, beef) = refund_from_coins(&mut storage, &wallet(), &script, ASKED, "r", &[])
+        .await
+        .unwrap();
+    let mut receipt = RefundInfo {
+        transaction: to_base64(&beef),
+        derivation_prefix: "p".into(),
+        derivation_suffix: "s".into(),
+        sender_identity_key: String::new(),
+        satoshis: ASKED,
+        txid,
+    };
+    let expected = BesideRefund {
+        fee: FEE,
+        other_outputs: CHANGE,
+    };
+    assert_eq!(receipt.beside_refund(), Some(expected));
+    receipt.transaction = String::new();
+    assert_eq!(receipt.beside_refund(), None);
+}
+
+/// The calls a host names keep their arguments and answers, and
+/// [`RefundError`] its variants: this match has no wildcard.
+#[test]
+fn the_refund_calls_keep_their_signatures() {
+    fn answers<T, E>(call: impl std::future::Future<Output = Result<T, E>>) {
+        drop(call);
+    }
+    answers::<RefundInfo, RefundError>(issue_refund("k", "c", 1, "d", "o", None));
+    answers::<RefundInfo, RefundError>(issue_refund_with_derivation(
+        "k", "c", 1, "d", "o", None, "p", "s",
+    ));
+    let options = RefundOptions::new();
+    answers::<super::RefundWithSpend, RefundError>(issue_refund_with_options(
+        "k", "c", 1, "d", None, "p", "s", &options,
+    ));
+    let err = RefundError::CreateAction(String::new());
+    match err {
+        RefundError::KeyDerivation(_)
+        | RefundError::CreateAction(_)
+        | RefundError::Signing(_)
+        | RefundError::ProcessAction(_)
+        | RefundError::BeefConstruction(_) => {}
+    }
+}

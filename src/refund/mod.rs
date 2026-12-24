@@ -19,16 +19,29 @@
 //! [`refund_derivation`] of the payment, rebuilt by [`recover_refund`];
 //! [`issue_refund_with_derivation`] pays under the door's saved derivation,
 //! rebuilt by [`recover_refund_by_derivation`].
-
+//!
+//! The storage server is the host's own choice. What the client holds of an
+//! action a server built for a refund from the server's own coins, before it
+//! signs, is stated at [`RefusedRule`]; a host allows a server's charge, or
+//! sets the fee's bound, with [`issue_refund_with_options`].
 //!
 //! The pure half (the client's receiving key, the template signer) is
 //! `bsv_middleware_core::refund`; [`signer`] is re-exported at its 0.3 path.
 
 pub use bsv_middleware_core::refund::signer;
 
+mod built;
+#[cfg(test)]
+mod coins_options_tests;
+#[cfg(test)]
+mod coins_tests;
 mod derivation;
 mod payment;
 mod recover;
+pub use built::{
+    BesideRefund, RefundOptions, RefundSpend, RefundWithSpend, RefusedAction, RefusedRule,
+    StorageCharge, REFUND_FEE_BOUND_SATS_PER_KB,
+};
 pub use derivation::refund_derivation;
 
 pub use payment::{
@@ -70,9 +83,12 @@ pub struct RefundInfo {
 pub enum RefundError {
     /// Key derivation failed (invalid keys, nonce creation, etc.)
     KeyDerivation(String),
-    /// createAction call to storage server failed.
+    /// createAction call to storage server failed, or the client did not
+    /// sign the action the server built
+    /// ([`RefundError::refused_action`]). Nothing was sent.
     CreateAction(String),
-    /// Local transaction signing failed.
+    /// Local transaction signing failed. The action was aborted; when it
+    /// could not be, the text says why. Nothing was sent.
     Signing(String),
     /// processAction call to storage server failed, or the server answered
     /// the refund `failed`. The server may hold the refund and send it.
@@ -127,6 +143,13 @@ impl std::fmt::Display for RefundError {
 /// rebuild their receipts.
 ///
 /// # Errors
+///
+/// An action the storage server built that the client does not sign (an
+/// output that is not the refund or the wallet's change, a charge of the
+/// server's, a fee above [`REFUND_FEE_BOUND_SATS_PER_KB`]; every rule is a
+/// [`RefusedRule`]) is aborted and answers [`RefundError::CreateAction`],
+/// read by [`RefundError::refused_action`]. A host whose storage server
+/// charges issues with [`issue_refund_with_options`] and a cap.
 ///
 /// The AtomicBEEF is built before `processAction`:
 /// [`RefundError::BeefConstruction`] MEANS THE REFUND WAS NOT SENT (the
@@ -202,7 +225,9 @@ pub async fn issue_refund(
 /// receive the answer rebuilds the receipt with
 /// [`recover_refund_by_derivation`].
 ///
-/// The steps and the errors are [`issue_refund`]'s: the AtomicBEEF is built
+/// The steps, the errors and what the client signs are [`issue_refund`]'s;
+/// [`issue_refund_with_options`] is this call with the host's cap for a
+/// charge and its fee rate. The AtomicBEEF is built
 /// before `processAction`, so [`RefundError::BeefConstruction`] means the
 /// refund was not sent; a failed `processAction` call, or a `failed`
 /// answer for the refund, is [`RefundError::ProcessAction`], which means
@@ -245,6 +270,67 @@ pub async fn issue_refund_with_derivation(
     derivation_suffix: &str,
 ) -> Result<RefundInfo, RefundError> {
     let _ = originator;
+    let issued = issue_refund_with_options(
+        server_key,
+        client_identity_key,
+        satoshis,
+        description,
+        storage_url,
+        derivation_prefix,
+        derivation_suffix,
+        &RefundOptions::new(),
+    )
+    .await?;
+    Ok(issued.refund)
+}
+
+/// [`issue_refund_with_derivation`] under the host's `options`: the most it
+/// accepts as a charge of the storage server's
+/// ([`RefundOptions::with_storage_charge_cap`]) and the rate its fee is held
+/// within ([`RefundOptions::with_fee_rate`]). The answer names every satoshi
+/// that left the wallet beside the refund: the fee, the charge with the
+/// purpose the server stated, and the change that came back
+/// ([`RefundWithSpend::spend`]).
+///
+/// The derivation is the door's, saved before the call, and
+/// [`recover_refund_by_derivation`] rebuilds the receipt, under the door's
+/// contract stated there. The errors are [`issue_refund`]'s.
+///
+/// ```no_run
+/// use bsv_middleware_cloudflare::refund::{
+///     issue_refund_with_options, RefundError, RefundOptions, RefundWithSpend, RefusedRule,
+/// };
+///
+/// async fn refund(
+///     key: &str,
+///     client: &str,
+///     url: &str,
+///     prefix: &str,
+///     suffix: &str,
+/// ) -> Result<RefundWithSpend, RefundError> {
+///     let options = RefundOptions::new().with_storage_charge_cap(1_000);
+///     let issued =
+///         issue_refund_with_options(key, client, 600, "refund", Some(url), prefix, suffix, &options)
+///             .await;
+///     if let Some(refused) = issued.as_ref().err().and_then(RefundError::refused_action) {
+///         if let RefusedRule::Charge { satoshis, purpose, .. } = refused.rule {
+///             println!("the storage server asks {satoshis} satoshis: {purpose}");
+///         }
+///     }
+///     issued
+/// }
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub async fn issue_refund_with_options(
+    server_key: &str,
+    client_identity_key: &str,
+    satoshis: u64,
+    description: &str,
+    storage_url: Option<&str>,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    options: &RefundOptions,
+) -> Result<RefundWithSpend, RefundError> {
     let label = derivation::derivation_label(derivation_prefix, derivation_suffix)
         .map_err(RefundError::KeyDerivation)?;
     let private_key = PrivateKey::from_hex(server_key)
@@ -263,22 +349,26 @@ pub async fn issue_refund_with_derivation(
         .await
         .map_err(RefundError::CreateAction)?;
     let mut storage = payment::Remote { client, auth };
-    let (txid, beef_bytes) = refund_from_coins(
+    let sent = refund_from_coins_with(
         &mut storage,
         &wallet,
         &locking_script,
         satoshis,
         description,
         &[label],
+        options,
     )
     .await?;
-    Ok(RefundInfo {
-        transaction: to_base64(&beef_bytes),
-        derivation_prefix: derivation_prefix.to_string(),
-        derivation_suffix: derivation_suffix.to_string(),
-        sender_identity_key: server_identity,
-        satoshis,
-        txid,
+    Ok(RefundWithSpend {
+        refund: RefundInfo {
+            transaction: to_base64(&sent.beef),
+            derivation_prefix: derivation_prefix.to_string(),
+            derivation_suffix: derivation_suffix.to_string(),
+            sender_identity_key: server_identity,
+            satoshis,
+            txid: sent.txid,
+        },
+        spend: sent.spend,
     })
 }
 
@@ -423,9 +513,8 @@ pub async fn recover_refund_by_derivation(
     recover_with(&mut payment::Remote { client, auth }, &wanted).await
 }
 
-/// The older path's steps from `createAction` on, paying `locking_script`
-/// from the server's own coins: the signed refund's txid and its
-/// AtomicBEEF.
+/// [`refund_from_coins_with`] under [`RefundOptions::new`]: the signed
+/// refund's txid and its AtomicBEEF.
 async fn refund_from_coins<S: payment::RefundStorage>(
     storage: &mut S,
     wallet: &ProtoWallet,
@@ -434,6 +523,41 @@ async fn refund_from_coins<S: payment::RefundStorage>(
     description: &str,
     labels: &[String],
 ) -> Result<(String, Vec<u8>), RefundError> {
+    let options = RefundOptions::new();
+    let sent = refund_from_coins_with(
+        storage,
+        wallet,
+        locking_script,
+        satoshis,
+        description,
+        labels,
+        &options,
+    )
+    .await?;
+    Ok((sent.txid, sent.beef))
+}
+
+/// A refund handed to the server.
+struct Sent {
+    txid: String,
+    /// Its AtomicBEEF.
+    beef: Vec<u8>,
+    spend: RefundSpend,
+}
+
+/// The older path's steps from `createAction` on, paying `locking_script`
+/// from the server's own coins. The client signs only the action
+/// [`built::check`] answers; an action that is not signed, or not handed
+/// over, is aborted.
+async fn refund_from_coins_with<S: payment::RefundStorage>(
+    storage: &mut S,
+    wallet: &ProtoWallet,
+    locking_script: &str,
+    satoshis: u64,
+    description: &str,
+    labels: &[String],
+    options: &RefundOptions,
+) -> Result<Sent, RefundError> {
     let create_args = serde_json::json!({
         "description": description,
         "version": 1, "lockTime": 0,
@@ -464,22 +588,30 @@ async fn refund_from_coins<S: payment::RefundStorage>(
         .unwrap_or("")
         .to_string();
 
-    // 3. Sign the template
-    let signed_tx = signer::sign_create_action_template(wallet, &create_result)
-        .map_err(RefundError::Signing)?;
-    let txid = signer::compute_txid(&signed_tx);
+    // 3. Check what the server built, sign it and build the AtomicBEEF
+    //    before anything is handed over: when any of it fails, the action is
+    //    aborted and nothing is sent.
+    let (signed_tx, sent) =
+        match sign_checked(wallet, create_result, locking_script, satoshis, options) {
+            Ok(signed) => signed,
+            Err(unsigned) => {
+                let abort_error = payment::abort_or_why(storage, &reference).await;
+                let told = |text| built::with_abort_error(text, abort_error.as_deref());
+                return Err(match unsigned {
+                    built::Unsigned::Rule(rule) => RefusedAction { rule, abort_error }.into(),
+                    built::Unsigned::Step(RefundError::Signing(text)) => {
+                        RefundError::Signing(told(text))
+                    }
+                    built::Unsigned::Step(RefundError::BeefConstruction(text)) => {
+                        RefundError::BeefConstruction(told(text))
+                    }
+                    built::Unsigned::Step(other) => other,
+                });
+            }
+        };
+    let txid = &sent.txid;
 
-    // 4. Build the AtomicBEEF before anything is handed over: when it cannot
-    //    be built, the action is aborted and nothing is sent.
-    let beef_bytes = match payment::atomic_beef(&create_result, signed_tx.clone(), &txid) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            payment::abort(storage, &reference).await;
-            return Err(e);
-        }
-    };
-
-    // 5. Hand the signed refund to the server via processAction
+    // 4. Hand the signed refund to the server via processAction
     let process_args = serde_json::json!({
         "reference": reference,
         "txid": txid,
@@ -492,15 +624,34 @@ async fn refund_from_coins<S: payment::RefundStorage>(
         .process_action(process_args)
         .await
         .map_err(RefundError::ProcessAction)?;
-    if let Some(log) = payment::failed_in_answer(&answer, &txid) {
+    if let Some(log) = payment::failed_in_answer(&answer, txid) {
         return Err(RefundError::ProcessAction(format!(
             "the server answered refund {txid} failed: {log}"
         )));
     }
 
-    // 5b. Relinquish the refund output so the wallet doesn't track it as
+    // 4b. Relinquish the refund output so the wallet doesn't track it as
     //     spendable — it belongs to the recipient, not us. Best-effort.
     storage.relinquish_output(&format!("{}.0", txid)).await;
 
-    Ok((txid, beef_bytes))
+    Ok(sent)
+}
+
+/// The refund's action `template`, checked and signed: the signed bytes,
+/// and the refund they are.
+fn sign_checked(
+    wallet: &ProtoWallet,
+    template: serde_json::Value,
+    locking_script: &str,
+    satoshis: u64,
+    options: &RefundOptions,
+) -> Result<(Vec<u8>, Sent), built::Unsigned> {
+    let checked = built::check(wallet, template, locking_script, satoshis, options)?;
+    let signed_tx = signer::sign_create_action_template(wallet, &checked.template)
+        .map_err(|e| built::Unsigned::Step(RefundError::Signing(e)))?;
+    let txid = signer::compute_txid(&signed_tx);
+    let beef = payment::atomic_with(checked.beef, signed_tx.clone(), &txid)
+        .map_err(built::Unsigned::Step)?;
+    let spend = checked.spend;
+    Ok((signed_tx, Sent { txid, beef, spend }))
 }

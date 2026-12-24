@@ -758,6 +758,11 @@ struct Refund<'a> {
 pub(super) trait RefundStorage {
     async fn create_action(&mut self, args: Value) -> Result<Value, Refusal>;
     async fn abort_action(&mut self, reference: &str);
+    /// [`abort_action`](Self::abort_action), its failure told.
+    async fn try_abort_action(&mut self, reference: &str) -> Result<(), String> {
+        self.abort_action(reference).await;
+        Ok(())
+    }
     async fn process_action(&mut self, args: Value) -> Result<Value, String>;
     async fn relinquish_output(&mut self, output: &str);
 }
@@ -789,13 +794,22 @@ impl RefundStorage for Remote {
 
     /// Best effort: release the inputs of an action that will not be sent.
     async fn abort_action(&mut self, reference: &str) {
-        let _ = self
+        let _ = self.try_abort_action(reference).await;
+    }
+
+    async fn try_abort_action(&mut self, reference: &str) -> Result<(), String> {
+        let answer: Value = self
             .client
-            .rpc_call::<Value>(
+            .rpc_call(
                 "abortAction",
                 vec![self.auth.clone(), json!({ "reference": reference })],
             )
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
+        match answer.get("aborted").and_then(Value::as_bool) {
+            Some(false) => Err("the server answered that it did not abort it".into()),
+            _ => Ok(()),
+        }
     }
 
     async fn process_action(&mut self, args: Value) -> Result<Value, String> {
@@ -924,6 +938,18 @@ pub(super) async fn abort<S: RefundStorage>(storage: &mut S, reference: &str) {
     if !reference.is_empty() {
         storage.abort_action(reference).await;
     }
+}
+
+/// [`abort`], answering why the action was not aborted when it was not.
+pub(super) async fn abort_or_why<S: RefundStorage>(
+    storage: &mut S,
+    reference: &str,
+) -> Option<String> {
+    if reference.is_empty() {
+        return Some("the server named no reference for it".into());
+    }
+    let failed = storage.try_abort_action(reference).await.err()?;
+    Some(super::built::bounded(&failed))
 }
 
 /// The checks made before any call.
@@ -1155,6 +1181,11 @@ pub(super) fn atomic_beef(
     signed_tx: Vec<u8>,
     txid: &str,
 ) -> Result<Vec<u8>, RefundError> {
+    atomic_with(template_beef(template)?, signed_tx, txid)
+}
+
+/// The template's `inputBeef`.
+pub(super) fn template_beef(template: &Value) -> Result<Beef, RefundError> {
     let input_beef = template
         .get("inputBeef")
         .and_then(|v| v.as_array())
@@ -1173,8 +1204,15 @@ pub(super) fn atomic_beef(
                 })
         })
         .collect::<Result<Vec<u8>, _>>()?;
-    let mut beef =
-        Beef::from_binary(&bytes).map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
+    Beef::from_binary(&bytes).map_err(|e| RefundError::BeefConstruction(e.to_string()))
+}
+
+/// `beef` with the signed refund merged in, as AtomicBEEF for `txid`.
+pub(super) fn atomic_with(
+    mut beef: Beef,
+    signed_tx: Vec<u8>,
+    txid: &str,
+) -> Result<Vec<u8>, RefundError> {
     beef.merge_raw_tx(signed_tx, None)
         .map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
     let subject =

@@ -3,7 +3,35 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Core 0.5.3 and adapter 0.8.4 (unreleased)
+## Adapter 0.8.5 (unreleased)
+
+What the client signs of a refund a storage server builds, stated and held. No public signature moves: a host takes this
+release by its locks alone. The core stays at 0.5.3.
+
+- A refund from the server's own coins (`issue_refund`, `issue_refund_with_derivation`) is signed when every output of
+  the action the storage server built is the refund asked, at its script and amount and there once, or change to a script
+  the client derives itself under the wallet's own key.
+- CHANGE OF BEHAVIOUR: with no cap set, a storage server's charge is refused. A host whose storage server adds a charge
+  to a refund gets `RefundError::CreateAction`, naming the charge and the purpose the server stated, until it issues with
+  `issue_refund_with_options` and a cap. One charge is accepted, within the cap, with its purpose stated.
+- Every input's amount and script are read from its source transaction in the action's `inputBeef`, whose hash is the
+  outpoint's txid.
+- The fee, inputs less outputs, is held within the refund's size at 500 satoshis per 1,000 bytes
+  (`REFUND_FEE_BOUND_SATS_PER_KB`), rounded up, or at the rate the host sets.
+- An action the client does not sign is aborted at the storage server, and so is one whose signing fails: its coins are
+  free again. An abort that fails is told in the error.
+- `issue_refund_with_options`, additive: `issue_refund_with_derivation` under `RefundOptions`
+  (`with_storage_charge_cap`, `with_fee_rate`). It answers a `RefundWithSpend`: the refund, and in `RefundSpend` the fee,
+  the charge (`StorageCharge`: its satoshis and stated purpose) and the change that came back.
+- `RefundError::refused_action()`, additive: the action the client did not sign as a `RefusedAction`, its `rule`
+  (`RefusedRule`) and `abort_error`.
+- `RefundInfo::beside_refund()`, additive: the fee and what the outputs after the refund hold (`BesideRefund`), read from
+  the receipt's transaction.
+- `issue_refund_from_payment` is unchanged.
+- The payment example (`examples/basic_server.rs`) reads the wallet storage server's URL from the host's `STORAGE_URL`:
+  the server is the host's own choice.
+
+## Core 0.5.3 and adapter 0.8.4 - 2026-12-24
 
 The payment check asks the header service one question for a payment's heights. No public signature moves: a host takes
 this release by its locks alone.

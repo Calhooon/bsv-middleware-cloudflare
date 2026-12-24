@@ -364,7 +364,10 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 }
 ```
 
-See `examples/basic_server.rs` for auth + payment together.
+See `examples/basic_server.rs` for auth + payment together. The wallet storage server a door hands its payments to is
+the host's own choice: the example reads its URL from the host's `STORAGE_URL` and passes it to
+`PaymentMiddlewareOptions::with_storage_url`. `PaymentMiddlewareOptions::new` takes the reference's public server,
+`WorkerStorageClient::MAINNET_URL`.
 
 ## Cloudflare bindings
 
@@ -385,7 +388,7 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 
 | Feature | Default | Pulls in |
 |---|---|---|
-| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0); `refund::refund_derivation` and `refund::recover_refund`, `refund::issue_refund_with_derivation` and `refund::recover_refund_by_derivation` (0.8.1); see [Refunds](#refunds) |
+| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0); `refund::refund_derivation` and `refund::recover_refund`, `refund::issue_refund_with_derivation` and `refund::recover_refund_by_derivation` (0.8.1); `refund::issue_refund_with_options` (0.8.5); see [Refunds](#refunds) |
 | `d1-claims` | off | `worker/d1` - enables exact payment-prefix bindings and idempotency claims on D1 |
 
 ## Refunds
@@ -393,6 +396,56 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 Feature `refund`. A refund pays the client's BRC-29 key, with the server as sender, under a derivation prefix and
 suffix. From 0.8.1 that derivation is known before the call, so a door that did not receive the storage server's answer
 can rebuild the refund's receipt (`RefundInfo`) from the payment.
+
+**The storage server is the host's own choice.** Every refund call takes its URL (`storage_url`); `None` is the
+reference's public server, `WorkerStorageClient::MAINNET_URL`. A refund goes through the server that holds the coins it
+spends.
+
+**What the client signs (0.8.5).** A refund from the server's own coins (`issue_refund`, `issue_refund_with_derivation`,
+`issue_refund_with_options`) is built by the storage server, which chooses the coins and adds the change. Before the
+client signs it:
+
+- Output 0 is the refund asked, at its script and amount, and it is there once.
+- Every other output is change, to a script the client derives itself under the wallet's own key from the derivation the
+  server names, or the one charge of the server's that the host's cap admits.
+- Every input's amount and script are read from its source transaction in the action's `inputBeef`, whose hash is the
+  outpoint's txid.
+- The fee, inputs less outputs, is within a bound: the refund's size at 500 satoshis per 1,000 bytes
+  (`REFUND_FEE_BOUND_SATS_PER_KB`), rounded up, or at the rate the host sets. One coin, the refund and its change are
+  held to 113 satoshis; a server that builds at 101 satoshis per 1,000 bytes asks 23.
+
+Any other action is not signed and nothing is sent. It is aborted at the server, so its coins are free again, and the
+call answers `RefundError::CreateAction`. `RefundError::refused_action()` reads it as a `RefusedAction`: `rule`, the rule
+that was not kept (`RefusedRule`; for a charge, its `satoshis`, the `purpose` the server stated and the host's `cap`),
+and `abort_error`, why the action could not be aborted when it could not. A signing that fails aborts the action too.
+
+**A storage server's charge.** WITH NO CAP SET, A CHARGE IS REFUSED: from 0.8.5 a refund from the server's own coins
+through a storage server that adds a charge answers the refusal above until the host sets a cap. A host whose server
+charges issues with `issue_refund_with_options`:
+
+```rust,ignore
+let options = RefundOptions::new()
+    .with_storage_charge_cap(1_000) // the most one refund may carry as the server's charge, in satoshis
+    .with_fee_rate(500);            // satoshis per 1,000 bytes; optional
+match issue_refund_with_options(key, client, amount, "refund", Some(url), &prefix, &suffix, &options).await {
+    // `spend.fee`, `spend.charge` (its satoshis and stated purpose) and `spend.change`
+    Ok(issued) => { log(&issued.spend); hand(issued.refund) }
+    Err(e) => match e.refused_action().map(|refused| refused.rule) {
+        Some(RefusedRule::Charge { satoshis, purpose, .. }) => tell_the_operator(satoshis, &purpose),
+        _ => return Err(e),
+    },
+}
+```
+
+One charge is accepted, at most the cap, and only with a purpose stated. A host sets the fee rate above its server's
+own: a change too small to be worth an output may be left to the fee.
+
+**What left the wallet beside the refund.** `issue_refund_with_options` answers a `RefundWithSpend`: the `refund`
+(`RefundInfo`) and its `spend`, the fee, the charge and the change; with the refund they are all of the coins spent. On
+any receipt, `RefundInfo::beside_refund()` reads the fee and what the outputs after the refund hold from the transaction
+itself (`None` where the receipt does not carry the source of every input).
+
+`issue_refund_from_payment` spends the payment's output alone, at a fixed fee of 23 satoshis, and admits no charge.
 
 **The rule** (`refund::refund_derivation`, used by every refund `refund::issue_refund_from_payment` makes, full or
 partial): prefix = standard base64 (padded) of SHA-256 over the ASCII bytes `bsv-middleware refund v1 prefix ` followed
@@ -537,9 +590,9 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
 
 | Answer | From | A door |
 |---|---|---|
-| `RefundError::KeyDerivation`, `CreateAction`, `Signing` | `issue_refund`, `issue_refund_with_derivation` | NOT SENT: answered before `processAction` |
-| `RefundError::BeefConstruction` | `issue_refund`, `issue_refund_with_derivation` | NOT SENT |
-| `RefundError::ProcessAction` | `issue_refund`, `issue_refund_with_derivation` | MAY HAVE BEEN SENT: `recover_refund_by_derivation` with the saved derivation; from `issue_refund`, hold the claim |
+| `RefundError::KeyDerivation`, `CreateAction`, `Signing` | `issue_refund`, `issue_refund_with_derivation`, `issue_refund_with_options` | NOT SENT: answered before `processAction`. `refused_action()` on `CreateAction` tells an action the client did not sign, and why |
+| `RefundError::BeefConstruction` | `issue_refund`, `issue_refund_with_derivation`, `issue_refund_with_options` | NOT SENT |
+| `RefundError::ProcessAction` | `issue_refund`, `issue_refund_with_derivation`, `issue_refund_with_options` | MAY HAVE BEEN SENT: `recover_refund_by_derivation` with the saved derivation; from `issue_refund`, hold the claim |
 | `PaymentRefundError::InvalidOutpoint`, `ZeroAmount`, `AboveLargest`, `Refund(_)` | `issue_refund_from_payment` | NOT SENT: answered before any call, or (`Refund(_)`) before `processAction` |
 | `PaymentRefundError::NotSent`, `NamedInputsShort`, `UnexpectedTemplate` | `issue_refund_from_payment` | NOT SENT |
 | `PaymentRefundError::InputUnavailable` | `issue_refund_from_payment` | NOT SENT by this call; an earlier refund may hold the output: `recover_refund` first |
