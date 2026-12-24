@@ -44,8 +44,9 @@ use bsv_sdk::transaction::{
 };
 use serde_json::{json, Value};
 
-#[path = "support/atomic.rs"]
-mod atomic;
+#[path = "support/vectors.rs"]
+mod vectors;
+use vectors::presented;
 
 const PINNED: &str = include_str!("../conformance/brc29-payment-vectors.json");
 /// SHA-256 of the pinned copy: the owner's file (blob `8eede32d` of the
@@ -98,13 +99,6 @@ fn lookup_answer(lookup: &Value, height: u32) -> Result<String, String> {
         "error" => Err(s(lookup, "reason").to_string()),
         other => panic!("unknown lookup answer {other:?}"),
     }
-}
-
-/// The payment of `case` as a payer presents it: the vector's BEEF under the
-/// Atomic prefix naming its subject. The vectors are written as plain BEEF,
-/// which no door takes.
-fn presented(case: &Value) -> Vec<u8> {
-    atomic::atomic_form(&hex::decode(s(&case["transaction"], "beef_hex")).unwrap())
 }
 
 /// Run one case: `stage: "config"` through `verify_brc29_payment` with the

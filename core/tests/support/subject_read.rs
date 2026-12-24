@@ -10,7 +10,7 @@ use bsv_sdk::transaction::Transaction;
 
 #[path = "atomic.rs"]
 pub mod atomic;
-pub use atomic::atomic_form;
+pub use atomic::atomic_naming_last_entry;
 
 /// Who pays whom, at which output, for how much.
 pub struct Terms<'a> {
@@ -99,15 +99,20 @@ impl Tally {
     }
 }
 
-/// Compare the two reads on one body. A body with no Atomic prefix is refused
-/// by the crate at both readers, `NotAtomic`, and compared in its Atomic form
-/// ([`atomic_form`]). Wherever the reference read reads a subject, the crate
+/// Compare the two reads on one body ([`compare_as`]), a body with no Atomic
+/// prefix in the Atomic form that names its last entry.
+pub fn compare(label: &str, terms: &Terms, presented: &[u8]) -> Tally {
+    let named = atomic_naming_last_entry(presented);
+    compare_as(label, terms, presented, &named)
+}
+
+/// Compare the two reads on `bytes`, the Atomic form of `presented`. Where
+/// `presented` has no Atomic prefix, the crate refuses it at both readers,
+/// `NotAtomic`. Wherever the reference read reads a subject, the crate
 /// reads the same txid and the same verdict; where it stops at bsv-rs's link
 /// bound, the crate reads the subject the bytes name; wherever else it
 /// refuses, the crate refuses with the same reason.
-pub fn compare(label: &str, terms: &Terms, presented: &[u8]) -> Tally {
-    let named = atomic_form(presented);
-    let bytes = named.as_slice();
+pub fn compare_as(label: &str, terms: &Terms, presented: &[u8], bytes: &[u8]) -> Tally {
     let plain = usize::from(bytes.len() != presented.len());
     if plain == 1 {
         let refusal = UnverifiableReason::NotAtomic;

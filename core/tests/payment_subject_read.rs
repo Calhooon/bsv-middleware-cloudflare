@@ -6,7 +6,8 @@
 //! for comparison is `Transaction::from_beef`, which also links the subject's
 //! input ancestry. Both pick the subject the same way: the Atomic BEEF's
 //! named transaction. A body with no Atomic prefix is refused, and its Atomic
-//! form, naming its last entry, is compared. This differential pin runs the
+//! form is compared: a vector's names the case's own txid, any other body's
+//! its last entry. This differential pin runs the
 //! two reads side by side (`support/subject_read.rs`) over the 22 conformance
 //! vectors, the shapes the crate's own fixtures build, and generated BEEFs of
 //! every shape the selection can meet: Atomic BEEF naming the tip, an ancestor
@@ -23,6 +24,9 @@ mod subject_read;
 #[path = "support/doors.rs"]
 mod doors;
 
+#[path = "support/vectors.rs"]
+mod vectors;
+
 use bsv_middleware_core::expected_locking_script;
 use bsv_sdk::primitives::{PrivateKey, Writer};
 use bsv_sdk::script::{LockingScript, UnlockingScript};
@@ -30,7 +34,7 @@ use bsv_sdk::transaction::{
     Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
 };
 use serde_json::Value;
-use subject_read::{compare, Tally, Terms};
+use subject_read::{compare, compare_as, Tally, Terms};
 
 const VECTORS: &str = include_str!("../conformance/brc29-payment-vectors.json");
 
@@ -425,6 +429,7 @@ fn the_vectors_read_the_same_subject() {
     for case in cases {
         let (beef, server, sender, prefix, suffix, index, required) = vector_terms(case);
         largest = largest.max(beef.len());
+        let named = vectors::presented(case);
         for output_index in [index, 0, 1, 2] {
             let terms = Terms {
                 server_key: &server,
@@ -434,7 +439,12 @@ fn the_vectors_read_the_same_subject() {
                 output_index,
                 required,
             };
-            tally.add(compare(case["name"].as_str().unwrap(), &terms, &beef));
+            tally.add(compare_as(
+                case["name"].as_str().unwrap(),
+                &terms,
+                &beef,
+                &named,
+            ));
         }
     }
     println!("vectors: {tally:?}, largest BEEF {largest} B");
@@ -538,7 +548,8 @@ fn a_shared_parent_reads_the_same_subject() {
     println!("shared parent: {tally:?}");
     assert_eq!(tally.link_bound_only, 2, "{tally:?}");
     for proven in [false, true] {
-        let beef = subject_read::atomic_form(&shared_parent(1, 64 * 1024, 300, proven));
+        let beef =
+            subject_read::atomic_naming_last_entry(&shared_parent(1, 64 * 1024, 300, proven));
         assert_eq!(
             bsv_middleware_core::verify_payment_output(
                 SERVER_KEY, &sender, PREFIX, SUFFIX, &beef, 0, REQUIRED

@@ -98,7 +98,7 @@ fn vector_payment(case: &Value) -> Payment {
         sender: s(case, "sender_identity_key").into(),
         prefix: s(case, "derivation_prefix").into(),
         suffix: s(case, "derivation_suffix").into(),
-        beef: atomic::atomic_form(&hex::decode(s(&case["transaction"], "beef_hex")).unwrap()),
+        beef: vectors::presented(case),
         output_index: case["output_index"].as_u64().unwrap() as usize,
         required: case["required_satoshis"].as_u64().unwrap(),
         roots,

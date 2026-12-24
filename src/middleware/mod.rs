@@ -6,6 +6,9 @@ pub mod payment;
 pub mod session_lane;
 #[cfg(test)]
 mod session_lane_tests;
+#[cfg(test)]
+#[path = "../../tests/support/vectors.rs"]
+mod vectors;
 
 pub use auth::{
     add_lane_cors_headers, process_auth, process_auth_do, process_auth_do_with_body_bounds,

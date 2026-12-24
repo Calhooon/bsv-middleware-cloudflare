@@ -31,8 +31,9 @@ use bsv_sdk::primitives::PrivateKey;
 use bsv_sdk::transaction::Transaction;
 use serde_json::{json, Value};
 
-#[path = "support/atomic.rs"]
-mod atomic;
+#[path = "support/vectors.rs"]
+mod vectors;
+use vectors::presented;
 
 /// This crate's copy of the vector file (inside the package, so the
 /// published tarball runs it); the adapter pins it equal to the root copy.
@@ -98,13 +99,6 @@ fn word_of(answer: &Result<PaymentVerdict, PaymentFault>) -> (String, Value) {
         ),
         Err(fault) => (format!("Fault({fault:?})"), json!({})),
     }
-}
-
-/// The payment of `case` as a payer presents it: the vector's BEEF under the
-/// Atomic prefix naming its subject. The vectors are written as plain BEEF,
-/// which no door takes ([`a_vector_with_no_prefix_is_the_payers_to_send_again`]).
-fn presented(case: &Value) -> Vec<u8> {
-    atomic::atomic_form(&hex::decode(s(&case["transaction"], "beef_hex")).unwrap())
 }
 
 /// Run one case: `stage: "config"` is a configuration the adapter's gate

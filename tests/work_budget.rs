@@ -1,4 +1,4 @@
-#[path = "support/atomic.rs"]
-mod atomic;
+#[path = "support/vectors.rs"]
+mod vectors;
 
 include!("support/work_budget.rs");

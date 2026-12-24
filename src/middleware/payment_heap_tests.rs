@@ -425,7 +425,7 @@ fn vector_transactions() -> Vec<(String, Vec<u8>)> {
         .map(|case| {
             (
                 case["name"].as_str().unwrap().to_string(),
-                from_hex(case["transaction"]["beef_hex"].as_str().unwrap()).unwrap(),
+                crate::middleware::vectors::presented(case),
             )
         })
         .collect()

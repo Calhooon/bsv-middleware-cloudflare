@@ -135,7 +135,7 @@ fn shapes() -> Vec<(String, Vec<u8>)> {
     ));
     shapes
         .into_iter()
-        .map(|(name, bytes)| (name, atomic::atomic_form(&bytes)))
+        .map(|(name, bytes)| (name, atomic::atomic_naming_last_entry(&bytes)))
         .collect()
 }
 
