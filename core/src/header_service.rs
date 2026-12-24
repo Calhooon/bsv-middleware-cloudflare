@@ -81,9 +81,10 @@ impl std::error::Error for ServiceError {}
 ///
 /// `Ok(Some(root))` is the header at `height`; `Ok(None)` means the service
 /// has no header at that height yet (not indexed); `Err` means it could not
-/// answer. The last two are the same to SPV: the root goes unchecked and the
-/// verdict is [`Unverifiable`](crate::PaymentVerdict::Unverifiable), a
-/// refusal (fail closed). A root that differs is
+/// answer. Either leaves the root unchecked, and the verdict is
+/// [`Unverifiable`](crate::PaymentVerdict::Unverifiable), a refusal (fail
+/// closed), unless a root the service answered is a mismatch; `Err` also ends
+/// the asking for that payment. A root that differs is
 /// [`RootMismatch`](crate::PaymentVerdict::RootMismatch).
 ///
 /// The future is whatever the implementation returns (no `Send` bound is

@@ -664,7 +664,7 @@ The check runs, in order:
    valid with no root and this check refused it). The payer's side either way (ruled 2026-10-09): the server never
    fetches a missing proof; the payer sends a proven BEEF.
 5. **SPV**: each distinct merkle root, lowest height first, is checked against block headers from a
-   ChainTracks-compatible service, asked once for all the heights the payment needs ([the routes it is
+   ChainTracks-compatible service, asked for each height the payment's proofs give, once ([the routes it is
    asked](#the-routes-a-header-service-is-asked)), before any script is run and
    before any height of a proof is used. Fail-closed both ways: a root
    the service cannot answer for (outage, timeout, HTTP error, height not yet indexed) is `Unverifiable` with
@@ -698,7 +698,13 @@ POST {header_url}/findHeaderHexForHeights      {"heights":[900000,900001]}
 
 One element answers each height the service holds a header at; a height with no element is one it does not hold, and
 its root is unanswered, never denied. A header service may have this route or not: where it answers 404 or 405 the check
-reads `GET {header_url}/findHeaderHexForHeight?height=N` instead, one height at a time, each height once.
+reads `GET {header_url}/findHeaderHexForHeight?height=N` instead, one height at a time, each height once. A header
+service without the route must answer the `POST` with 404 or 405 to be read this way: any other answer from it is no
+answer, and the payment is not judged.
+
+An answer of the route that carries a header at a height not asked, two headers at one height, or a header that is not
+80 bytes is not read at all: no root is taken from it, the payment is not judged, and the payer sends the same payment
+again.
 
 The check stops asking at the first call the header service does not answer (a 429, any other error status, a failed
 fetch, an answer that cannot be read; at the single read, a height it does not hold too). Every root not answered by
