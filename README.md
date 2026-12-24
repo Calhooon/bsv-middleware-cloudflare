@@ -448,15 +448,27 @@ Any other action is not signed and nothing is sent. It is aborted at the server,
 call answers `RefundError::CreateAction`. `RefundError::refused_action()` reads it as a `RefusedAction`: `rule`, the rule
 that was not kept (`RefusedRule`; for a charge, its `satoshis`, the `purpose` the server stated and the host's `cap`),
 and `abort_error`, why the action could not be aborted when it could not. A signing that fails aborts the action too.
+From a payment, the text of `UnexpectedTemplate`, `Signing` and `NotSent` says why an abort failed.
 An input whose source transaction the `inputBeef` names by its id alone is `RefusedRule::Input`: the action is aborted
 and nothing was sent, so presenting the refund again is safe.
 
-**The server's answers (0.8.5).** Every refund, from the server's own coins or from a payment, acts on the storage
-server's verified answers alone: the answers to `createAction`, `processAction` and `abortAction` are read once their
-BRC-104 signature verifies under the server's key for this request. A `createAction` answer that does not verify is
-`RefundError::CreateAction` (from a payment, `PaymentRefundError::Refund` holding it): nothing is signed, and the action
-it names is aborted. A `processAction` answer that does not verify is `ProcessAction`: the refund may have been sent, and
-the door recovers it.
+**The server's answers (0.8.5).** Every refund, recovery and status reads these answers of the storage server once their
+BRC-104 signature verifies, for this request, under the identity key the server gave in the session's handshake:
+`makeAvailable`, `findOrInsertUser`, `createAction`, `processAction`, `abortAction`, `listActions` and `getBeefForTxid`.
+What a reply that does not verify comes to is by its call:
+
+| Call | Answer |
+|---|---|
+| `createAction` | `RefundError::CreateAction` (from a payment, `PaymentRefundError::Refund` holding it): nothing is signed and no abort is sent, since the action it names is not one the client can trust; coins the server holds for it stay held until the server releases them |
+| `processAction` | `ProcessAction`: the refund may have been sent, and the door recovers it |
+| `abortAction` | the abort's failure, told in the refund's error |
+| `listActions` | `PaymentRefundError::ListActions`: the listing says nothing, and the door asks again |
+| `getBeefForTxid` | the transaction is not served: a refund that stands is `RefundStands`, its receipt read later |
+| `makeAvailable`, `findOrInsertUser` | the call that opened the session fails, before any refund is asked |
+
+A reply with an HTTP status outside 200 to 299 is the call's failure, signed or not, its text the server's words.
+`relinquishOutput`'s answer is not read: the call is best effort. The other calls of `WorkerStorageClient` read a reply
+as they did; its `*_typed` calls answer from the server's verified answer alone.
 
 **A storage server's charge.** WITH NO CAP SET, A CHARGE IS REFUSED: from 0.8.5 a refund from the server's own coins
 through a storage server that adds a charge answers the refusal above until the host sets a cap. A host whose server

@@ -408,10 +408,9 @@ async fn a_source_named_by_its_id_alone_is_refused_by_its_input() {
 }
 
 /// A storage server whose reply to `createAction` is not its verified
-/// answer, naming the action `named`; its `abortAction` answers `aborts`.
+/// answer.
+#[derive(Default)]
 struct Unverified {
-    named: Option<&'static str>,
-    aborts: Result<(), String>,
     calls: Vec<String>,
 }
 
@@ -423,17 +422,12 @@ impl RefundStorage for Unverified {
         Err(Refusal {
             text: NOT_VERIFIED.into(),
             data: None,
-            unverified: self.named.map(str::to_string),
+            unverified: true,
         })
     }
 
-    async fn abort_action(&mut self, reference: &str) {
-        self.calls.push(format!("abortAction {reference}"));
-    }
-
-    async fn try_abort_action(&mut self, reference: &str) -> Result<(), String> {
-        self.abort_action(reference).await;
-        self.aborts.clone()
+    async fn abort_action(&mut self, _reference: &str) {
+        panic!("no abort is sent")
     }
 
     async fn process_action(&mut self, _args: Value) -> Result<Value, String> {
@@ -446,38 +440,23 @@ impl RefundStorage for Unverified {
 }
 
 /// A building answer that is not the server's verified one is the fault of
-/// the call: its action is aborted, and nothing is signed.
+/// the call: nothing is signed, no abort is sent, and the error says so.
 #[tokio::test]
-async fn an_answer_that_does_not_verify_is_aborted_and_not_signed() {
-    let not_aborted = format!("{NOT_VERIFIED}; the action was not aborted: connection reset");
-    for (named, aborts, text) in [
-        (Some("ref"), Ok(()), NOT_VERIFIED),
-        (
-            Some("ref"),
-            Err("connection reset".to_string()),
-            not_aborted.as_str(),
-        ),
-        (None, Ok(()), NOT_VERIFIED),
-    ] {
-        let mut storage = Unverified {
-            named,
-            aborts,
-            calls: Vec::new(),
-        };
-        let Err(err) = run(&mut storage, &RefundOptions::new()).await else {
-            panic!("signed");
-        };
-        assert!(
-            matches!(&err, RefundError::CreateAction(t) if t == text),
-            "{err:?}"
-        );
-        assert_eq!(err.refused_action(), None);
-        let aborted = named.map(|reference| format!("abortAction {reference}"));
-        let calls: Vec<String> = std::iter::once("createAction".to_string())
-            .chain(aborted)
-            .collect();
-        assert_eq!(storage.calls, calls);
-    }
+async fn an_answer_that_does_not_verify_is_not_signed_and_no_abort_is_sent() {
+    let mut storage = Unverified::default();
+    let Err(err) = run(&mut storage, &RefundOptions::new()).await else {
+        panic!("signed");
+    };
+    let RefundError::CreateAction(text) = &err else {
+        panic!("{err:?}");
+    };
+    assert!(text.starts_with(NOT_VERIFIED), "{text}");
+    assert!(
+        text.contains("nothing was signed and no abort was sent"),
+        "{text}"
+    );
+    assert_eq!(err.refused_action(), None);
+    assert_eq!(storage.calls, ["createAction"]);
 }
 
 /// A storage server whose `abortAction` fails.

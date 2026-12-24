@@ -168,11 +168,12 @@ pub enum PaymentRefundError {
     },
     /// The server's template is not a refund of the payment alone, paid by
     /// the client (another input, another output, another payer, or other
-    /// figures). The action was aborted and nothing was signed or sent.
+    /// figures). The action was aborted and nothing was signed or sent; when
+    /// it could not be aborted, the text says why.
     UnexpectedTemplate(String),
     /// The refund was signed, but the signed transaction or its AtomicBEEF
     /// did not check. The action was aborted and the transaction was not
-    /// handed to the server.
+    /// handed to the server; when it could not be aborted, `debug` says why.
     NotSent {
         /// The signed refund's txid.
         txid: String,
@@ -423,7 +424,8 @@ impl From<RefundError> for PaymentRefundError {
 /// Once the refund is signed, every error carries its txid
 /// ([`PaymentRefundError::txid`]). The AtomicBEEF is built before the refund
 /// is handed to the server; when it cannot be, the action is aborted
-/// ([`PaymentRefundError::NotSent`]). A failed `processAction` call is
+/// ([`PaymentRefundError::NotSent`]). An abort that fails is told in the
+/// error's text. A failed `processAction` call is
 /// [`PaymentRefundError::ProcessAction`], and a `failed` answer for the
 /// refund is [`PaymentRefundError::SendFailed`].
 ///
@@ -806,10 +808,27 @@ pub(super) trait RefundStorage {
 pub(super) struct Refusal {
     pub(super) text: String,
     pub(super) data: Option<Value>,
-    /// The action a reply names that is not the server's verified answer.
-    /// It is aborted, and nothing of it is signed.
-    pub(super) unverified: Option<String>,
+    /// Whether the failure is that the reply is not the server's verified
+    /// answer.
+    pub(super) unverified: bool,
 }
+
+impl Refusal {
+    /// The error's words. A reply that does not verify names no action the
+    /// client can trust: nothing is signed, no abort is sent, and the words
+    /// say so.
+    pub(super) fn told(&self) -> String {
+        if self.unverified {
+            return format!("{}{NO_ABORT}", self.text);
+        }
+        self.text.clone()
+    }
+}
+
+/// What a `createAction` failure's words end with when the reply did not
+/// verify.
+const NO_ABORT: &str = "; nothing was signed and no abort was sent: coins the server \
+                                   holds for it stay held until the server releases them";
 
 /// The storage server, through a client with a session.
 pub(super) struct Remote {
@@ -825,7 +844,7 @@ impl RefundStorage for Remote {
             .map_err(|f| Refusal {
                 text: f.error.to_string(),
                 data: f.data,
-                unverified: f.unverified_reference,
+                unverified: f.unverified,
             })
     }
 
@@ -866,19 +885,19 @@ impl RefundStorage for Remote {
 impl RecoverStorage for Remote {
     async fn list_actions(&mut self, args: Value) -> Result<Value, String> {
         self.client
-            .rpc_call("listActions", vec![self.auth.clone(), args])
+            .rpc_call_verified("listActions", vec![self.auth.clone(), args])
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|f| f.error.to_string())
     }
 
     async fn get_beef_for_txid(&mut self, txid: &str) -> Result<Value, String> {
         self.client
-            .rpc_call(
+            .rpc_call_verified(
                 "getBeefForTxid",
                 vec![self.auth.clone(), json!({ "txid": txid })],
             )
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|f| f.error.to_string())
     }
 }
 
@@ -893,12 +912,10 @@ async fn refund_with<S: RefundStorage>(
     let args = create_args(refund.locking_script, refund.satoshis, description, payment);
     let template = match storage.create_action(args).await {
         Ok(template) => template,
-        Err(refusal) => {
-            if let Some(reference) = &refusal.unverified {
-                abort(storage, reference).await;
-            }
-            return Err(classify_create_error(payment, &refusal));
+        Err(refusal) if refusal.unverified => {
+            return Err(RefundError::CreateAction(refusal.told()).into());
         }
+        Err(refusal) => return Err(classify_create_error(payment, &refusal)),
     };
     let reference = template
         .get("reference")
@@ -907,14 +924,14 @@ async fn refund_with<S: RefundStorage>(
         .to_string();
 
     if let Err(msg) = check_template(&template, refund) {
-        abort(storage, &reference).await;
+        let msg = aborted(storage, &reference, msg).await;
         return Err(PaymentRefundError::UnexpectedTemplate(msg));
     }
 
     let signed_tx = match signer::sign_create_action_template(wallet, &template) {
         Ok(tx) => tx,
         Err(e) => {
-            abort(storage, &reference).await;
+            let e = aborted(storage, &reference, e).await;
             return Err(RefundError::Signing(e).into());
         }
     };
@@ -925,7 +942,7 @@ async fn refund_with<S: RefundStorage>(
     let beef_bytes = match beef {
         Ok(bytes) => bytes,
         Err(debug) => {
-            abort(storage, &reference).await;
+            let debug = aborted(storage, &reference, debug).await;
             return Err(PaymentRefundError::NotSent { txid, debug });
         }
     };
@@ -980,7 +997,8 @@ fn spend_of(template: &Value) -> RefundSpend {
     }
 }
 
-/// A storage client with a session, and the `auth` member of its calls.
+/// A storage client with a session, and the `auth` member of its calls. The
+/// answers it reads are the server's verified ones, as the refund's are.
 pub(super) async fn connect(
     private_key: PrivateKey,
     server_identity: &str,
@@ -991,11 +1009,14 @@ pub(super) async fn connect(
         Some(url) => WorkerStorageClient::new(storage_wallet, url),
         None => WorkerStorageClient::mainnet(storage_wallet),
     };
-    client.make_available().await.map_err(|e| e.to_string())?;
-    let user = client
-        .find_or_insert_user(server_identity)
+    let _: Value = client
+        .rpc_call_verified("makeAvailable", vec![])
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|f| f.error.to_string())?;
+    let user: Value = client
+        .rpc_call_verified("findOrInsertUser", vec![json!(server_identity)])
+        .await
+        .map_err(|f| f.error.to_string())?;
     let user_id = user.get("userId").and_then(|v| v.as_i64());
     Ok((
         client,
@@ -1003,15 +1024,15 @@ pub(super) async fn connect(
     ))
 }
 
-/// Release the inputs of an action that will not be sent, when the server
-/// named it.
-pub(super) async fn abort<S: RefundStorage>(storage: &mut S, reference: &str) {
-    if !reference.is_empty() {
-        storage.abort_action(reference).await;
-    }
+/// Releases the inputs of an action that will not be sent, and answers
+/// `text`, with why the action was not aborted when it was not.
+async fn aborted<S: RefundStorage>(storage: &mut S, reference: &str, text: String) -> String {
+    let abort_error = abort_or_why(storage, reference).await;
+    super::built::with_abort_error(text, abort_error.as_deref())
 }
 
-/// [`abort`], answering why the action was not aborted when it was not.
+/// Releases the inputs of an action that will not be sent, and answers why
+/// it was not aborted when it was not.
 pub(super) async fn abort_or_why<S: RefundStorage>(
     storage: &mut S,
     reference: &str,
@@ -1580,6 +1601,8 @@ mod tests {
         listed_status: Option<&'static str>,
         /// The server's refusal of `createAction`.
         refusal: Option<Refusal>,
+        /// Why every `abortAction` call fails, when it does.
+        abort_fails: Option<&'static str>,
         /// Every `getBeefForTxid` call fails.
         beef_fails: bool,
         /// `getBeefForTxid` serves nothing for the refund.
@@ -1599,6 +1622,11 @@ mod tests {
 
         async fn abort_action(&mut self, reference: &str) {
             self.calls.push(format!("abortAction {reference}"));
+        }
+
+        async fn try_abort_action(&mut self, reference: &str) -> Result<(), String> {
+            self.abort_action(reference).await;
+            self.abort_fails.map_or(Ok(()), |why| Err(why.into()))
         }
 
         async fn process_action(&mut self, args: Value) -> Result<Value, String> {
@@ -1921,6 +1949,7 @@ mod tests {
             parent_proof: Some(proof.to_hex().unwrap()),
             listed_status: None,
             refusal: None,
+            abort_fails: None,
             beef_fails: false,
             refund_unserved: false,
         }
@@ -1981,27 +2010,79 @@ mod tests {
     }
 
     /// A building answer that is not the server's verified one is the
-    /// fault of the call: its action is aborted, and nothing is signed.
+    /// fault of the call: nothing is signed, no abort is sent, and the error
+    /// says so.
     #[tokio::test]
-    async fn an_answer_that_does_not_verify_is_aborted_and_not_signed() {
+    async fn an_answer_that_does_not_verify_is_not_signed_and_no_abort_is_sent() {
         let text = "Transport error: storage reply is not the server's verified answer: x";
-        for (named, calls) in [
-            (Some("ref"), vec!["createAction", "abortAction ref"]),
-            (None, vec!["createAction"]),
-        ] {
+        let mut server = server_with_payment(1_000, Answer::Sending);
+        server.refusal = Some(Refusal {
+            text: text.into(),
+            data: None,
+            unverified: true,
+        });
+        let err = run(&mut server, 1_000, 977).await.unwrap_err();
+        let PaymentRefundError::Refund(RefundError::CreateAction(told)) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(told.starts_with(text), "{told}");
+        assert!(
+            told.contains("nothing was signed and no abort was sent"),
+            "{told}"
+        );
+        assert_eq!(server.calls, vec!["createAction"]);
+        assert!(server.processed.is_none());
+    }
+
+    /// An abort that fails is told in the error, whichever step the action
+    /// was not signed or not sent at.
+    #[tokio::test]
+    async fn an_abort_that_fails_is_told_in_the_error() {
+        let server = || {
             let mut server = server_with_payment(1_000, Answer::Sending);
-            server.refusal = Some(Refusal {
-                text: text.into(),
-                data: None,
-                unverified: named.map(str::to_string),
-            });
-            let err = run(&mut server, 1_000, 977).await.unwrap_err();
-            assert!(
-                matches!(&err, PaymentRefundError::Refund(RefundError::CreateAction(t)) if t == text),
-                "{err:?}"
-            );
-            assert_eq!(server.calls, calls);
-            assert!(server.processed.is_none());
+            server.abort_fails = Some("connection reset");
+            server
+        };
+        let mut another_payer = server();
+        another_payer.stub.coins[0].sender_identity_key = Some(identity(SERVER_KEY));
+        let mut unsignable = server();
+        unsignable.stub.coins[0].locking_script = refund_script();
+        let mut no_beef = server();
+        no_beef.input_beef = vec![1, 2, 3];
+        for mut server in [another_payer, unsignable, no_beef] {
+            let err = run(&mut server, 1_000, 600).await.unwrap_err();
+            let told = match &err {
+                PaymentRefundError::UnexpectedTemplate(text)
+                | PaymentRefundError::Refund(RefundError::Signing(text))
+                | PaymentRefundError::NotSent { debug: text, .. } => text,
+                other => panic!("{other:?}"),
+            };
+            let why = "; the action was not aborted: connection reset";
+            assert!(told.ends_with(why), "{told}");
+            assert_eq!(server.calls, vec!["createAction", "abortAction ref"]);
+        }
+    }
+
+    /// Structural: every call whose answer a refund, its recovery or its
+    /// status acts on is read by the verifying path.
+    #[test]
+    fn a_refunds_reads_are_the_servers_verified_answers() {
+        let whole = include_str!("payment.rs");
+        let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
+        assert_eq!(src.matches(".rpc_call(").count(), 0);
+        for method in [
+            "makeAvailable",
+            "findOrInsertUser",
+            "createAction",
+            "abortAction",
+            "processAction",
+            "listActions",
+            "getBeefForTxid",
+        ] {
+            let quoted = format!("\"{method}\"");
+            let at = src.find(&quoted).unwrap_or_else(|| panic!("{method}"));
+            let call = src[..at].rfind(".rpc_call").unwrap();
+            assert!(src[call..at].starts_with(".rpc_call_verified("), "{method}");
         }
     }
 
@@ -3579,7 +3660,7 @@ mod tests {
     /// A refusal in words alone, as an older server answers.
     fn words(text: &str) -> Refusal {
         Refusal {
-            unverified: None,
+            unverified: false,
             text: text.to_string(),
             data: None,
         }
@@ -3598,7 +3679,7 @@ mod tests {
             ("sourcePending", InputUnavailableReason::SourcePending),
         ] {
             let refusal = Refusal {
-                unverified: None,
+                unverified: false,
                 text: "RPC error: JSON-RPC error -32602: words of another form".into(),
                 data: Some(json!({
                     "code": "ERR_INPUT_UNAVAILABLE",
@@ -3618,7 +3699,7 @@ mod tests {
 
         // Another output named in the data is not this payment's refusal.
         let other = Refusal {
-            unverified: None,
+            unverified: false,
             text: "words".into(),
             data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE",
                               "outpoint": format!("{}.9", "cd".repeat(32)),
@@ -3631,7 +3712,7 @@ mod tests {
 
         // A reason this crate does not know is no reason.
         let new = Refusal {
-            unverified: None,
+            unverified: false,
             text: "words".into(),
             data: Some(
                 json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint(),
@@ -3671,7 +3752,7 @@ mod tests {
         assert_eq!(err.input_unavailable_reason(), None);
 
         let no_reason = Refusal {
-            unverified: None,
+            unverified: false,
             text: text.clone(),
             data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint()})),
         };
@@ -3681,7 +3762,7 @@ mod tests {
         );
 
         let odd = Refusal {
-            unverified: None,
+            unverified: false,
             text: "words".into(),
             data: Some(
                 json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint(),
@@ -3699,7 +3780,7 @@ mod tests {
             p.outpoint()
         );
         let nested_no_reason = Refusal {
-            unverified: None,
+            unverified: false,
             text: nested.clone(),
             data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint()})),
         };
@@ -3710,7 +3791,7 @@ mod tests {
         }
 
         let stated = Refusal {
-            unverified: None,
+            unverified: false,
             text,
             data: Some(
                 json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint(),
@@ -3758,7 +3839,7 @@ mod tests {
     async fn a_held_output_is_answered_with_its_reason() {
         let mut server = server_with_payment(1_000, Answer::Sending);
         server.refusal = Some(Refusal {
-            unverified: None,
+            unverified: false,
             text: "RPC error: JSON-RPC error -32602: createAction: explicit input is unavailable"
                 .into(),
             data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE",

@@ -36,10 +36,10 @@ pub(crate) struct RpcFailure {
     /// refund's calls, feature `refund`).
     #[cfg_attr(not(feature = "refund"), allow(dead_code))]
     pub(crate) data: Option<Value>,
-    /// The action named by a reply that is not the server's verified answer
-    /// ([`RpcReply::read_verified`]): what to abort, and nothing else.
+    /// Whether the failure is that the reply is not the server's verified
+    /// answer to the call ([`RpcReply::read_verified`]).
     #[cfg_attr(not(feature = "refund"), allow(dead_code))]
-    pub(crate) unverified_reference: Option<String>,
+    pub(crate) unverified: bool,
 }
 
 impl RpcFailure {
@@ -49,7 +49,7 @@ impl RpcFailure {
         Self {
             error: AuthCloudflareError::TransportError(format!("RPC error: {}", error)),
             data,
-            unverified_reference: None,
+            unverified: false,
         }
     }
 }
@@ -59,7 +59,7 @@ impl From<AuthCloudflareError> for RpcFailure {
         Self {
             error,
             data: None,
-            unverified_reference: None,
+            unverified: false,
         }
     }
 }
@@ -140,9 +140,9 @@ impl RpcReply {
 
     /// The refund's reading: a result, or the server's own refusal with its
     /// `data`, only from the storage server's verified answer to this call.
-    /// A 2xx reply that is not one is a `TransportError` that says why, with
-    /// no `data`, and names the action it speaks of so that it can be
-    /// aborted. A reply with another status is the untyped call's error.
+    /// A 2xx reply that is not one is a `TransportError` that says why, and
+    /// nothing of it is read. A reply with another status is the untyped
+    /// call's error.
     #[cfg(feature = "refund")]
     fn read_verified<T: DeserializeOwned>(
         &self,
@@ -157,13 +157,10 @@ impl RpcReply {
         else {
             return self.read();
         };
-        let unverified_reference = serde_json::from_str::<Value>(&self.text)
-            .ok()
-            .and_then(|reply| Some(reply.pointer("/result/reference")?.as_str()?.to_string()));
         Err(RpcFailure {
             error: not_verified(&why),
             data: None,
-            unverified_reference,
+            unverified: true,
         })
     }
 
@@ -780,8 +777,8 @@ impl WorkerStorageClient {
     }
 
     /// [`rpc_call`](Self::rpc_call), its reply read by
-    /// [`RpcReply::read_verified`]: the calls a refund is built, handed over
-    /// and aborted by.
+    /// [`RpcReply::read_verified`]: every call a refund, its recovery and its
+    /// status act on the answer of.
     #[cfg(feature = "refund")]
     pub(crate) async fn rpc_call_verified<T: DeserializeOwned>(
         &mut self,
@@ -1416,8 +1413,7 @@ mod tests {
     }
 
     /// The refund's calls act on the storage server's verified answer to
-    /// this call alone; any other 2xx reply gives its action to abort and
-    /// nothing else.
+    /// this call alone; nothing of any other 2xx reply is read.
     #[cfg(feature = "refund")]
     #[test]
     fn a_refunds_call_reads_the_servers_verified_answer_alone() {
@@ -1432,7 +1428,7 @@ mod tests {
             refused.data,
             Some(refusal(1.into())["error"]["data"].clone())
         );
-        assert_eq!(refused.unverified_reference, None);
+        assert!(!refused.unverified);
 
         let mut another_request = stub.reply(200, &success, Signed::AsSent);
         another_request.request_id[0] ^= 1;
@@ -1466,19 +1462,16 @@ mod tests {
                 "{case}: {text}"
             );
             assert_eq!(failure.data, None, "{case}");
-            assert_eq!(
-                failure.unverified_reference.as_deref(),
-                Some("cmVm"),
-                "{case}"
-            );
+            assert!(failure.unverified, "{case}");
+            assert!(!text.contains("cmVm"), "{case}: {text}");
         }
         for signed in [Signed::Not, Signed::ByAnotherKey, Signed::BodyChangedAfter] {
             let failure = read(&stub.reply(200, &refusal(1.into()), signed)).unwrap_err();
             assert_eq!(failure.data, None);
-            assert_eq!(failure.unverified_reference, None);
+            assert!(failure.unverified);
         }
 
-        // Another status is the error it has always been, signed or not.
+        // Another status is the untyped call's error, signed or not.
         for signed in [Signed::AsSent, Signed::Not] {
             let reply = stub.reply(502, &serde_json::json!({"m": 1}), signed);
             assert_eq!(

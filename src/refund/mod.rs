@@ -85,7 +85,7 @@ pub enum RefundError {
     /// Key derivation failed (invalid keys, nonce creation, etc.)
     KeyDerivation(String),
     /// createAction call to storage server failed or its answer did not
-    /// verify as the server's, or the client did not
+    /// verify as the server's (no abort is sent then), or the client did not
     /// sign the action the server built
     /// ([`RefundError::refused_action`]). Nothing was sent.
     CreateAction(String),
@@ -616,14 +616,7 @@ async fn refund_from_coins_with<S: payment::RefundStorage>(
 
     let create_result = match storage.create_action(create_args).await {
         Ok(created) => created,
-        Err(refusal) => {
-            let abort_error = match &refusal.unverified {
-                Some(reference) => payment::abort_or_why(storage, reference).await,
-                None => None,
-            };
-            let text = built::with_abort_error(refusal.text, abort_error.as_deref());
-            return Err(RefundError::CreateAction(text));
-        }
+        Err(refusal) => return Err(RefundError::CreateAction(refusal.told())),
     };
     let reference = create_result
         .get("reference")

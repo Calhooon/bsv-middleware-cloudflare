@@ -37,10 +37,14 @@ this release by its locks alone.
   additive, are `issue_refund` and `issue_refund_from_payment` answering a `RefundWithSpend`.
 - An input whose source transaction the `inputBeef` names by its id alone is refused by name (`RefusedRule::Input`) and
   the action aborted: nothing was sent, and presenting the refund again is safe.
-- Every refund acts on the storage server's verified answers alone: the answers to `createAction`, `processAction` and
-  `abortAction` are read once their signature verifies. A `createAction` answer that does not verify is
-  `RefundError::CreateAction`, nothing signed and its action aborted; a `processAction` answer that does not is
-  `ProcessAction`, and the door recovers the refund.
+- Every refund, `recover_refund`, `recover_refund_by_derivation` and `refund_status` read the storage server's answers to
+  `makeAvailable`, `findOrInsertUser`, `createAction`, `processAction`, `abortAction`, `listActions` and `getBeefForTxid`
+  once their signature verifies, for the request, under the identity key the server gave in the session's handshake. A
+  reply that does not verify is the call's failure: `RefundError::CreateAction` for `createAction`, nothing signed and no
+  abort sent, and the error says so; `ProcessAction` for `processAction`, and the door recovers the refund;
+  `PaymentRefundError::ListActions` for `listActions`. A storage server whose answers are not signed refunds nothing
+  through this release. `relinquishOutput` is best effort and its answer is not read.
+- `issue_refund_from_payment` tells an abort that fails in the text of `UnexpectedTemplate`, `Signing` and `NotSent`.
 - Every error a door answers has one body: `"status": "error"`, `code` and its text. The bodies of `ERR_PAYMENT_MEMORY`,
   `ERR_PAYMENT_SIZE`, `ERR_AUTH_BODY_TOO_LARGE`, `ERR_AUTH_BODIES_FULL` and `ERR_AUTH_BODY_TIMEOUT` gain the `status`
   member; their other members do not move.
