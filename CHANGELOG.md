@@ -18,11 +18,15 @@ this release by its locks alone.
 - Every input's amount and script are read from its source transaction in the action's `inputBeef`, whose hash is the
   outpoint's txid.
 - The fee, inputs less outputs, is held within the refund's size at 500 satoshis per 1,000 bytes
-  (`REFUND_FEE_BOUND_SATS_PER_KB`), rounded up, or at the rate the host sets.
+  (`REFUND_FEE_BOUND_SATS_PER_KB`), rounded up, or at the rate the host sets, and within 2,000 satoshis whatever that
+  size (`REFUND_FEE_CAP_SATS`), or the cap the host sets (`RefundOptions::with_fee_cap`).
+- A refund from the server's own coins spends at most 100 coins (`REFUND_INPUTS_LIMIT`) and carries at most 16 change
+  outputs (`REFUND_CHANGE_OUTPUTS_LIMIT`). Past either, as past the fee's bound, the action is refused by its rule's name
+  (`RefusedRule::Inputs`, `RefusedRule::ChangeOutputs`, `RefusedRule::Fee`) and aborted.
 - An action the client does not sign is aborted at the storage server, and so is one whose signing fails: its coins are
   free again. An abort that fails is told in the error.
 - `issue_refund_with_options`, additive: `issue_refund_with_derivation` under `RefundOptions`
-  (`with_storage_charge_cap`, `with_fee_rate`). It answers a `RefundWithSpend`: the refund, and in `RefundSpend` the fee,
+  (`with_storage_charge_cap`, `with_fee_rate`, `with_fee_cap`). It answers a `RefundWithSpend`: the refund, and in `RefundSpend` the fee,
   the charge (`StorageCharge`: its satoshis and stated purpose) and the change that came back.
 - `RefundError::refused_action()`, additive: the action the client did not sign as a `RefusedAction`, its `rule`
   (`RefusedRule`) and `abort_error`.

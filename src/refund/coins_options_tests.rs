@@ -12,11 +12,13 @@ use super::{
     issue_refund_with_derivation, issue_refund_with_options, issue_refund_with_spend,
     refund_from_coins, refund_from_coins_with, BesideRefund, ChangeOutput, PaymentOutpoint,
     PaymentRefundError, RefundError, RefundInfo, RefundOptions, RefundSpend, RefusedAction,
-    RefusedRule, Sent, StorageCharge, REFUND_FEE_BOUND_SATS_PER_KB,
+    RefusedRule, Sent, StorageCharge, REFUND_CHANGE_OUTPUTS_LIMIT, REFUND_FEE_BOUND_SATS_PER_KB,
+    REFUND_FEE_CAP_SATS, REFUND_INPUTS_LIMIT,
 };
 use bsv_middleware_core::brc29::expected_locking_script;
 use bsv_sdk::primitives::{to_base64, PrivateKey};
-use bsv_sdk::transaction::Beef;
+use bsv_sdk::script::{LockingScript, UnlockingScript};
+use bsv_sdk::transaction::{Beef, MerklePath, Transaction, TransactionInput, TransactionOutput};
 use bsv_sdk::Txid;
 use serde_json::{json, Value};
 
@@ -187,6 +189,150 @@ async fn the_fee_bound_does_not_grow_with_a_charges_script() {
     assert_eq!(
         refused(built, &options).await,
         RefusedRule::Fee { satoshis, bound }
+    );
+}
+
+/// The refund of [`ASKED`] from `inputs` coins of [`COIN`], with `changes`
+/// change outputs, that pays `fee` and the outputs in `more`.
+fn wide(inputs: u64, changes: u64, fee: u64, more: &[Value]) -> Value {
+    let mut built = action();
+    let coin = built["inputs"][0].clone();
+    let script = LockingScript::from_hex(coin["sourceLockingScript"].as_str().unwrap()).unwrap();
+    let mut source = Transaction::new();
+    let mut input = TransactionInput::new(Txid::from_hex(&"00".repeat(32)).unwrap(), 0);
+    input.set_unlocking_script(UnlockingScript::new());
+    source.add_input(input).unwrap();
+    for _ in 0..inputs {
+        let output = TransactionOutput::new(COIN, script.clone());
+        source.add_output(output).unwrap();
+    }
+    let txid = source.id();
+    let proof = MerklePath::from_coinbase_txid(Txid::from_hex(&txid).unwrap(), 800_000);
+    let mut beef = Beef::new();
+    let bump = beef.merge_bump(proof);
+    beef.merge_raw_tx(source.to_binary(), Some(bump)).unwrap();
+    built["inputBeef"] = json!(beef.to_binary().unwrap());
+    let coins = (0..inputs).map(|vin| {
+        let mut coin = coin.clone();
+        coin["vin"] = json!(vin);
+        coin["sourceTxid"] = json!(txid);
+        coin["sourceVout"] = json!(vin);
+        coin
+    });
+    built["inputs"] = coins.collect();
+
+    let charged: u64 = more.iter().map(|o| o["satoshis"].as_u64().unwrap()).sum();
+    let back = COIN * inputs - ASKED - fee - charged;
+    let mut outputs = vec![built["outputs"][0].clone()];
+    for nth in 0..changes {
+        let mut change = built["outputs"][1].clone();
+        let rest = if nth == 0 { back % changes } else { 0 };
+        change["vout"] = json!(nth + 1);
+        change["satoshis"] = json!(back / changes + rest);
+        change["derivationSuffix"] = json!(to_base64(format!("change {nth}").as_bytes()));
+        outputs.push(change);
+    }
+    outputs.extend(more.iter().cloned());
+    built["outputs"] = json!(outputs);
+    built
+}
+
+/// `built` is signed under `options`: what it spent.
+async fn spent(built: Value, options: &RefundOptions) -> RefundSpend {
+    let mut storage = Storage::building(built);
+    let Ok(sent) = run(&mut storage, options).await else {
+        panic!("not signed");
+    };
+    assert!(storage.handed.is_some());
+    sent.spend
+}
+
+/// The size a storage server counts for a refund, in bytes: 148 or 147 an
+/// input by the unlock it counts (107 or 106), 34 an output.
+fn counted(inputs: u64, unlock: u64, outputs: u64) -> u64 {
+    8 + 1 + 1 + inputs * (36 + 1 + unlock + 4) + outputs * 34
+}
+
+/// The most coins a refund spends, with the most change each storage server
+/// adds, at its own rate, is signed: eight change outputs and a charge at
+/// 100 satoshis per 1,000 bytes, one at 101; and so is that fee with a
+/// change too small to be worth an output left in it.
+#[tokio::test]
+async fn the_largest_refund_each_storage_server_builds_is_signed() {
+    let options = RefundOptions::new().with_storage_charge_cap(1_000);
+    let coins = REFUND_INPUTS_LIMIT;
+    let reference = (counted(coins, 107, 10) * 100).div_ceil(1000);
+    assert_eq!(reference, 1_515);
+    let spend = spent(wide(coins, 8, reference, &[charge(1_000)]), &options).await;
+    assert_eq!((spend.fee, spend.change_outputs.len()), (reference, 8));
+
+    let other = (counted(coins, 106, 2) * 101).div_ceil(1000);
+    assert_eq!(other, 1_493);
+    let spend = spent(wide(coins, 1, other, &[]), &RefundOptions::new()).await;
+    assert_eq!((spend.fee, spend.change_outputs.len()), (other, 1));
+
+    let spend = spent(wide(coins, 1, other + 44, &[]), &RefundOptions::new()).await;
+    assert_eq!(spend.fee, other + 44);
+}
+
+#[tokio::test]
+async fn a_refund_has_at_most_sixteen_change_outputs() {
+    let limit = REFUND_CHANGE_OUTPUTS_LIMIT;
+    assert_eq!(limit, 16);
+    let options = RefundOptions::new();
+    let spend = spent(wide(1, limit, 100, &[]), &options).await;
+    assert_eq!(spend.change_outputs.len(), 16);
+    assert_eq!(spend.change, COIN - ASKED - 100);
+    let rule = refused(wide(1, limit + 1, 100, &[]), &options).await;
+    assert_eq!(rule, RefusedRule::ChangeOutputs { limit });
+    assert!(rule.to_string().contains("16 change outputs"), "{rule}");
+}
+
+#[tokio::test]
+async fn a_refund_spends_at_most_a_hundred_coins() {
+    let limit = REFUND_INPUTS_LIMIT;
+    assert_eq!(limit, 100);
+    let options = RefundOptions::new();
+    assert_eq!(spent(wide(limit, 1, 1_500, &[]), &options).await.fee, 1_500);
+    let rule = refused(wide(limit + 1, 1, 1_500, &[]), &options).await;
+    let count = limit + 1;
+    assert_eq!(rule, RefusedRule::Inputs { count, limit });
+    assert!(rule.to_string().contains("101 inputs"), "{rule}");
+}
+
+/// The fee is held within the cap whatever the refund's size, the stated one
+/// or the host's; and within the rate's bound whatever the cap.
+#[tokio::test]
+async fn the_fee_is_within_the_cap_whatever_the_size() {
+    let cap = REFUND_FEE_CAP_SATS;
+    assert_eq!(cap, 2_000);
+    let refusal = |satoshis, bound| RefusedRule::Fee { satoshis, bound };
+    let stated = RefundOptions::new();
+    let (inputs, changes) = (REFUND_INPUTS_LIMIT, REFUND_CHANGE_OUTPUTS_LIMIT);
+    let built = |fee| wide(inputs, changes, fee, &[]);
+    assert_eq!(spent(built(cap), &stated).await.fee, cap);
+    assert_eq!(
+        refused(built(cap + 1), &stated).await,
+        refusal(cap + 1, cap)
+    );
+
+    let hosts = RefundOptions::new().with_fee_cap(3_000);
+    assert_eq!(spent(built(3_000), &hosts).await.fee, 3_000);
+    assert_eq!(refused(built(3_001), &hosts).await, refusal(3_001, 3_000));
+    let low = RefundOptions::new().with_fee_cap(FEE - 1);
+    assert_eq!(refused(action(), &low).await, refusal(FEE, FEE - 1));
+
+    // One coin and its change stay at 113, however high the cap.
+    let high = RefundOptions::new().with_fee_cap(u64::MAX);
+    assert_eq!(
+        refused(wide(1, 1, 114, &[]), &high).await,
+        refusal(114, 113)
+    );
+    // A high rate does not lift the cap.
+    let rate = RefundOptions::new().with_fee_rate(u64::MAX);
+    assert_eq!(
+        refused(wide(1, 1, cap + 1, &[]), &rate).await,
+        refusal(cap + 1, cap)
     );
 }
 

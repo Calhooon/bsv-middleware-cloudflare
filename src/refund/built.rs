@@ -15,8 +15,11 @@
 //!   ([`RefundOptions::with_storage_charge_cap`]);
 //! - every input's amount and script are read from its source transaction in
 //!   the action's `inputBeef`, whose hash is the outpoint's txid;
-//! - the fee, inputs less outputs, is within the bound
-//!   ([`RefundOptions::with_fee_rate`]).
+//! - the action has at most [`REFUND_INPUTS_LIMIT`] inputs and
+//!   [`REFUND_CHANGE_OUTPUTS_LIMIT`] change outputs;
+//! - the fee, inputs less outputs, is within the refund's size at a rate
+//!   ([`RefundOptions::with_fee_rate`]) and within a cap whatever its size
+//!   ([`RefundOptions::with_fee_cap`]).
 //!
 //! Anything else is not signed: the action is aborted at the server and the
 //! refund answers [`RefundError::CreateAction`], which
@@ -42,13 +45,39 @@ use std::collections::BTreeSet;
 /// rate). The bound for that refund at this rate is 113.
 pub const REFUND_FEE_BOUND_SATS_PER_KB: u64 = 500;
 
+/// The most a refund from the server's own coins pays as fee, in satoshis,
+/// whatever its size, when the host sets no cap of its own
+/// ([`RefundOptions::with_fee_cap`]).
+///
+/// A refund of [`REFUND_INPUTS_LIMIT`] coins and
+/// [`REFUND_CHANGE_OUTPUTS_LIMIT`] change outputs is 15,288 bytes: 1,545
+/// satoshis at 101 satoshis per 1,000 bytes.
+pub const REFUND_FEE_CAP_SATS: u64 = 2_000;
+
+/// The most change outputs a refund from the server's own coins carries.
+///
+/// The reference's storage server adds eight at most unless its operator
+/// sets more, and `bsv-wallet-infra-cloudflare` one.
+pub const REFUND_CHANGE_OUTPUTS_LIMIT: u64 = 16;
+
+/// The most coins a refund from the server's own coins spends.
+///
+/// Neither the reference's storage server nor `bsv-wallet-infra-cloudflare`
+/// states a ceiling: each takes coins until the refund and its fee are
+/// covered. A wallet whose coins are smaller than a hundredth of a refund
+/// merges them first, or refunds from the payment
+/// ([`super::issue_refund_from_payment`]).
+pub const REFUND_INPUTS_LIMIT: u64 = 100;
+
 /// What a host allows a storage server beside the refund it asks for
 /// ([`super::issue_refund_with_options`]). [`RefundOptions::new`] allows no
-/// charge, and a fee within [`REFUND_FEE_BOUND_SATS_PER_KB`].
+/// charge, and a fee within [`REFUND_FEE_BOUND_SATS_PER_KB`] and
+/// [`REFUND_FEE_CAP_SATS`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefundOptions {
     charge_cap: Option<u64>,
     fee_rate: Option<u64>,
+    fee_cap: Option<u64>,
 }
 
 impl RefundOptions {
@@ -77,6 +106,15 @@ impl RefundOptions {
     #[must_use]
     pub fn with_fee_rate(mut self, satoshis_per_kb: u64) -> Self {
         self.fee_rate = Some(satoshis_per_kb);
+        self
+    }
+
+    /// Hold the fee within `satoshis` whatever the refund's size, in place
+    /// of [`REFUND_FEE_CAP_SATS`]. The fee is held to the lesser of this cap
+    /// and the bound of the rate ([`Self::with_fee_rate`]).
+    #[must_use]
+    pub fn with_fee_cap(mut self, satoshis: u64) -> Self {
+        self.fee_cap = Some(satoshis);
         self
     }
 }
@@ -247,8 +285,22 @@ pub enum RefusedRule {
     Fee {
         /// The fee the action implies, in satoshis.
         satoshis: u64,
-        /// The bound for it, in satoshis.
+        /// The bound for it, in satoshis: the lesser of the refund's size
+        /// at the rate and the cap.
         bound: u64,
+    },
+    /// The action has at most [`REFUND_CHANGE_OUTPUTS_LIMIT`] change
+    /// outputs.
+    ChangeOutputs {
+        /// The most it may have.
+        limit: u64,
+    },
+    /// The action has at most [`REFUND_INPUTS_LIMIT`] inputs.
+    Inputs {
+        /// The inputs it has.
+        count: u64,
+        /// The most it may have.
+        limit: u64,
     },
     /// The inputs cover the outputs.
     Uncovered {
@@ -301,6 +353,12 @@ impl std::fmt::Display for RefusedRule {
             }
             Self::Fee { satoshis, bound } => {
                 write!(f, "the fee is {satoshis} satoshis, above the bound of {bound}")
+            }
+            Self::ChangeOutputs { limit } => {
+                write!(f, "the action has more than {limit} change outputs")
+            }
+            Self::Inputs { count, limit } => {
+                write!(f, "the action has {count} inputs, more than {limit}")
             }
             Self::Uncovered { inputs, outputs } => write!(
                 f,
@@ -420,6 +478,10 @@ pub(super) fn check(
         let suffix = member(output, "derivationSuffix").to_string();
         let derived = change_script(wallet, &prefix, &suffix);
         if let Some(derived) = derived.filter(|d| script.is_empty() || script == *d) {
+            if spend.change_outputs.len() as u64 == REFUND_CHANGE_OUTPUTS_LIMIT {
+                let limit = REFUND_CHANGE_OUTPUTS_LIMIT;
+                return Err(RefusedRule::ChangeOutputs { limit }.into());
+            }
             output["lockingScript"] = json!(derived);
             // Within `paid`, which did not overflow.
             spend.change += satoshis;
@@ -460,6 +522,10 @@ pub(super) fn check(
         .and_then(Value::as_array_mut)
         .ok_or(RefusedRule::Malformed)?;
     let input_count = inputs.len() as u64;
+    if input_count > REFUND_INPUTS_LIMIT {
+        let (count, limit) = (input_count, REFUND_INPUTS_LIMIT);
+        return Err(RefusedRule::Inputs { count, limit }.into());
+    }
     let mut spent = 0u64;
     let mut outpoints = BTreeSet::new();
     for (vin, input) in (0u64..).zip(inputs.iter_mut()) {
@@ -478,7 +544,8 @@ pub(super) fn check(
         output_count += 1;
     }
     let rate = options.fee_rate.unwrap_or(REFUND_FEE_BOUND_SATS_PER_KB);
-    let bound = fee_bound(input_count, output_count, rate);
+    let cap = options.fee_cap.unwrap_or(REFUND_FEE_CAP_SATS);
+    let bound = fee_bound(input_count, output_count, rate).min(cap);
     if spend.fee > bound {
         return Err(RefusedRule::Fee {
             satoshis: spend.fee,

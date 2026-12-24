@@ -40,7 +40,8 @@ mod payment;
 mod recover;
 pub use built::{
     BesideRefund, ChangeOutput, RefundOptions, RefundSpend, RefundWithSpend, RefusedAction,
-    RefusedRule, StorageCharge, REFUND_FEE_BOUND_SATS_PER_KB,
+    RefusedRule, StorageCharge, REFUND_CHANGE_OUTPUTS_LIMIT, REFUND_FEE_BOUND_SATS_PER_KB,
+    REFUND_FEE_CAP_SATS, REFUND_INPUTS_LIMIT,
 };
 pub use derivation::refund_derivation;
 
@@ -148,7 +149,8 @@ impl std::fmt::Display for RefundError {
 ///
 /// An action the storage server built that the client does not sign (an
 /// output that is not the refund or the wallet's change, a charge of the
-/// server's, a fee above [`REFUND_FEE_BOUND_SATS_PER_KB`]; every rule is a
+/// server's, a fee above [`REFUND_FEE_BOUND_SATS_PER_KB`] or
+/// [`REFUND_FEE_CAP_SATS`]; every rule is a
 /// [`RefusedRule`]) is aborted and answers [`RefundError::CreateAction`],
 /// read by [`RefundError::refused_action`]. A host whose storage server
 /// charges issues with [`issue_refund_with_options`] and a cap.

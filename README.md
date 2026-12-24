@@ -438,6 +438,11 @@ client signs it:
 - The fee, inputs less outputs, is within a bound: the refund's size at 500 satoshis per 1,000 bytes
   (`REFUND_FEE_BOUND_SATS_PER_KB`), rounded up, or at the rate the host sets. One coin, the refund and its change are
   held to 113 satoshis; a server that builds at 101 satoshis per 1,000 bytes asks 23.
+- Whatever the refund's size, the fee is at most 2,000 satoshis (`REFUND_FEE_CAP_SATS`), or the cap the host sets
+  (`RefundOptions::with_fee_cap`).
+- It spends at most 100 coins (`REFUND_INPUTS_LIMIT`) and carries at most 16 change outputs
+  (`REFUND_CHANGE_OUTPUTS_LIMIT`). A refund that needs more coins is made once the wallet has merged some, or from the
+  payment (`issue_refund_from_payment`).
 
 Any other action is not signed and nothing is sent. It is aborted at the server, so its coins are free again, and the
 call answers `RefundError::CreateAction`. `RefundError::refused_action()` reads it as a `RefusedAction`: `rule`, the rule
@@ -460,7 +465,8 @@ charges issues with `issue_refund_with_options`:
 ```rust,ignore
 let options = RefundOptions::new()
     .with_storage_charge_cap(1_000) // the most one refund may carry as the server's charge, in satoshis
-    .with_fee_rate(500);            // satoshis per 1,000 bytes; optional
+    .with_fee_rate(500)             // satoshis per 1,000 bytes; optional
+    .with_fee_cap(2_000);           // the most one refund pays as fee, in satoshis; optional
 match issue_refund_with_options(key, client, amount, "refund", Some(url), &prefix, &suffix, &options).await {
     // `spend.fee`, `spend.charge` (its satoshis and stated purpose), `spend.change` and `spend.change_outputs`
     Ok(issued) => { log(&issued.spend); hand(issued.refund) }
