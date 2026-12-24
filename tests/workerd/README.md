@@ -44,5 +44,8 @@ found, an error, a malformed body, a throw, 400, 404, 429, 500, 503) the bound
 door asks the binding and never the URL, the unbound door asks the URL, and
 the two ask the same paths and answer alike; with neither, nothing is served.
 The byte source's check takes the same payment through the bound service.
+A payment proven at 300 and at 1,001 heights is asked in one call a thousand
+heights where the stub has the route for many, and one height at a time where
+it has not; the calls are counted by route.
 
     node header-service.mjs               # exits nonzero on any failed check

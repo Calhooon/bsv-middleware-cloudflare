@@ -247,7 +247,9 @@ header is asked. The check never rewrites a payer's bytes. The same holds at `ve
    (`InvalidBeef { offset, kind, .. }` at the soonest fault in stream order), the named transaction's output
    (`OutputMissing`, `WrongScript`, then `Underpaid`), a proof's presence (`NoProof { txid }`, the transaction whose
    proof is absent) and the parse budget (`NotJudged`, `memoryBudget`);
-3. every root: each distinct root of the bundle's proofs, lowest height first, asked of the header service. A root
+3. every root: each distinct root of the bundle's proofs, lowest height first, held to the header service's answers,
+   each height asked once: in calls of at most 1,000 heights where the service has one (`HeaderService::merkle_roots`),
+   by `merkle_root` a height at a time where it has not, and nothing more after the first `Err`. A root
    that differs from its header is `RootMismatch`; one the service could not answer is `Unverifiable` with
    `HeaderLookupFailed { height, .. }`, a refusal (fail closed, by the rule adopted 2026-10-08: an unchecked root is
    not evidence);
@@ -342,7 +344,8 @@ and single-process hosts. `PAYMENT_NONCE_SCOPE` is deprecated and retained as a 
   subject selection, from one parse of the bytes: the transaction the Atomic BEEF names (a BEEF with no prefix is
   `NotAtomic` at both).
 - `spv`: the per-root decision (`decide_root`, pinned by a table) and the loop over a proof's roots
-  (`check_roots`: the first mismatch decides, the lowest unanswered height is the `HeaderLookupFailed` height).
+  (`check_roots`: each height asked once; the first mismatch decides, the first call not answered ends the asking, the
+  lowest unanswered height is the `HeaderLookupFailed` height).
 - `brc104`: BRC-104 header names, the signed request and response payloads, the header pairs a message is sent as.
 - `auth`: BRC-103 message build and verify over a `SessionBinding`: sign, verify against the SESSION's identity
   (the header is a claim), the handshake's `InitialResponse`, the signed general message that carries a response.

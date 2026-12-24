@@ -3,6 +3,23 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## Core 0.5.3 and adapter 0.8.4 (unreleased)
+
+The payment check asks the header service one question for a payment's heights. No public signature moves: a host takes
+this release by its locks alone.
+
+- `UrlHeaderService` and `HostHeaderService` ask all the heights a payment's proofs give in one call,
+  `POST {base}/findHeaderHexForHeights`, each height once, a thousand a call. A height absent from the answer is one the
+  header service does not hold: its root is unanswered (`HeaderLookupFailed`, 503), never denied.
+- A header service without that route (404 or 405) is read one height at a time, each once, by
+  `GET {base}/findHeaderHexForHeight`. A header service may have the route or not.
+- The check stops asking at the header service's first refusal: a 429, any other call or read it does not answer. Every
+  root not answered by then is unanswered, and the payment is not judged: `HeaderLookupFailed` for the lowest such
+  height, 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept; the payer sends the same payment again.
+- The check's answer does not move for a payment whose heights the header service answers in full.
+- `HeaderService::merkle_roots`, additive (core 0.5.3): a provided method. A host's own header service compiles
+  unchanged and is read by `merkle_root`, each height once, up to its first `Err`.
+
 ## Core 0.5.2 and adapter 0.8.3 (unreleased)
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era and settles an

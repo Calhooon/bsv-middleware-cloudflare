@@ -190,7 +190,7 @@
 //! | the `.invalid` placeholder (trailing slash or dot or not, any case), any `.invalid` host | `Err(NoHeaderService)` |
 //! | no `http://` / `https://` scheme, no host | `Err(NoHeaderService)` |
 //! | userinfo (`@`), `%`, `\`, whitespace, control or non-ASCII characters, a non-numeric port, a label that is not a hostname | `Err(NoHeaderService)` |
-//! | service unreachable, HTTP error, unparseable answer, height not indexed | `Err(Unverifiable { reason: HeaderLookupFailed { height, .. } })`, warning logged (fail-closed; 503-class, the quote kept) |
+//! | service unreachable, HTTP error, unparseable answer, height not indexed (the lowest height not answered; nothing more is asked after a call that is not answered) | `Err(Unverifiable { reason: HeaderLookupFailed { height, .. } })`, warning logged (fail-closed; 503-class, the quote kept) |
 //! | the header at that height carries a different root | `Err(RootMismatch)` (fail-closed) |
 //! | the header carries the proof's root | `Ok(satoshis)` |
 //!
@@ -227,12 +227,14 @@
 //! carrying at least the quoted satoshis, inside a valid, spendable, proven
 //! BEEF.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use bsv_middleware_core::{
     HeaderService, LookupFn, MerkleRoot, PaymentFault, PaymentVerdict, ServiceError,
     UnverifiableReason, VerifiedPayment,
 };
+use bsv_sdk::block::BlockHeader;
 use serde::Deserialize;
 
 /// The per-stack memory budget every verifying function of this adapter
@@ -920,14 +922,47 @@ where
     answer.try_into().map_err(|e| Unsent::Fetch(e.to_string()))
 }
 
-/// `GET url`, through `service` where there is one and by Workers `fetch`
-/// otherwise: the one place the two ways of reaching a header service differ.
+/// `GET url`, sent by [`send`].
 async fn get(
     service: Option<&worker::Fetcher>,
     url: String,
 ) -> std::result::Result<Answer, Unsent> {
-    let request = worker::Request::new(&url, worker::Method::Get)
-        .map_err(|e| Unsent::Request(e.to_string()))?;
+    send(
+        service,
+        worker::Request::new(&url, worker::Method::Get)
+            .map_err(|e| Unsent::Request(e.to_string()))?,
+    )
+    .await
+}
+
+/// `POST url` with the JSON `body`, sent by [`send`].
+async fn post(
+    service: Option<&worker::Fetcher>,
+    url: String,
+    body: String,
+) -> std::result::Result<Answer, Unsent> {
+    let request = || {
+        let headers = worker::Headers::new();
+        headers.set("content-type", "application/json")?;
+        let mut init = worker::RequestInit::new();
+        init.with_method(worker::Method::Post)
+            .with_headers(headers)
+            .with_body(Some(wasm_bindgen::JsValue::from_str(&body)));
+        worker::Request::new_with_init(&url, &init)
+    };
+    send(
+        service,
+        request().map_err(|e| Unsent::Request(e.to_string()))?,
+    )
+    .await
+}
+
+/// `request`, through `service` where there is one and by Workers `fetch`
+/// otherwise: the one place the two ways of reaching a header service differ.
+async fn send(
+    service: Option<&worker::Fetcher>,
+    request: worker::Request,
+) -> std::result::Result<Answer, Unsent> {
     let mut response = match service {
         None => worker::Fetch::Request(request)
             .send()
@@ -974,6 +1009,82 @@ where
     }
     let body = answer.body.map_err(|e| format!("read response: {e}"))?;
     parse_header_response(&body, height)
+}
+
+/// `{"status":"success","value":[{"height":<integer>,"hex":"<the header>"}, ...]}`
+#[derive(Deserialize)]
+struct HeadersResponse {
+    status: String,
+    value: Option<Vec<HeaderAtHeight>>,
+}
+
+/// One header held: its height, and its 80 bytes as hex.
+#[derive(Deserialize)]
+struct HeaderAtHeight {
+    height: u32,
+    hex: String,
+}
+
+/// Pure half of the lookup of many heights: the merkle root of each header a
+/// `findHeaderHexForHeights` response body carries, or why it cannot be read.
+/// A height it does not carry is one the service holds no header at. A header
+/// at a height not asked for, two at one height, or one that is not 80 bytes
+/// makes the whole answer one that cannot be read.
+fn parse_headers_response(
+    body: &str,
+    heights: &[u32],
+) -> std::result::Result<HashMap<u32, MerkleRoot>, String> {
+    let api: HeadersResponse =
+        serde_json::from_str(body).map_err(|e| format!("parse response: {e}"))?;
+    if api.status != "success" {
+        return Err(format!("header service status '{}'", api.status));
+    }
+    let headers = api.value.ok_or("response missing value")?;
+    let asked: HashSet<u32> = heights.iter().copied().collect();
+    let mut roots = HashMap::with_capacity(headers.len());
+    for HeaderAtHeight { height, hex } in headers {
+        if !asked.contains(&height) {
+            return Err(format!("a header at height {height}, not asked for"));
+        }
+        let header =
+            BlockHeader::from_hex(&hex).map_err(|e| format!("header at height {height}: {e}"))?;
+        let root = MerkleRoot::new(header.merkle_root_hex());
+        if roots.insert(height, root).is_some() {
+            return Err(format!("two headers at height {height}"));
+        }
+    }
+    Ok(roots)
+}
+
+/// The lookup of many heights over `post` (a URL and a JSON body): the merkle
+/// root at each of `heights` the header service holds a header at, `None`
+/// where it has no such route (404 or 405), or why it could not answer.
+async fn header_roots_from<F, Fut>(
+    base: &str,
+    heights: &[u32],
+    post: F,
+) -> std::result::Result<Option<HashMap<u32, MerkleRoot>>, String>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: Future<Output = std::result::Result<Answer, Unsent>>,
+{
+    let url = format!("{base}/findHeaderHexForHeights");
+    let body = serde_json::json!({ "heights": heights }).to_string();
+    let answer = post(url, body).await.map_err(|e| match e {
+        Unsent::Request(e) => format!("request build: {e}"),
+        Unsent::Fetch(e) => format!("fetch heights: {e}"),
+    })?;
+    match answer.status {
+        200 => {}
+        404 | 405 => return Ok(None),
+        status => {
+            return Err(format!(
+                "header service HTTP {status} for findHeaderHexForHeights"
+            ))
+        }
+    }
+    let body = answer.body.map_err(|e| format!("read response: {e}"))?;
+    parse_headers_response(&body, heights).map(Some)
 }
 
 /// The value a header service answers at `route`, over `get`.
@@ -1082,7 +1193,9 @@ where
     ))
 }
 /// The core's [`HeaderService`] over a ChainTracks-compatible base URL,
-/// fetched with Workers `fetch`: `GET {base}/findHeaderHexForHeight?height={h}`.
+/// fetched with Workers `fetch`: `POST {base}/findHeaderHexForHeights` for the
+/// heights of a payment, and `GET {base}/findHeaderHexForHeight?height={h}`,
+/// a height at a time, where the service has no such route (404 or 405).
 ///
 /// Built only through [`UrlHeaderService::resolve`], which is the 0.3.6
 /// configuration gate: a value the gate refuses (see the module docs) is
@@ -1150,6 +1263,18 @@ impl UrlHeaderService {
             .map(|root| Some(MerkleRoot::new(root)))
             .map_err(ServiceError::new)
     }
+
+    async fn merkle_roots_through(
+        &self,
+        service: Option<&worker::Fetcher>,
+        heights: &[u32],
+    ) -> Result<Option<HashMap<u32, MerkleRoot>>, ServiceError> {
+        header_roots_from(&self.base_url, heights, |url, body| {
+            post(service, url, body)
+        })
+        .await
+        .map_err(ServiceError::new)
+    }
 }
 
 impl HeaderService for UrlHeaderService {
@@ -1172,6 +1297,16 @@ impl HeaderService for UrlHeaderService {
         height: u32,
     ) -> std::result::Result<Option<MerkleRoot>, ServiceError> {
         self.merkle_root_through(None, height).await
+    }
+
+    /// One request, `POST {base}/findHeaderHexForHeights`, for at most the
+    /// 1,000 heights that route takes; `Ok(None)` where the service has no
+    /// such route.
+    async fn merkle_roots(
+        &self,
+        heights: &[u32],
+    ) -> Result<Option<HashMap<u32, MerkleRoot>>, ServiceError> {
+        self.merkle_roots_through(None, heights).await
     }
 }
 
@@ -1260,6 +1395,15 @@ impl HeaderService for HostHeaderService {
     async fn merkle_root(&self, height: u32) -> Result<Option<MerkleRoot>, ServiceError> {
         self.at
             .merkle_root_through(self.service.as_ref(), height)
+            .await
+    }
+
+    async fn merkle_roots(
+        &self,
+        heights: &[u32],
+    ) -> Result<Option<HashMap<u32, MerkleRoot>>, ServiceError> {
+        self.at
+            .merkle_roots_through(self.service.as_ref(), heights)
             .await
     }
 }
@@ -3462,6 +3606,104 @@ mod host_header_service_tests {
                     *asked.borrow(),
                     [format!("{base}/findHeaderHexForHeight?height=7")]
                 );
+            }
+        }
+    }
+
+    /// The route for many heights, by one table for both ways of sending: the
+    /// request as the header service reads it, one element a height held and
+    /// none for another, no such route told apart from no answer, and an
+    /// answer that is not the route's read as no answer.
+    #[tokio::test]
+    async fn many_heights_are_asked_and_read_alike_by_url_and_by_binding() {
+        // An 80-byte header whose root is the bytes 00 to 1f, in wire order.
+        let wire: String = (0..32).map(|b| format!("{b:02x}")).collect();
+        let shown: String = (0..32).rev().map(|b| format!("{b:02x}")).collect();
+        let hex = format!("01000000{}{wire}{}", "aa".repeat(32), "bb".repeat(12));
+        let success = |value: serde_json::Value| {
+            answer(
+                200,
+                &serde_json::json!({ "status": "success", "value": value }).to_string(),
+            )
+        };
+        let at = |height: u32| serde_json::json!({ "height": height, "hex": hex });
+        let table = || {
+            vec![
+                (
+                    success(serde_json::json!([at(9), at(7)])),
+                    Ok(Some(vec![7, 9])),
+                ),
+                (success(serde_json::json!([at(9)])), Ok(Some(vec![9]))),
+                (success(serde_json::json!([])), Ok(Some(vec![]))),
+                (answer(404, ""), Ok(None)),
+                (answer(405, ""), Ok(None)),
+                (answer(429, ""), Err("HTTP 429 for findHeaderHexForHeights")),
+                (answer(400, ""), Err("HTTP 400 for findHeaderHexForHeights")),
+                (answer(503, ""), Err("HTTP 503 for findHeaderHexForHeights")),
+                (answer(204, ""), Err("HTTP 204 for findHeaderHexForHeights")),
+                (answer(200, "<html>"), Err("parse response")),
+                (
+                    answer(200, r#"{"status":"error","value":null}"#),
+                    Err("header service status 'error'"),
+                ),
+                (
+                    answer(200, r#"{"status":"success"}"#),
+                    Err("response missing value"),
+                ),
+                (
+                    success(serde_json::json!([at(8)])),
+                    Err("a header at height 8, not asked for"),
+                ),
+                (
+                    success(serde_json::json!([at(7), at(7)])),
+                    Err("two headers at height 7"),
+                ),
+                (
+                    success(serde_json::json!([{ "height": 7, "hex": &hex[2..] }])),
+                    Err("header at height 7"),
+                ),
+                (
+                    success(serde_json::json!([{ "height": 7, "hex": "zz".repeat(80) }])),
+                    Err("header at height 7"),
+                ),
+                (
+                    Ok(Answer {
+                        status: 200,
+                        body: Err("cut".into()),
+                    }),
+                    Err("read response: cut"),
+                ),
+                (
+                    Err(Unsent::Request("bad".into())),
+                    Err("request build: bad"),
+                ),
+                (
+                    Err(Unsent::Fetch("lost".into())),
+                    Err("fetch heights: lost"),
+                ),
+            ]
+        };
+        for base in BASES {
+            for (given, want) in table() {
+                let got = header_roots_from(base, &[7, 9], |url, body| {
+                    assert_eq!(url, format!("{base}/findHeaderHexForHeights"));
+                    assert_eq!(body, r#"{"heights":[7,9]}"#);
+                    std::future::ready(given)
+                })
+                .await;
+                match (got, want) {
+                    (Ok(got), Ok(want)) => {
+                        let want = want.map(|heights: Vec<u32>| {
+                            heights
+                                .into_iter()
+                                .map(|h| (h, MerkleRoot::new(shown.clone())))
+                                .collect::<HashMap<_, _>>()
+                        });
+                        assert_eq!(got, want);
+                    }
+                    (Err(got), Err(want)) => assert!(got.contains(want), "{got}: {want}"),
+                    (got, want) => panic!("{got:?}, want {want:?}"),
+                }
             }
         }
     }

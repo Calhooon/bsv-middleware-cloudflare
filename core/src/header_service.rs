@@ -8,6 +8,7 @@
 
 pub use bsv_sdk::block::ChainParams;
 pub use bsv_sdk::transaction::beef_stream::ChainTip;
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 
@@ -100,6 +101,26 @@ pub trait HeaderService {
         height: u32,
     ) -> impl Future<Output = Result<Option<MerkleRoot>, ServiceError>>;
 
+    /// The merkle roots of the blocks at `heights`, asked in one call: what
+    /// the payment check asks for the heights a payment's proofs give, at
+    /// most 1,000 of them a call, each once, lowest first.
+    ///
+    /// `Ok(Some(roots))` holds a root for each height the service has a
+    /// header at; a height absent from it is one the service has no header at
+    /// yet, as `Ok(None)` of [`merkle_root`](Self::merkle_root): unanswered,
+    /// never a denial. `Err` means the service could not answer, and the
+    /// check asks nothing more of it for that payment. `Ok(None)`, the
+    /// default, means the service has no such call: the check reads
+    /// [`merkle_root`](Self::merkle_root) at each height once, up to the
+    /// first `Err`.
+    fn merkle_roots(
+        &self,
+        heights: &[u32],
+    ) -> impl Future<Output = Result<Option<HashMap<u32, MerkleRoot>>, ServiceError>> {
+        let _ = heights;
+        std::future::ready(Ok(None))
+    }
+
     /// The chain whose headers this service holds: the parameters (the
     /// Genesis and Chronicle activations among them) the payment check
     /// judges a payment's scripts under, the node's word of the spend's era.
@@ -133,6 +154,13 @@ impl<H: HeaderService + ?Sized> HeaderService for &H {
         height: u32,
     ) -> impl Future<Output = Result<Option<MerkleRoot>, ServiceError>> {
         (**self).merkle_root(height)
+    }
+
+    fn merkle_roots(
+        &self,
+        heights: &[u32],
+    ) -> impl Future<Output = Result<Option<HashMap<u32, MerkleRoot>>, ServiceError>> {
+        (**self).merkle_roots(heights)
     }
 
     fn chain_params(&self) -> ChainParams {

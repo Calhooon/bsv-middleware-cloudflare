@@ -136,7 +136,8 @@ try {
       byUrl: await (await call('by-url', '/stub')).json()
     }
   }
-  const lines = (origin, paths) => paths.map(path => `GET ${origin} ${path}`)
+  // The stub has no route for many heights here: it is asked once, then the height is read alone.
+  const lines = (origin, paths) => [`POST ${origin} /findHeaderHexForHeights`, ...paths.map(path => `GET ${origin} ${path}`)]
   const held = (answer, want) => {
     const { text, ...rest } = answer
     assert.deepEqual(rest, want, JSON.stringify(answer))
