@@ -47,6 +47,7 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
         log::warn!("payment.not_judged code=ERR_PAYMENT_MEMORY resource={resource} txid={txid} input={at} payer={sender_identity_key}");
         // 422, before any catch-all arm; the description is the sentence above.
         let body = serde_json::json!({
+            "status": "error",
             "code": "ERR_PAYMENT_MEMORY",
             "description": reason.to_string(),
             "resource": resource,
@@ -94,6 +95,7 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
         let at = size.map_or_else(|| "none".to_string(), |s| s.to_string());
         log::warn!("payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size={at} budget={budget} payer={sender_identity_key}");
         let mut body = serde_json::json!({
+            "status": "error",
             "code": "ERR_PAYMENT_SIZE",
             "description": reason.to_string(),
             "budget": budget,
@@ -139,8 +141,8 @@ host times the read against `body_deadline` and answers a body that has not ende
 `BodyRefusal::TimedOut { held, waited_ms, deadline_ms }`.
 
 `BodyRefusal::status()` is 413 (`ERR_AUTH_BODY_TOO_LARGE`), 503 (`ERR_AUTH_BODIES_FULL`, with
-`retry_after_seconds()`, 2) or 408 (`ERR_AUTH_BODY_TIMEOUT`); `to_json()` is the answer's body (`code`,
-`description`, and for a 413 `budget` and `size` where a length was declared); `log_line()` is the one
+`retry_after_seconds()`, 2) or 408 (`ERR_AUTH_BODY_TIMEOUT`); `to_json()` is the answer's body (`status`,
+`code`, `description`, and for a 413 `budget` and `size` where a length was declared); `log_line()` is the one
 `auth.body_refused` line. The descriptions:
 
 - "This request's body is {size} bytes, and this host reads at most {budget} bytes of a request: a bound of this host."

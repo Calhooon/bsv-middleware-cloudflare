@@ -39,15 +39,15 @@ mod derivation;
 mod payment;
 mod recover;
 pub use built::{
-    BesideRefund, RefundOptions, RefundSpend, RefundWithSpend, RefusedAction, RefusedRule,
-    StorageCharge, REFUND_FEE_BOUND_SATS_PER_KB,
+    BesideRefund, ChangeOutput, RefundOptions, RefundSpend, RefundWithSpend, RefusedAction,
+    RefusedRule, StorageCharge, REFUND_FEE_BOUND_SATS_PER_KB,
 };
 pub use derivation::refund_derivation;
 
 pub use payment::{
-    issue_refund_from_payment, largest_full_refund, payment_refund_fee, recover_refund,
-    refund_status, InputUnavailableReason, PaymentOutpoint, PaymentRefundError, RefundStatus,
-    REFUND_FEE_RATE_SATS_PER_KB, REFUND_UNLOCK_BYTES,
+    issue_refund_from_payment, issue_refund_from_payment_with_spend, largest_full_refund,
+    payment_refund_fee, recover_refund, refund_status, InputUnavailableReason, PaymentOutpoint,
+    PaymentRefundError, RefundStatus, REFUND_FEE_RATE_SATS_PER_KB, REFUND_UNLOCK_BYTES,
 };
 use recover::{recover_with, Wanted};
 
@@ -83,14 +83,16 @@ pub struct RefundInfo {
 pub enum RefundError {
     /// Key derivation failed (invalid keys, nonce creation, etc.)
     KeyDerivation(String),
-    /// createAction call to storage server failed, or the client did not
+    /// createAction call to storage server failed or its answer did not
+    /// verify as the server's, or the client did not
     /// sign the action the server built
     /// ([`RefundError::refused_action`]). Nothing was sent.
     CreateAction(String),
     /// Local transaction signing failed. The action was aborted; when it
     /// could not be, the text says why. Nothing was sent.
     Signing(String),
-    /// processAction call to storage server failed, or the server answered
+    /// processAction call to storage server failed or its answer did not
+    /// verify as the server's, or the server answered
     /// the refund `failed`. The server may hold the refund and send it.
     /// `bsv-wallet-infra-cloudflare` answers `failed` for a refund its own
     /// check refused before any broadcast, and does not broadcast it; this
@@ -167,6 +169,30 @@ pub async fn issue_refund(
     originator: &str,
     storage_url: Option<&str>,
 ) -> Result<RefundInfo, RefundError> {
+    issue_refund_with_spend(
+        server_key,
+        client_identity_key,
+        satoshis,
+        description,
+        originator,
+        storage_url,
+    )
+    .await
+    .map(|issued| issued.refund)
+}
+
+/// [`issue_refund`], its answer naming what the refund spent beside it
+/// ([`RefundWithSpend::spend`]): the fee, and each change output with the
+/// derivation that spends it ([`RefundSpend::change_outputs`]). The
+/// arguments, the rules and the errors are that call's.
+pub async fn issue_refund_with_spend(
+    server_key: &str,
+    client_identity_key: &str,
+    satoshis: u64,
+    description: &str,
+    originator: &str,
+    storage_url: Option<&str>,
+) -> Result<RefundWithSpend, RefundError> {
     // 1. Create wallet and derive client's receiving key
     let private_key = PrivateKey::from_hex(server_key)
         .map_err(|e| RefundError::KeyDerivation(format!("Invalid server key: {}", e)))?;
@@ -190,23 +216,27 @@ pub async fn issue_refund(
         .await
         .map_err(RefundError::CreateAction)?;
     let mut storage = payment::Remote { client, auth };
-    let (txid, beef_bytes) = refund_from_coins(
+    let sent = refund_from_coins_with(
         &mut storage,
         &wallet,
         &locking_script,
         satoshis,
         description,
         &[],
+        &RefundOptions::new(),
     )
     .await?;
 
-    Ok(RefundInfo {
-        transaction: to_base64(&beef_bytes),
-        derivation_prefix: refund_prefix,
-        derivation_suffix: refund_suffix,
-        sender_identity_key: server_identity,
-        satoshis,
-        txid,
+    Ok(RefundWithSpend {
+        refund: RefundInfo {
+            transaction: to_base64(&sent.beef),
+            derivation_prefix: refund_prefix,
+            derivation_suffix: refund_suffix,
+            sender_identity_key: server_identity,
+            satoshis,
+            txid: sent.txid,
+        },
+        spend: sent.spend,
     })
 }
 
@@ -237,8 +267,9 @@ pub async fn issue_refund(
 /// means it stands, and the door issues no other; `Ok(None)` means no
 /// refund under it was ever handed to the server, and the door's contract
 /// (below) decides. A refund the server answered `failed` after it was
-/// handed over stands for good on this path: the door holds its claim (an
-/// unpaid refund, never a second payment). A refund of a payment is made
+/// handed over stands on this path for as long as the server lists it so:
+/// the door holds its claim (an unpaid refund, never a second payment) and
+/// issues no other for it. A refund of a payment is made
 /// with [`issue_refund_from_payment`], which needs no saved derivation and
 /// where a second issue spends the same output and cannot pay twice.
 ///
@@ -289,8 +320,8 @@ pub async fn issue_refund_with_derivation(
 /// ([`RefundOptions::with_storage_charge_cap`]) and the rate its fee is held
 /// within ([`RefundOptions::with_fee_rate`]). The answer names every satoshi
 /// that left the wallet beside the refund: the fee, the charge with the
-/// purpose the server stated, and the change that came back
-/// ([`RefundWithSpend::spend`]).
+/// purpose the server stated, and the change that came back, each output
+/// with the derivation that spends it ([`RefundWithSpend::spend`]).
 ///
 /// The derivation is the door's, saved before the call, and
 /// [`recover_refund_by_derivation`] rebuilds the receipt, under the door's
@@ -453,11 +484,12 @@ pub async fn issue_refund_with_options(
 ///   refunds of this path spend other coins, so both can be mined).
 /// - otherwise (none taken), a `failed` refund with a txid or one not yet
 ///   decided: [`PaymentRefundError::RefundStands`]. A refund the server
-///   answered `failed` after it was handed over STANDS FOR GOOD on this
-///   path: the door holds its claim, an unpaid refund, never a second
-///   payment. The remedy is the refund from the payment
-///   ([`issue_refund_from_payment`]), where a second issue spends the same
-///   output.
+///   answered `failed` after it was handed over STANDS on this path for as
+///   long as the server lists it so: the door holds its claim, an unpaid
+///   refund, never a second payment, and issues no other for it, from its
+///   coins or from the payment. A refund made from the payment from the
+///   start ([`issue_refund_from_payment`]) has an end of its own: a second
+///   issue spends the same output.
 /// - `Ok(None)` only when no action the listings return under the label
 ///   was ever handed to the server (none listed, or `failed` with no
 ///   txid). The door's contract (above) decides what a door does on it.
@@ -515,6 +547,7 @@ pub async fn recover_refund_by_derivation(
 
 /// [`refund_from_coins_with`] under [`RefundOptions::new`]: the signed
 /// refund's txid and its AtomicBEEF.
+#[cfg(test)]
 async fn refund_from_coins<S: payment::RefundStorage>(
     storage: &mut S,
     wallet: &ProtoWallet,
@@ -578,10 +611,17 @@ async fn refund_from_coins_with<S: payment::RefundStorage>(
         "isSignAction": false, "includeAllSourceTransactions": true,
     });
 
-    let create_result = storage
-        .create_action(create_args)
-        .await
-        .map_err(|refusal| RefundError::CreateAction(refusal.text))?;
+    let create_result = match storage.create_action(create_args).await {
+        Ok(created) => created,
+        Err(refusal) => {
+            let abort_error = match &refusal.unverified {
+                Some(reference) => payment::abort_or_why(storage, reference).await,
+                None => None,
+            };
+            let text = built::with_abort_error(refusal.text, abort_error.as_deref());
+            return Err(RefundError::CreateAction(text));
+        }
+    };
     let reference = create_result
         .get("reference")
         .and_then(|v| v.as_str())

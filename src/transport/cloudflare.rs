@@ -1308,8 +1308,12 @@ mod body_bound_tests {
         assert_eq!(count.held(), 0, "its charge given back");
         assert_eq!(refused.status(), 408);
         assert_eq!(
-            refused.to_json().to_string(),
-            r#"{"code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 0.25 seconds, the longest this host waits for one: a bound of this host."}"#
+            refused.to_json(),
+            serde_json::json!({
+                "status": "error",
+                "code": "ERR_AUTH_BODY_TIMEOUT",
+                "description": "This request's body did not arrive within 0.25 seconds, the longest this host waits for one: a bound of this host.",
+            })
         );
         assert_eq!(
             refused.log_line(),

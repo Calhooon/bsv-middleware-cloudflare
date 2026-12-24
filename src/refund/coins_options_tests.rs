@@ -8,11 +8,16 @@ use super::coins_tests::{
 };
 use super::payment::{RefundStorage, Refusal};
 use super::{
-    issue_refund, issue_refund_with_derivation, issue_refund_with_options, refund_from_coins,
-    refund_from_coins_with, BesideRefund, RefundError, RefundInfo, RefundOptions, RefundSpend,
-    RefusedAction, RefusedRule, Sent, StorageCharge, REFUND_FEE_BOUND_SATS_PER_KB,
+    issue_refund, issue_refund_from_payment, issue_refund_from_payment_with_spend,
+    issue_refund_with_derivation, issue_refund_with_options, issue_refund_with_spend,
+    refund_from_coins, refund_from_coins_with, BesideRefund, ChangeOutput, PaymentOutpoint,
+    PaymentRefundError, RefundError, RefundInfo, RefundOptions, RefundSpend, RefusedAction,
+    RefusedRule, Sent, StorageCharge, REFUND_FEE_BOUND_SATS_PER_KB,
 };
-use bsv_sdk::primitives::to_base64;
+use bsv_middleware_core::brc29::expected_locking_script;
+use bsv_sdk::primitives::{to_base64, PrivateKey};
+use bsv_sdk::transaction::Beef;
+use bsv_sdk::Txid;
 use serde_json::{json, Value};
 
 /// The refund's steps over `storage` under `options`.
@@ -36,6 +41,16 @@ async fn refused(action: Value, options: &RefundOptions) -> RefusedRule {
     let refused = err.refused_action().expect("a refused action");
     assert_eq!(refused.abort_error, None);
     refused.rule
+}
+
+/// The action's change of `satoshis`, at output 1.
+fn change_output(satoshis: u64) -> ChangeOutput {
+    ChangeOutput {
+        vout: 1,
+        satoshis,
+        derivation_prefix: "c2VydmVy".into(),
+        derivation_suffix: "Y2hhbmdl".into(),
+    }
 }
 
 fn commission(satoshis: u64, cap: Option<u64>) -> RefusedRule {
@@ -64,6 +79,7 @@ async fn a_built_refund_carries_only_the_outputs_asked_the_wallets_change_and_a_
                 purpose: "storage-commission".into(),
             }),
             change: CHANGE - satoshis,
+            change_outputs: vec![change_output(CHANGE - satoshis)],
         };
         assert_eq!(sent.spend, expected);
         assert_eq!(COIN, ASKED + FEE + satoshis + expected.change);
@@ -131,6 +147,7 @@ async fn the_answer_names_the_fee_and_the_change() {
             fee: FEE,
             charge: None,
             change: CHANGE,
+            change_outputs: vec![change_output(CHANGE)],
         };
         assert_eq!(sent.spend, expected);
     }
@@ -171,6 +188,150 @@ async fn the_fee_bound_does_not_grow_with_a_charges_script() {
         refused(built, &options).await,
         RefusedRule::Fee { satoshis, bound }
     );
+}
+
+/// Each change output the answer names is the handed transaction's output
+/// at that index, at that amount, to the key of the derivation named.
+#[tokio::test]
+async fn each_change_output_is_named_with_its_derivation() {
+    let options = RefundOptions::new().with_storage_charge_cap(1_000);
+    let mut built = action();
+    add_output(&mut built, charge(10));
+    let mut second = built["outputs"][1].clone();
+    second["satoshis"] = json!(5_000);
+    second["derivationSuffix"] = json!("c2Vjb25k");
+    add_output(&mut built, second);
+    let mut storage = Storage::building(built);
+    let Ok(sent) = run(&mut storage, &options).await else {
+        panic!("not signed");
+    };
+    let handed = storage.handed.unwrap();
+    let named = &sent.spend.change_outputs;
+    let places: Vec<_> = named.iter().map(|c| (c.vout, c.satoshis)).collect();
+    assert_eq!(places, [(1, CHANGE - 5_010), (3, 5_000)]);
+    assert_eq!(sent.spend.change, CHANGE - 10);
+    let key = "22".repeat(32);
+    let own = PrivateKey::from_hex(&key).unwrap().public_key().to_hex();
+    for change in named {
+        let output = &handed.outputs()[change.vout as usize];
+        assert_eq!(output.satoshis, Some(change.satoshis));
+        let derived = expected_locking_script(
+            &key,
+            &own,
+            &change.derivation_prefix,
+            &change.derivation_suffix,
+        );
+        assert_eq!(
+            hex::encode(output.locking_script.to_binary()),
+            derived.unwrap()
+        );
+    }
+}
+
+/// An input whose source transaction `inputBeef` names by its id alone is
+/// not signed: the rule names the input and the action is aborted, whether
+/// or not the other sources are there.
+#[tokio::test]
+async fn a_source_named_by_its_id_alone_is_refused_by_its_input() {
+    let mut built = action();
+    let source = built["inputs"][0]["sourceTxid"].as_str().unwrap();
+    let mut beef = Beef::new();
+    beef.merge_txid_only(Txid::from_hex(source).unwrap());
+    built["inputBeef"] = json!(beef.to_binary().unwrap());
+    let options = RefundOptions::new();
+    assert_eq!(
+        refused(built, &options).await,
+        RefusedRule::Input { vin: 0 }
+    );
+
+    let mut built = action();
+    let id = "ab".repeat(32);
+    let bytes: Vec<u8> = serde_json::from_value(built["inputBeef"].clone()).unwrap();
+    let mut beef = Beef::from_binary(&bytes).unwrap();
+    beef.merge_txid_only(Txid::from_hex(&id).unwrap());
+    built["inputBeef"] = json!(beef.to_binary().unwrap());
+    let mut second = built["inputs"][0].clone();
+    second["vin"] = json!(1);
+    second["sourceTxid"] = json!(id);
+    built["inputs"].as_array_mut().unwrap().push(second);
+    built["outputs"][1]["satoshis"] = json!(CHANGE + COIN);
+    assert_eq!(
+        refused(built, &options).await,
+        RefusedRule::Input { vin: 1 }
+    );
+}
+
+/// A storage server whose reply to `createAction` is not its verified
+/// answer, naming the action `named`; its `abortAction` answers `aborts`.
+struct Unverified {
+    named: Option<&'static str>,
+    aborts: Result<(), String>,
+    calls: Vec<String>,
+}
+
+const NOT_VERIFIED: &str = "Transport error: storage reply is not the server's verified answer: x";
+
+impl RefundStorage for Unverified {
+    async fn create_action(&mut self, _args: Value) -> Result<Value, Refusal> {
+        self.calls.push("createAction".into());
+        Err(Refusal {
+            text: NOT_VERIFIED.into(),
+            data: None,
+            unverified: self.named.map(str::to_string),
+        })
+    }
+
+    async fn abort_action(&mut self, reference: &str) {
+        self.calls.push(format!("abortAction {reference}"));
+    }
+
+    async fn try_abort_action(&mut self, reference: &str) -> Result<(), String> {
+        self.abort_action(reference).await;
+        self.aborts.clone()
+    }
+
+    async fn process_action(&mut self, _args: Value) -> Result<Value, String> {
+        panic!("nothing is handed over")
+    }
+
+    async fn relinquish_output(&mut self, _output: &str) {
+        panic!("nothing is handed over")
+    }
+}
+
+/// A building answer that is not the server's verified one is the fault of
+/// the call: its action is aborted, and nothing is signed.
+#[tokio::test]
+async fn an_answer_that_does_not_verify_is_aborted_and_not_signed() {
+    let not_aborted = format!("{NOT_VERIFIED}; the action was not aborted: connection reset");
+    for (named, aborts, text) in [
+        (Some("ref"), Ok(()), NOT_VERIFIED),
+        (
+            Some("ref"),
+            Err("connection reset".to_string()),
+            not_aborted.as_str(),
+        ),
+        (None, Ok(()), NOT_VERIFIED),
+    ] {
+        let mut storage = Unverified {
+            named,
+            aborts,
+            calls: Vec::new(),
+        };
+        let Err(err) = run(&mut storage, &RefundOptions::new()).await else {
+            panic!("signed");
+        };
+        assert!(
+            matches!(&err, RefundError::CreateAction(t) if t == text),
+            "{err:?}"
+        );
+        assert_eq!(err.refused_action(), None);
+        let aborted = named.map(|reference| format!("abortAction {reference}"));
+        let calls: Vec<String> = std::iter::once("createAction".to_string())
+            .chain(aborted)
+            .collect();
+        assert_eq!(storage.calls, calls);
+    }
 }
 
 /// A storage server whose `abortAction` fails.
@@ -313,6 +474,19 @@ fn the_refund_calls_keep_their_signatures() {
     let options = RefundOptions::new();
     answers::<super::RefundWithSpend, RefundError>(issue_refund_with_options(
         "k", "c", 1, "d", None, "p", "s", &options,
+    ));
+    answers::<super::RefundWithSpend, RefundError>(issue_refund_with_spend(
+        "k", "c", 1, "d", "o", None,
+    ));
+    let payment = PaymentOutpoint {
+        txid: String::new(),
+        vout: 0,
+    };
+    answers::<RefundInfo, PaymentRefundError>(issue_refund_from_payment(
+        "k", "c", &payment, 2, 1, "d", "o", None,
+    ));
+    answers::<super::RefundWithSpend, PaymentRefundError>(issue_refund_from_payment_with_spend(
+        "k", "c", &payment, 2, 1, "d", "o", None,
     ));
     let err = RefundError::CreateAction(String::new());
     match err {

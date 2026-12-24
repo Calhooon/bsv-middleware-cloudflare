@@ -75,7 +75,7 @@ use crate::error::{AuthCloudflareError, Result};
 use crate::storage::{KvSessionStorage, SessionStorage};
 use crate::transport::cloudflare::body_text;
 use crate::transport::{auth_headers, CloudflareTransport, HttpResponseData};
-use crate::types::{current_time_ms, AuthContext, ErrorResponse, StoredSession};
+use crate::types::{current_time_ms, AuthContext, StoredSession};
 use bsv_middleware_core::auth as core_auth;
 use bsv_middleware_core::body_bound::{self, BodyBounds, BodyRefusal};
 use bsv_middleware_core::brc104::signable_response_headers;
@@ -303,6 +303,24 @@ impl AuthRefusal {
         }
     }
 
+    /// The wire body.
+    fn body(&self) -> serde_json::Value {
+        // TS Express middleware wire format:
+        //   { status: "error", code: "UNAUTHORIZED", message: "Mutual-authentication failed!" }
+        // Field is `message` (not `description`) — verified against a live
+        // TS server. Handler-layer errors use `description`; middleware-
+        // layer auth errors use `message`. Mirror exactly.
+        let text = match self {
+            Self::NoAuthHeaders => "message",
+            _ => "description",
+        };
+        serde_json::json!({
+            "status": "error",
+            "code": self.code(),
+            text: self.description(),
+        })
+    }
+
     /// An error raised below the door: the 401 class (what
     /// `AuthCloudflareError::status_code` has called 401 since 0.1) is a
     /// refusal; anything else is a fault and stays an `Err`.
@@ -343,22 +361,58 @@ fn settle(outcome: Result<AuthResult>) -> Result<AuthResult> {
 /// CORS headers, unsigned (there is no session to sign with, as the 0.3 401s
 /// already were). The ONE place a refusal becomes a `Response`.
 fn refusal_response(refusal: &AuthRefusal) -> Result<Response> {
-    let response = match refusal {
-        // TS Express middleware wire format:
-        //   { status: "error", code: "UNAUTHORIZED", message: "Mutual-authentication failed!" }
-        // Field is `message` (not `description`) — verified against a live
-        // TS server. Handler-layer errors use `description`; middleware-
-        // layer auth errors use `message`. Mirror exactly.
-        AuthRefusal::NoAuthHeaders => Response::from_json(&serde_json::json!({
-            "status": "error",
-            "code": refusal.code(),
-            "message": refusal.description(),
-        })),
-        _ => Response::from_json(&ErrorResponse::new(refusal.code(), refusal.description())),
-    }
-    .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-    .with_status(AuthRefusal::STATUS);
+    let response = Response::from_json(&refusal.body())
+        .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
+        .with_status(AuthRefusal::STATUS);
     Ok(add_cors_headers(response))
+}
+
+/// Every refusal of this door that carries a code: its status, its code and
+/// its body. The matches have no wildcard: a refusal added to the door is
+/// added to the list.
+#[cfg(test)]
+pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
+    let why = || "why".to_string();
+    let mut errors = Vec::new();
+    for refusal in [
+        AuthRefusal::NoAuthHeaders,
+        AuthRefusal::InvalidMessage(why()),
+        AuthRefusal::SessionNotFound,
+        AuthRefusal::SessionNotAuthenticated,
+        AuthRefusal::IdentityNotSessions,
+        AuthRefusal::InvalidSignature(why()),
+        AuthRefusal::MissingNonce,
+        AuthRefusal::Replayed,
+    ] {
+        match refusal {
+            AuthRefusal::NoAuthHeaders
+            | AuthRefusal::InvalidMessage(_)
+            | AuthRefusal::SessionNotFound
+            | AuthRefusal::SessionNotAuthenticated
+            | AuthRefusal::IdentityNotSessions
+            | AuthRefusal::InvalidSignature(_)
+            | AuthRefusal::MissingNonce
+            | AuthRefusal::Replayed => {}
+        }
+        errors.push((AuthRefusal::STATUS, refusal.code(), refusal.body()));
+    }
+    for refusal in [
+        BodyRefusal::TooLarge {
+            size: Some(2),
+            budget: 1,
+        },
+        BodyRefusal::BodiesFull { held: 1, total: 1 },
+        BodyRefusal::TimedOut {
+            held: 0,
+            waited_ms: 1,
+            deadline_ms: 1,
+        },
+    ] {
+        errors.push((refusal.status(), refusal.code(), refusal.to_json()));
+    }
+    let lane = lane_refusal_body("why");
+    errors.push((401, lane::HTTP_REFUSED_CODE, lane));
+    errors
 }
 
 /// Render a body the layer did not read (or stopped reading): 413
@@ -1293,16 +1347,20 @@ pub fn request_presents_lane(req: &Request) -> bool {
         .unwrap_or(false)
 }
 
-/// The lane's refusal: 401 `ERR_SESSION_REFUSED {reason}` (503 when the store
-/// could not be asked: the client falls back rather than reads "refused").
-fn lane_refusal_response(reason: &str, status: u16) -> Result<Response> {
-    let body = serde_json::json!({
+/// The body of the lane's refusal.
+fn lane_refusal_body(reason: &str) -> serde_json::Value {
+    serde_json::json!({
         "status": "error",
         "code": lane::HTTP_REFUSED_CODE,
         "reason": reason,
         "description": format!("session lane refused: {reason}"),
-    });
-    let resp = Response::from_json(&body)
+    })
+}
+
+/// The lane's refusal: 401 `ERR_SESSION_REFUSED {reason}` (503 when the store
+/// could not be asked: the client falls back rather than reads "refused").
+fn lane_refusal_response(reason: &str, status: u16) -> Result<Response> {
+    let resp = Response::from_json(&lane_refusal_body(reason))
         .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
         .with_status(status);
     let _ = resp.headers().set("Cache-Control", "no-store");

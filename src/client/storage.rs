@@ -36,6 +36,10 @@ pub(crate) struct RpcFailure {
     /// refund's calls, feature `refund`).
     #[cfg_attr(not(feature = "refund"), allow(dead_code))]
     pub(crate) data: Option<Value>,
+    /// The action named by a reply that is not the server's verified answer
+    /// ([`RpcReply::read_verified`]): what to abort, and nothing else.
+    #[cfg_attr(not(feature = "refund"), allow(dead_code))]
+    pub(crate) unverified_reference: Option<String>,
 }
 
 impl RpcFailure {
@@ -45,13 +49,18 @@ impl RpcFailure {
         Self {
             error: AuthCloudflareError::TransportError(format!("RPC error: {}", error)),
             data,
+            unverified_reference: None,
         }
     }
 }
 
 impl From<AuthCloudflareError> for RpcFailure {
     fn from(error: AuthCloudflareError) -> Self {
-        Self { error, data: None }
+        Self {
+            error,
+            data: None,
+            unverified_reference: None,
+        }
     }
 }
 
@@ -98,6 +107,13 @@ fn read_rpc_answer<T: DeserializeOwned>(
         .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()).into())
 }
 
+/// The error of a reply that is not the storage server's verified answer.
+fn not_verified(why: &str) -> AuthCloudflareError {
+    AuthCloudflareError::TransportError(format!(
+        "storage reply is not the server's verified answer: {why}"
+    ))
+}
+
 /// The HTTP status the wallet storage server signs a JSON-RPC answer with,
 /// a success or a refusal. An answer too large for its response bound
 /// comes signed as 413 (`-32005`) instead, and reads as `NoAnswer`.
@@ -120,6 +136,35 @@ impl RpcReply {
     /// The untyped calls' reading: no verification, as they always have.
     fn read<T: DeserializeOwned>(&self) -> std::result::Result<T, RpcFailure> {
         read_rpc_answer(self.id, self.status, &self.text)
+    }
+
+    /// The refund's reading: a result, or the server's own refusal with its
+    /// `data`, only from the storage server's verified answer to this call.
+    /// A 2xx reply that is not one is a `TransportError` that says why, with
+    /// no `data`, and names the action it speaks of so that it can be
+    /// aborted. A reply with another status is the untyped call's error.
+    #[cfg(feature = "refund")]
+    fn read_verified<T: DeserializeOwned>(
+        &self,
+        wallet: &bsv_sdk::wallet::ProtoWallet,
+    ) -> std::result::Result<T, RpcFailure> {
+        if !(200..300).contains(&self.status) {
+            return self.read();
+        }
+        let Err(why) = self
+            .verify(wallet)
+            .and_then(|()| self.answer_to_this_call())
+        else {
+            return self.read();
+        };
+        let unverified_reference = serde_json::from_str::<Value>(&self.text)
+            .ok()
+            .and_then(|reply| Some(reply.pointer("/result/reference")?.as_str()?.to_string()));
+        Err(RpcFailure {
+            error: not_verified(&why),
+            data: None,
+            unverified_reference,
+        })
     }
 
     /// The typed calls' reading: a result, or [`StorageCallError::Answered`],
@@ -148,17 +193,10 @@ impl RpcReply {
                 Err(StorageCallError::Answered(answer))
             }
             (Err(failure), _) => Err(StorageCallError::NoAnswer(failure.error)),
-            (Ok(_), Err(why)) => Err(StorageCallError::NoAnswer(
-                AuthCloudflareError::TransportError(format!(
-                    "storage reply is not the server's verified answer: {why}"
-                )),
-            )),
-            (Ok(_), Ok(Some(_))) => Err(StorageCallError::NoAnswer(
-                AuthCloudflareError::TransportError(
-                    "storage reply is not the server's verified answer: an error and a result"
-                        .into(),
-                ),
-            )),
+            (Ok(_), Err(why)) => Err(StorageCallError::NoAnswer(not_verified(&why))),
+            (Ok(_), Ok(Some(_))) => Err(StorageCallError::NoAnswer(not_verified(
+                "an error and a result",
+            ))),
         }
     }
 
@@ -735,16 +773,17 @@ impl WorkerStorageClient {
         method: &str,
         params: Vec<Value>,
     ) -> Result<T> {
-        self.rpc_call_with_data(method, params)
-            .await
-            .map_err(|failure| failure.error)
+        self.ensure_session().await?;
+        let payload = RpcPayload::write(self.take_id(), method, &params)?;
+        drop(params);
+        self.rpc_call_payload(payload).await
     }
 
-    /// [`rpc_call`](Self::rpc_call), its failure carrying the `data` member
-    /// of the server's JSON-RPC error when the server answered one (a
-    /// storage server's machine-readable refusal, `data.code` and its
-    /// members).
-    pub(crate) async fn rpc_call_with_data<T: DeserializeOwned>(
+    /// [`rpc_call`](Self::rpc_call), its reply read by
+    /// [`RpcReply::read_verified`]: the calls a refund is built, handed over
+    /// and aborted by.
+    #[cfg(feature = "refund")]
+    pub(crate) async fn rpc_call_verified<T: DeserializeOwned>(
         &mut self,
         method: &str,
         params: Vec<Value>,
@@ -752,7 +791,8 @@ impl WorkerStorageClient {
         self.ensure_session().await?;
         let payload = RpcPayload::write(self.take_id(), method, &params)?;
         drop(params);
-        self.exchange(payload).await?.read()
+        let reply = self.exchange(payload).await?;
+        reply.read_verified(&self.wallet)
     }
 
     /// The request id of the next attempt.
@@ -1372,6 +1412,79 @@ mod tests {
                 panic!("an unverified success is no answer")
             };
             assert!(why.starts_with("storage reply is not the server's verified answer"));
+        }
+    }
+
+    /// The refund's calls act on the storage server's verified answer to
+    /// this call alone; any other 2xx reply gives its action to abort and
+    /// nothing else.
+    #[cfg(feature = "refund")]
+    #[test]
+    fn a_refunds_call_reads_the_servers_verified_answer_alone() {
+        let stub = Stub::new();
+        let read = |reply: &RpcReply| reply.read_verified::<Value>(&stub.client);
+        let success = serde_json::json!({"jsonrpc": "2.0", "id": 1,
+                                         "result": {"reference": "cmVm", "zz": "abc"}});
+        let signed = stub.reply(200, &success, Signed::AsSent);
+        assert_eq!(read(&signed).unwrap(), success["result"]);
+        let refused = read(&stub.reply(200, &refusal(1.into()), Signed::AsSent)).unwrap_err();
+        assert_eq!(
+            refused.data,
+            Some(refusal(1.into())["error"]["data"].clone())
+        );
+        assert_eq!(refused.unverified_reference, None);
+
+        let mut another_request = stub.reply(200, &success, Signed::AsSent);
+        another_request.request_id[0] ^= 1;
+        let mut another_session = stub.reply(200, &success, Signed::AsSent);
+        another_session.session.as_mut().unwrap().0 = "another-session".into();
+        let mut another_id = success.clone();
+        another_id["id"] = 9.into();
+        for (case, reply) in [
+            ("no signature", stub.reply(200, &success, Signed::Not)),
+            (
+                "another key",
+                stub.reply(200, &success, Signed::ByAnotherKey),
+            ),
+            (
+                "a body changed after signing",
+                stub.reply(200, &success, Signed::BodyChangedAfter),
+            ),
+            ("another request", another_request),
+            ("another session", another_session),
+            ("another call", stub.reply(200, &another_id, Signed::AsSent)),
+            (
+                "another 2xx status",
+                stub.reply(201, &success, Signed::AsSent),
+            ),
+        ] {
+            let failure = read(&reply).unwrap_err();
+            let text = failure.error.to_string();
+            assert!(
+                matches!(failure.error, AuthCloudflareError::TransportError(_))
+                    && text.contains("storage reply is not the server's verified answer: "),
+                "{case}: {text}"
+            );
+            assert_eq!(failure.data, None, "{case}");
+            assert_eq!(
+                failure.unverified_reference.as_deref(),
+                Some("cmVm"),
+                "{case}"
+            );
+        }
+        for signed in [Signed::Not, Signed::ByAnotherKey, Signed::BodyChangedAfter] {
+            let failure = read(&stub.reply(200, &refusal(1.into()), signed)).unwrap_err();
+            assert_eq!(failure.data, None);
+            assert_eq!(failure.unverified_reference, None);
+        }
+
+        // Another status is the error it has always been, signed or not.
+        for signed in [Signed::AsSent, Signed::Not] {
+            let reply = stub.reply(502, &serde_json::json!({"m": 1}), signed);
+            assert_eq!(
+                read(&reply).unwrap_err().error.to_string(),
+                reply.read::<Value>().unwrap_err().error.to_string()
+            );
         }
     }
 

@@ -30,9 +30,13 @@ const URL_BASE = 'https://headers.test'
  * its answer at the route for many heights: `held`, one element for each
  * height held; a status; `malformed` or `error`; with none it has no such
  * route. `reads` is how many single reads it answers before it answers 429.
+ * `retryAfter` is the `Retry-After` of its 429, when it names one.
  */
 const STUB = `
-let mode = 'none', header = {}, asked = [], bodies = [], held = {}, many = null, reads = null
+let mode = 'none', header = {}, asked = [], bodies = [], held = {}, many = null, reads = null, retryAfter = null
+const refused = status => new Response('no', {
+  status, headers: status === 429 && retryAfter !== null ? { 'retry-after': retryAfter } : {}
+})
 /** An 80-byte header carrying \`root\` (display hex), as hex. */
 const headerHex = root => '01000000' + '00'.repeat(32) + root.match(/../g).reverse().join('') + '00'.repeat(12)
 export default {
@@ -40,7 +44,7 @@ export default {
     const url = new URL(request.url)
     if (url.pathname === '/stub') {
       if (request.method === 'GET') return Response.json(url.search === '?bodies' ? bodies : asked)
-      ;({ mode, header, held = {}, many = null, reads = null } = await request.json())
+      ;({ mode, header, held = {}, many = null, reads = null, retryAfter = null } = await request.json())
       asked = []
       bodies = []
       return new Response('set')
@@ -51,16 +55,16 @@ export default {
       const body = await request.text()
       bodies.push(request.headers.get('content-type') + ' ' + body)
       if (many === null) return new Response('no such route', { status: 404 })
-      if (/^[0-9]+$/.test(many)) return new Response('no', { status: Number(many) })
+      if (/^[0-9]+$/.test(many)) return refused(Number(many))
       if (many === 'malformed') return new Response('<html>')
       if (many === 'error') return Response.json({ status: 'error', value: null })
       return success(JSON.parse(body).heights.filter(height => height in held)
         .map(height => ({ height, hex: headerHex(held[height]) })))
     }
     if (reads !== null && url.pathname === '/findHeaderHexForHeight' && reads-- <= 0) {
-      return new Response('no', { status: 429 })
+      return refused(429)
     }
-    if (/^[0-9]+$/.test(mode)) return new Response('no', { status: Number(mode) })
+    if (/^[0-9]+$/.test(mode)) return refused(Number(mode))
     if (mode === 'throws') throw new Error('the stub throws')
     if (mode === 'malformed') return new Response('<html>')
     if (mode === 'not-found') return Response.json({ status: 'success' })
@@ -233,6 +237,10 @@ try {
       () => ({ many }), UNANSWERED, { [MANY]: 1 },
       ({ answer }) => assert.match(answer.text, /height 900000/))
   }
+  await manyCheck('the route for many answers 429 with a Retry-After: the wait is in the answer', 300,
+    () => ({ many: '429', retryAfter: '30' }), { ...UNANSWERED, retryAfter: 30 }, { [MANY]: 1 })
+  await manyCheck('a single read answers 429 with a Retry-After: the wait is in the answer', 300,
+    () => ({ many: '404', reads: 9, retryAfter: '30' }), { ...UNANSWERED, retryAfter: 30 }, { [MANY]: 1, [ONE]: 10 })
   await manyCheck('a height not held is absent from the answer: its root is unanswered, the payment not judged', 300,
     ({ 900150: _, ...held }) => ({ many: 'held', held }), UNANSWERED, { [MANY]: 1 },
     ({ answer }) => assert.match(answer.text, /height 900150/))

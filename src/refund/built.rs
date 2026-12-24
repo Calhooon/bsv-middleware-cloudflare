@@ -101,16 +101,44 @@ pub struct RefundSpend {
     pub fee: u64,
     /// The storage server's charge, when one was accepted.
     pub charge: Option<StorageCharge>,
-    /// What returned to the wallet as change, in satoshis.
+    /// What returned to the wallet as change, in satoshis: the sum of
+    /// `change_outputs`.
     pub change: u64,
+    /// Each output that returned to the wallet, in the transaction's order.
+    pub change_outputs: Vec<ChangeOutput>,
 }
 
-/// A refund issued by [`super::issue_refund_with_options`], and what it
-/// spent beside the refund.
+/// An output of a refund that returned to the server's wallet, and the
+/// derivation whose key spends it.
+///
+/// The output is P2PKH to a BRC-29 key of the wallet's own: protocol
+/// `[2, "3241645161d8"]`, key ID `"<derivation_prefix> <derivation_suffix>"`,
+/// the wallet as its own counterparty (`self`). The storage server keeps the
+/// same derivation for the coin; a host that saves this one can spend the
+/// output with its server key alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChangeOutput {
+    /// The output's index in the refund's transaction.
+    pub vout: u32,
+    /// The output's amount, in satoshis.
+    pub satoshis: u64,
+    /// The derivation prefix, as the storage server named it.
+    pub derivation_prefix: String,
+    /// The derivation suffix, as the storage server named it.
+    pub derivation_suffix: String,
+}
+
+/// A refund issued by [`super::issue_refund_with_options`],
+/// [`super::issue_refund_with_spend`] or
+/// [`super::issue_refund_from_payment_with_spend`], and what it spent beside
+/// the refund.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RefundWithSpend {
-    /// The refund, as [`super::issue_refund_with_derivation`] returns it.
+    /// The refund, as [`super::issue_refund`],
+    /// [`super::issue_refund_with_derivation`] and
+    /// [`super::issue_refund_from_payment`] return it.
     pub refund: RefundInfo,
     /// What left the wallet beside it, and what came back.
     pub spend: RefundSpend,
@@ -376,11 +404,11 @@ pub(super) fn check(
     }
     let mut output_count = outputs.len() as u64;
     let mut paid = satoshis;
-    let mut has_change = false;
     let mut spend = RefundSpend {
         fee: 0,
         charge: None,
         change: 0,
+        change_outputs: Vec::new(),
     };
     for (vout, output) in (0u64..).zip(outputs.iter_mut()).skip(1) {
         let satoshis = amount(output, "satoshis").ok_or(RefusedRule::Malformed)?;
@@ -389,12 +417,18 @@ pub(super) fn check(
         if script.eq_ignore_ascii_case(locking_script) {
             return Err(RefusedRule::AskedOutput.into());
         }
-        let derived = change_script(wallet, &prefix, member(output, "derivationSuffix"));
+        let suffix = member(output, "derivationSuffix").to_string();
+        let derived = change_script(wallet, &prefix, &suffix);
         if let Some(derived) = derived.filter(|d| script.is_empty() || script == *d) {
             output["lockingScript"] = json!(derived);
             // Within `paid`, which did not overflow.
             spend.change += satoshis;
-            has_change = true;
+            spend.change_outputs.push(ChangeOutput {
+                vout: u32::try_from(vout).map_err(|_| RefusedRule::Malformed)?,
+                satoshis,
+                derivation_prefix: prefix.clone(),
+                derivation_suffix: suffix,
+            });
             continue;
         }
         let purpose = member(output, "purpose");
@@ -440,7 +474,7 @@ pub(super) fn check(
         inputs: spent,
         outputs: paid,
     })?;
-    if !has_change {
+    if spend.change_outputs.is_empty() {
         output_count += 1;
     }
     let rate = options.fee_rate.unwrap_or(REFUND_FEE_BOUND_SATS_PER_KB);

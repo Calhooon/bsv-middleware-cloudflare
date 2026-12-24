@@ -342,6 +342,20 @@ impl UnverifiableReason {
         )
     }
 
+    /// The wait the header service asked before the next call (its
+    /// `Retry-After`), in seconds, where it refused a root's lookup and
+    /// said one: [`HeaderLookupFailed`](Self::HeaderLookupFailed) whose
+    /// service answered a [`ServiceError`](crate::ServiceError) with
+    /// [`with_retry_after_seconds`](crate::ServiceError::with_retry_after_seconds).
+    /// A host puts it on its 503. `None` for every other reason, and where
+    /// no wait was asked.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::HeaderLookupFailed { reason, .. } => crate::header_service::asked_wait(reason),
+            _ => None,
+        }
+    }
+
     /// `true` for [`MemoryNotJudged`](Self::MemoryNotJudged) alone: the
     /// host declined memory for a script, which was not judged. A host
     /// answers it as its own "not judged" (the adapter: 422

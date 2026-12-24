@@ -644,7 +644,11 @@ enum PaymentDecision {
     /// unchecked root (fail-closed), no fresh challenge, the prefix not
     /// consumed, the wallet not called; the client retries the same payment
     /// later ([`PaymentResult::Failed`]).
-    HeaderServiceUnavailable { description: String },
+    HeaderServiceUnavailable {
+        description: String,
+        /// The wait the header service asked, in seconds.
+        retry_after: Option<u64>,
+    },
     /// The payment is longer than the most this host reads of a payment →
     /// 413 `ERR_PAYMENT_SIZE`, not judged, the quote kept: no fresh
     /// challenge, the prefix not consumed, the wallet not called
@@ -670,7 +674,11 @@ enum OutputJudgement {
     /// 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: the root could
     /// not be checked, so nothing is served (fail-closed); the client
     /// retries the same payment once the service answers.
-    HeaderServiceUnavailable { description: String },
+    HeaderServiceUnavailable {
+        description: String,
+        /// The wait the header service asked, in seconds.
+        retry_after: Option<u64>,
+    },
     /// 413 `ERR_PAYMENT_SIZE`, not judged, the quote kept; the prefix is kept.
     SizeNotJudged { size: Option<u64>, budget: u64 },
 }
@@ -732,6 +740,7 @@ fn judge_paying_output(
         {
             OutputJudgement::HeaderServiceUnavailable {
                 description: verdict.to_string(),
+                retry_after: asked_wait(&verdict),
             }
         }
         // The payer's: unreadable bytes, no such output, a sender key that
@@ -745,6 +754,15 @@ fn judge_paying_output(
         Err(fault) => OutputJudgement::ServerFault {
             description: fault.to_string(),
         },
+    }
+}
+
+/// The wait the header service asked, in seconds, when `verdict` is its
+/// refusal and says one.
+fn asked_wait(verdict: &PaymentVerdict) -> Option<u64> {
+    match verdict {
+        PaymentVerdict::Unverifiable { reason } => reason.retry_after_seconds(),
+        _ => None,
     }
 }
 
@@ -954,8 +972,14 @@ where
         OutputJudgement::ServerFault { description } => {
             return Ok(PaymentDecision::ServerFault { description })
         }
-        OutputJudgement::HeaderServiceUnavailable { description } => {
-            return Ok(PaymentDecision::HeaderServiceUnavailable { description })
+        OutputJudgement::HeaderServiceUnavailable {
+            description,
+            retry_after,
+        } => {
+            return Ok(PaymentDecision::HeaderServiceUnavailable {
+                description,
+                retry_after,
+            })
         }
         OutputJudgement::SizeNotJudged { size, budget } => {
             return Ok(size_not_judged(size, budget, &auth_context.identity_key))
@@ -1284,8 +1308,11 @@ fn door_reply(decision: PaymentDecision, transports: Transports) -> DoorReply {
         PaymentDecision::NotCovered { description } => {
             (error(&not_covered_description(&description)), Vec::new())
         }
-        PaymentDecision::HeaderServiceUnavailable { description } => {
-            let (_, body, headers) = header_service_unavailable_response(&description);
+        PaymentDecision::HeaderServiceUnavailable {
+            description,
+            retry_after,
+        } => {
+            let (_, body, headers) = header_service_unavailable_response(&description, retry_after);
             (body, headers)
         }
         PaymentDecision::SizeNotJudged { size, budget } => {
@@ -1298,6 +1325,77 @@ fn door_reply(decision: PaymentDecision, transports: Transports) -> DoorReply {
         headers,
         challenge: status == 402,
     }
+}
+
+/// Every answer of this door that carries a code: its status, its code and
+/// its body. The match has no wildcard: an answer added to the door is added
+/// to the list.
+#[cfg(test)]
+pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
+    let d = || "d".to_string();
+    let all = vec![
+        PaymentDecision::Misconfigured,
+        PaymentDecision::Challenge {
+            price: 1,
+            derivation_prefix: d(),
+        },
+        PaymentDecision::ChallengeUnavailable,
+        PaymentDecision::MalformedHeader,
+        PaymentDecision::MalformedMultipart(
+            crate::middleware::multipart::MultipartFault::NoBoundary,
+        ),
+        PaymentDecision::InvalidPrefix,
+        PaymentDecision::ReplayedPrefix,
+        PaymentDecision::PrefixUsedByAnotherTransaction,
+        PaymentDecision::PrefixStoreUnavailable { detail: d() },
+        PaymentDecision::WalletRejected {
+            txid: d(),
+            derivation_prefix: d(),
+            derivation_suffix: d(),
+            sender_identity_key: d(),
+        },
+        PaymentDecision::InternalizeError,
+        PaymentDecision::NotCovered { description: d() },
+        PaymentDecision::InvalidPayment { description: d() },
+        PaymentDecision::ServerFault { description: d() },
+        PaymentDecision::HeaderServiceUnavailable {
+            description: d(),
+            retry_after: Some(1),
+        },
+        PaymentDecision::SizeNotJudged {
+            size: Some(2),
+            budget: 1,
+        },
+    ];
+    let mut errors = Vec::new();
+    for decision in all {
+        match &decision {
+            PaymentDecision::Free | PaymentDecision::Verified { .. } => continue,
+            PaymentDecision::Misconfigured
+            | PaymentDecision::Challenge { .. }
+            | PaymentDecision::ChallengeUnavailable
+            | PaymentDecision::MalformedHeader
+            | PaymentDecision::MalformedMultipart(_)
+            | PaymentDecision::InvalidPrefix
+            | PaymentDecision::ReplayedPrefix
+            | PaymentDecision::PrefixUsedByAnotherTransaction
+            | PaymentDecision::PrefixStoreUnavailable { .. }
+            | PaymentDecision::WalletRejected { .. }
+            | PaymentDecision::InternalizeError
+            | PaymentDecision::NotCovered { .. }
+            | PaymentDecision::InvalidPayment { .. }
+            | PaymentDecision::ServerFault { .. }
+            | PaymentDecision::HeaderServiceUnavailable { .. }
+            | PaymentDecision::SizeNotJudged { .. } => {}
+        }
+        let (status, code) = wire_class(&decision).expect("an answer with a code");
+        let DoorReply::Reply { body, .. } = door_reply(decision, Transports::HeaderAndMultipart)
+        else {
+            unreachable!("an answer with a code is a reply")
+        };
+        errors.push((status, code, body));
+    }
+    errors
 }
 
 /// Renders a [`PaymentDecision`] into the [`PaymentResult`] (and its HTTP
@@ -1422,9 +1520,11 @@ fn challenge_unavailable_response() -> (u16, serde_json::Value, Vec<(String, Str
 }
 
 /// The 503 of a root the header service could not check, to be retried with
-/// the same payment: `retryable: true` and `Retry-After`.
+/// the same payment: `retryable: true` and `Retry-After`, the wait the header
+/// service asked, 5 seconds where none is known.
 fn header_service_unavailable_response(
     detail: &str,
+    retry_after: Option<u64>,
 ) -> (u16, serde_json::Value, Vec<(String, String)>) {
     let (status, code) = HEADER_SERVICE_UNAVAILABLE;
     (
@@ -1435,7 +1535,7 @@ fn header_service_unavailable_response(
             "description": header_service_unavailable_description(detail),
             "retryable": true
         }),
-        vec![("Retry-After".into(), "5".into())],
+        vec![("Retry-After".into(), retry_after.unwrap_or(5).to_string())],
     )
 }
 
@@ -2126,7 +2226,7 @@ mod tests {
                 },
             }));
             assert!(
-                matches!(&j, OutputJudgement::HeaderServiceUnavailable { description }
+                matches!(&j, OutputJudgement::HeaderServiceUnavailable { description, retry_after: None }
                     if description.contains("HTTP 503") && description.contains("height 7")),
                 "{j:?}"
             );
@@ -2609,10 +2709,11 @@ mod tests {
                 body["description"],
                 "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it."
             );
-            assert_eq!(body.as_object().unwrap().len(), 4, "{body}");
+            assert_eq!(body["status"], "error");
+            assert_eq!(body.as_object().unwrap().len(), 5, "{body}");
             let body = size_decline_body(None, 614_400);
             assert!(body.get("size").is_none(), "{body}");
-            assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
+            assert_eq!(body.as_object().unwrap().len(), 4, "{body}");
         }
 
         #[tokio::test]
@@ -2982,7 +3083,10 @@ mod tests {
                     (500, "ERR_PAYMENT_INTERNAL"), // :420-440
                 ),
                 (
-                    PaymentDecision::HeaderServiceUnavailable { description: d() },
+                    PaymentDecision::HeaderServiceUnavailable {
+                        description: d(),
+                        retry_after: None,
+                    },
                     (503, "ERR_HEADER_SERVICE_UNAVAILABLE"), // the door's own row
                 ),
                 (
@@ -3488,6 +3592,7 @@ mod tests {
                 },
                 PaymentDecision::HeaderServiceUnavailable {
                     description: "no answer".into(),
+                    retry_after: None,
                 },
                 PaymentDecision::SizeNotJudged {
                     size: None,
@@ -3592,11 +3697,44 @@ mod tests {
                 })
             );
             assert_eq!(headers, retry_after);
-            let (status, body, headers) = header_service_unavailable_response("HTTP 503");
+            let (status, body, headers) = header_service_unavailable_response("HTTP 503", None);
             assert_eq!(status, 503);
             assert_eq!(body["code"], "ERR_HEADER_SERVICE_UNAVAILABLE");
             assert_eq!(body["retryable"], true);
             assert_eq!(headers, retry_after);
+        }
+
+        /// The door's 503 for a root the header service refused to look up
+        /// asks the payer the wait the header service asked.
+        #[test]
+        fn the_503_asks_the_wait_the_header_service_asked() {
+            let refused = bsv_middleware_core::ServiceError::new("header service HTTP 429")
+                .with_retry_after_seconds(30);
+            let judged = judge_paying_output(Ok(PaymentVerdict::Unverifiable {
+                reason: bsv_middleware_core::UnverifiableReason::HeaderLookupFailed {
+                    height: 7,
+                    reason: refused.reason().to_string(),
+                },
+            }));
+            let OutputJudgement::HeaderServiceUnavailable {
+                description,
+                retry_after,
+            } = judged
+            else {
+                panic!("{judged:?}");
+            };
+            let decision = PaymentDecision::HeaderServiceUnavailable {
+                description,
+                retry_after,
+            };
+            let DoorReply::Reply {
+                status, headers, ..
+            } = door_reply(decision, Transports::HeaderAndMultipart)
+            else {
+                panic!("no reply");
+            };
+            assert_eq!(status, 503);
+            assert_eq!(headers, [("Retry-After".to_string(), "30".to_string())]);
         }
 
         /// A transaction or a derivation member that is not canonical base64
@@ -4788,7 +4926,10 @@ mod tests {
                     PLAIN,
                 ),
                 (
-                    PaymentDecision::HeaderServiceUnavailable { description: d() },
+                    PaymentDecision::HeaderServiceUnavailable {
+                        description: d(),
+                        retry_after: None,
+                    },
                     503,
                     "ERR_HEADER_SERVICE_UNAVAILABLE",
                     RETRYABLE,
@@ -4800,7 +4941,7 @@ mod tests {
                     },
                     413,
                     "ERR_PAYMENT_SIZE",
-                    &["budget", "code", "description"],
+                    &["budget", "code", "description", "status"],
                 ),
             ];
             for (decision, status, code, members) in rows {

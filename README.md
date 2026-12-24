@@ -69,7 +69,7 @@ scripts of a transaction only when it carries no merkle path of its own, so a tr
 `PaymentVerifyError::memory_decline_body()`:
 
 ```json
-{"code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
+{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
 ```
 
 The way out for the payer: present the same payment again once that transaction has its proof
@@ -133,7 +133,7 @@ length; absent at a source door). `response_class()` answers it 413 `ERR_PAYMENT
 (`PaymentVerifyError::is_size_decline()`), with the JSON body of `PaymentVerifyError::size_decline_body()`:
 
 ```json
-{"code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.","budget":614400,"size":614401}
+{"status":"error","code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.","budget":614400,"size":614401}
 ```
 
 Where the size is not known the body has no `size` and the description reads "Not judged: this payment is more than
@@ -222,10 +222,10 @@ The answers are the layer's own, unsigned (no caller is authenticated yet), with
 | a body that has not arrived in full within `body_deadline` | 408 | `ERR_AUTH_BODY_TIMEOUT` |
 
 ```json
-{"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is 8388609 bytes, and this host reads at most 8388608 bytes of a request: a bound of this host.","budget":8388608,"size":8388609}
-{"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is more than 8388608 bytes, the most this host reads of a request: a bound of this host.","budget":8388608}
-{"code":"ERR_AUTH_BODIES_FULL","description":"This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this host, not a fault of the request."}
-{"code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 30 seconds, the longest this host waits for one: a bound of this host."}
+{"status":"error","code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is 8388609 bytes, and this host reads at most 8388608 bytes of a request: a bound of this host.","budget":8388608,"size":8388609}
+{"status":"error","code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is more than 8388608 bytes, the most this host reads of a request: a bound of this host.","budget":8388608}
+{"status":"error","code":"ERR_AUTH_BODIES_FULL","description":"This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this host, not a fault of the request."}
+{"status":"error","code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 30 seconds, the longest this host waits for one: a bound of this host."}
 ```
 
 Each refusal logs one line, for a host to count them: `auth.body_refused code=ERR_AUTH_BODY_TOO_LARGE size=<bytes or
@@ -418,6 +418,15 @@ Any other action is not signed and nothing is sent. It is aborted at the server,
 call answers `RefundError::CreateAction`. `RefundError::refused_action()` reads it as a `RefusedAction`: `rule`, the rule
 that was not kept (`RefusedRule`; for a charge, its `satoshis`, the `purpose` the server stated and the host's `cap`),
 and `abort_error`, why the action could not be aborted when it could not. A signing that fails aborts the action too.
+An input whose source transaction the `inputBeef` names by its id alone is `RefusedRule::Input`: the action is aborted
+and nothing was sent, so presenting the refund again is safe.
+
+**The server's answers (0.8.5).** Every refund, from the server's own coins or from a payment, acts on the storage
+server's verified answers alone: the answers to `createAction`, `processAction` and `abortAction` are read once their
+BRC-104 signature verifies under the server's key for this request. A `createAction` answer that does not verify is
+`RefundError::CreateAction` (from a payment, `PaymentRefundError::Refund` holding it): nothing is signed, and the action
+it names is aborted. A `processAction` answer that does not verify is `ProcessAction`: the refund may have been sent, and
+the door recovers it.
 
 **A storage server's charge.** WITH NO CAP SET, A CHARGE IS REFUSED: from 0.8.5 a refund from the server's own coins
 through a storage server that adds a charge answers the refusal above until the host sets a cap. A host whose server
@@ -428,7 +437,7 @@ let options = RefundOptions::new()
     .with_storage_charge_cap(1_000) // the most one refund may carry as the server's charge, in satoshis
     .with_fee_rate(500);            // satoshis per 1,000 bytes; optional
 match issue_refund_with_options(key, client, amount, "refund", Some(url), &prefix, &suffix, &options).await {
-    // `spend.fee`, `spend.charge` (its satoshis and stated purpose) and `spend.change`
+    // `spend.fee`, `spend.charge` (its satoshis and stated purpose), `spend.change` and `spend.change_outputs`
     Ok(issued) => { log(&issued.spend); hand(issued.refund) }
     Err(e) => match e.refused_action().map(|refused| refused.rule) {
         Some(RefusedRule::Charge { satoshis, purpose, .. }) => tell_the_operator(satoshis, &purpose),
@@ -440,9 +449,13 @@ match issue_refund_with_options(key, client, amount, "refund", Some(url), &prefi
 One charge is accepted, at most the cap, and only with a purpose stated. A host sets the fee rate above its server's
 own: a change too small to be worth an output may be left to the fee.
 
-**What left the wallet beside the refund.** `issue_refund_with_options` answers a `RefundWithSpend`: the `refund`
-(`RefundInfo`) and its `spend`, the fee, the charge and the change; with the refund they are all of the coins spent. On
-any receipt, `RefundInfo::beside_refund()` reads the fee and what the outputs after the refund hold from the transaction
+**What left the wallet beside the refund.** `issue_refund_with_options`, `issue_refund_with_spend` (`issue_refund`'s
+arguments) and `issue_refund_from_payment_with_spend` (`issue_refund_from_payment`'s) answer a `RefundWithSpend`: the
+`refund` (`RefundInfo`) and its `spend`, the fee, the charge and the change; with the refund they are all of the coins
+spent. `spend.change_outputs` names each change output (`ChangeOutput`): its `vout`, its `satoshis` and its
+`derivation_prefix` and `derivation_suffix`. The output pays the wallet's own BRC-29 key (protocol
+`[2, "3241645161d8"]`, key ID `<derivation_prefix> <derivation_suffix>`, counterparty `self`), so a host that saves the
+four can spend it with its server key. On any receipt, `RefundInfo::beside_refund()` reads the fee and what the outputs after the refund hold from the transaction
 itself (`None` where the receipt does not carry the source of every input).
 
 `issue_refund_from_payment` spends the payment's output alone, at a fixed fee of 23 satoshis, and admits no charge.
@@ -545,8 +558,11 @@ nothing more by itself.
   WHEN NO ACTION THE LISTINGS RETURN UNDER THE LABEL WAS EVER HANDED TO THE SERVER (none listed, or `failed` with no
   txid): the door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS of the door's contract, and is
   advised to hold the claim and refund from the payment (above). A refund the server answered `failed` after it was
-  handed over STANDS FOR GOOD on this path: the door holds its claim, an unpaid refund, never a second payment; the
-  remedy is the refund from the payment, where a second issue spends the same output. `refund::issue_refund` is
+  handed over STANDS on this path for as long as the server lists it so: the recovery answers `RefundStands` each time,
+  and the door holds its claim, an unpaid refund, and issues no other for it, from its coins or from the payment. It
+  ends when the server lists the refund as taken. A refund made from the payment from the start
+  (`issue_refund_from_payment`) has an end of its own: after a `failed` one, `recover_refund` answers `Ok(None)` and a
+  second issue spends the same output. `refund::issue_refund` is
   superseded. From `issue_refund` and `issue_refund_with_derivation`, `RefundError::BeefConstruction` MEANS NOT SENT;
   `RefundError::ProcessAction` (a failed call, or the server's `failed` answer for the refund) MEANS IT MAY HAVE BEEN
   SENT. After it a door on the saved-derivation path calls `recover_refund_by_derivation`: a receipt means the refund
@@ -833,7 +849,7 @@ is the one predicate the table needs.
 |---|---|---|---|
 | `NoHeaderService` | 500 | `ERR_SERVER_MISCONFIGURED` | fix the deployment |
 | `KeyDerivation` (the server's key) | 500 | the host's own | fix the deployment |
-| `Unverifiable { reason }`, `is_server_side()` (`HeaderLookupFailed`, `MiningContextUnavailable`) | 503 | `ERR_HEADER_SERVICE_UNAVAILABLE` | kept: retry the SAME payment once the service answers |
+| `Unverifiable { reason }`, `is_server_side()` (`HeaderLookupFailed`, `MiningContextUnavailable`) | 503, `Retry-After`: `retry_after_seconds()`, or the host's own wait | `ERR_HEADER_SERVICE_UNAVAILABLE` | kept: retry the SAME payment once the service answers |
 | `Unverifiable { reason }`, `is_size_decline()` (`SizeNotJudged`: longer than this host reads of a payment, not judged) | 413 | `ERR_PAYMENT_SIZE`, body `size_decline_body()` | kept: present the same payment again after the next block |
 | `Unverifiable { reason }`, `is_memory_decline()` (`MemoryNotJudged`: this host declined memory for a script, not judged) | 422 | `ERR_PAYMENT_MEMORY`, body `memory_decline_body()` | kept: present it again once that transaction has its proof |
 | `Unverifiable { reason }`, `is_work_decline()` (`WorkNotJudged`: this host declined work for a script, not judged) | 422 | `ERR_PAYMENT_WORK` | kept: present it again once that transaction has its proof |
@@ -842,6 +858,11 @@ is the one predicate the table needs.
 | `Unverifiable { reason }`, the payer's bytes (`NotAtomic`, `InvalidBeef`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`) | 400 | `ERR_PAYMENT_INVALID` | kept: present the same payment again once it is whole, in the form the reason names |
 | `Underpaid`, `WrongScript`, `RootMismatch` | 400 | `ERR_PAYMENT_INVALID` | kept |
 | `Ok(satoshis)` | serve | | |
+
+`PaymentVerifyError::retry_after_seconds()` is the wait the header service asked: the `Retry-After` of the call it
+refused, in whole seconds; `None` where it asked none, or named a date. This crate's own 503 carries it as
+`Retry-After`, and 5 where it is `None`. A host's own `HeaderService` hands its wait on with
+`ServiceError::with_retry_after_seconds`.
 
 "The node's word" and "the node" in this file's tables stand for what bsv-rs's verifier answers under the node's
 standard rules; no node is asked.

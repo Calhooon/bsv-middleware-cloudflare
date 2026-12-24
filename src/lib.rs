@@ -146,6 +146,8 @@ pub mod utils;
 
 #[cfg(test)]
 mod api_surface_tests;
+#[cfg(test)]
+mod error_body_tests;
 
 // Re-exports for convenient access
 /// The runtime-free rules this crate adapts: `bsv_middleware_core`, as a

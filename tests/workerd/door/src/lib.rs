@@ -27,7 +27,8 @@
 //! - `/header-service?url=<url>` (no auth at the door): the exported payment
 //!   check on one good payment, its header service built by
 //!   `HostHeaderService::resolve` from the binding `HEADERS` and `<url>`;
-//!   answers the satoshis taken, or the refusal's status, code and text.
+//!   answers the satoshis taken, or the refusal's status, code and text, and
+//!   the wait the header service asked where it asked one (`retryAfter`).
 //!   `/header-service/source?url=<url>` is the same through the byte source's
 //!   check. `/header-service/payment` answers the height and root of the
 //!   payment's proof, and of each of its proofs. `heights=<n>` in any of the
@@ -174,7 +175,11 @@ async fn header_service_door(req: &Request, env: &Env) -> Result<Response> {
     let url = query(req, "url")?;
     let refused = |error: PaymentVerifyError| {
         let (status, code) = error.response_class();
-        Response::from_json(&json!({ "status": status, "code": code, "text": error.to_string() }))
+        let mut answer = json!({ "status": status, "code": code, "text": error.to_string() });
+        if let Some(seconds) = error.retry_after_seconds() {
+            answer["retryAfter"] = json!(seconds);
+        }
+        Response::from_json(&answer)
     };
     let service = match HostHeaderService::resolve(env, "HEADERS", url.as_deref()) {
         Ok(service) => service,

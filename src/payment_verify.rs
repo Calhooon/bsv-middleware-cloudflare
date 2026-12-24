@@ -426,6 +426,24 @@ impl PaymentVerifyError {
         matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_server_side())
     }
 
+    /// The wait the header service asked before the next call (its
+    /// `Retry-After`), in seconds, where it refused a root's lookup and said
+    /// one ([`UnverifiableReason::retry_after_seconds`]). A host puts it as
+    /// `Retry-After` on its 503, and a wait of its own where this is `None`:
+    ///
+    /// ```rust,ignore
+    /// e if e.is_server_side() => {
+    ///     headers.push(("Retry-After".into(), e.retry_after_seconds().unwrap_or(5).to_string()));
+    ///     (503, body)
+    /// }
+    /// ```
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::Unverifiable { reason } => reason.retry_after_seconds(),
+            _ => None,
+        }
+    }
+
     /// `true` for [`Unverifiable`](Self::Unverifiable) with
     /// [`UnverifiableReason::NotJudged`]: this check did not judge a spend
     /// under the node's word (its cause in
@@ -444,8 +462,8 @@ impl PaymentVerifyError {
     }
 
     /// The JSON body of the 422 [`ERR_PAYMENT_MEMORY`] answer, for a memory
-    /// decline alone (`None` for every other error): `code`, `description`,
-    /// `resource`, `budget` (the budget in force at the door, bytes),
+    /// decline alone (`None` for every other error): `status`, `code`,
+    /// `description`, `resource`, `budget` (the budget in force at the door, bytes),
     /// `txid` (the unproven transaction whose script was running: the
     /// payment itself or one of its ancestors) and `input` (its input).
     ///
@@ -479,6 +497,7 @@ impl PaymentVerifyError {
             return None;
         };
         Some(serde_json::json!({
+            "status": "error",
             "code": ERR_PAYMENT_MEMORY,
             "description": reason.to_string(),
             "resource": resource,
@@ -497,8 +516,8 @@ impl PaymentVerifyError {
     }
 
     /// The JSON body of the 413 [`ERR_PAYMENT_SIZE`] answer, for a size
-    /// decline alone (`None` for every other error): `code`, `description`,
-    /// `budget` (the most the door reads of a payment, bytes) and `size`
+    /// decline alone (`None` for every other error): `status`, `code`,
+    /// `description`, `budget` (the most the door reads of a payment, bytes) and `size`
     /// (the payment's bytes where the door knows them, else absent).
     ///
     /// The description is the reason's text, one sentence: "Not judged: this
@@ -596,6 +615,7 @@ pub(crate) fn size_decline_json(reason: &UnverifiableReason) -> Option<serde_jso
         return None;
     };
     let mut body = serde_json::json!({
+        "status": "error",
         "code": ERR_PAYMENT_SIZE,
         "description": reason.to_string(),
         "budget": budget,
@@ -895,10 +915,32 @@ fn parse_header_response(body: &str, height: u32) -> std::result::Result<String,
 }
 
 /// What a header service answered: the status, and the body of an answer
-/// below 400 or why it could not be read.
+/// below 400 or why it could not be read, and the wait it asked in seconds.
 struct Answer {
     status: u16,
     body: std::result::Result<String, String>,
+    retry_after: Option<u64>,
+}
+
+impl Answer {
+    /// Why this answer is read as none: `text`, and the wait it asked.
+    fn refused(&self, text: String) -> ServiceError {
+        let refused = ServiceError::new(text);
+        match self.retry_after {
+            Some(seconds) => refused.with_retry_after_seconds(seconds),
+            None => refused,
+        }
+    }
+}
+
+/// A `Retry-After` in whole seconds. Its other form, a date, is read as no
+/// wait known.
+fn retry_after_of(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 /// Why a request has no answer: it could not be built, or not be sent.
@@ -977,12 +1019,18 @@ async fn send(
         }
     };
     let status = response.status_code();
+    let asked = response.headers().get("retry-after").ok().flatten();
+    let retry_after = asked.as_deref().and_then(retry_after_of);
     let body = if status >= 400 {
         Ok(String::new())
     } else {
         response.text().await.map_err(|e| e.to_string())
     };
-    Ok(Answer { status, body })
+    Ok(Answer {
+        status,
+        body,
+        retry_after,
+    })
 }
 
 /// The header lookup over `get`: the merkle root the header service reports
@@ -1002,10 +1050,8 @@ where
         Unsent::Fetch(e) => format!("fetch height {height}: {e}"),
     })?;
     if answer.status >= 400 {
-        return Err(format!(
-            "header service HTTP {} at height {}",
-            answer.status, height
-        ));
+        let text = format!("header service HTTP {} at height {height}", answer.status);
+        return Err(answer.refused(text).reason().to_string());
     }
     let body = answer.body.map_err(|e| format!("read response: {e}"))?;
     parse_header_response(&body, height)
@@ -1078,9 +1124,8 @@ where
         200 => {}
         404 | 405 => return Ok(None),
         status => {
-            return Err(format!(
-                "header service HTTP {status} for findHeaderHexForHeights"
-            ))
+            let text = format!("header service HTTP {status} for findHeaderHexForHeights");
+            return Err(answer.refused(text).reason().to_string());
         }
     }
     let body = answer.body.map_err(|e| format!("read response: {e}"))?;
@@ -1101,10 +1146,8 @@ where
         Unsent::Request(e) | Unsent::Fetch(e) => ServiceError::new(e),
     })?;
     if answer.status != 200 {
-        return Err(ServiceError::new(format!(
-            "header service HTTP {} for {route}",
-            answer.status
-        )));
+        let text = format!("header service HTTP {} for {route}", answer.status);
+        return Err(answer.refused(text));
     }
     let body = answer.body.map_err(ServiceError::new)?;
     let value: serde_json::Value =
@@ -2804,7 +2847,7 @@ mod tests {
     }
 
     /// A script this host declines memory for: 422 `ERR_PAYMENT_MEMORY`, the
-    /// body's six fields, a description with the way out and none of a bad
+    /// body's seven fields, a description with the way out and none of a bad
     /// transaction's words; never 5xx, never served.
     #[test]
     fn test_a_memory_decline_is_422_not_judged_with_its_body() {
@@ -2817,6 +2860,7 @@ mod tests {
             assert_eq!(
                 body,
                 serde_json::json!({
+                    "status": "error",
                     "code": "ERR_PAYMENT_MEMORY",
                     "description": description,
                     "resource": resource,
@@ -2958,6 +3002,7 @@ mod tests {
         assert_eq!(
             error.size_decline_body().unwrap(),
             serde_json::json!({
+                "status": "error",
                 "code": "ERR_PAYMENT_SIZE",
                 "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
@@ -2967,6 +3012,7 @@ mod tests {
         assert_eq!(
             size_decline(None).size_decline_body().unwrap(),
             serde_json::json!({
+                "status": "error",
                 "code": "ERR_PAYMENT_SIZE",
                 "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
@@ -3536,7 +3582,61 @@ mod host_header_service_tests {
         Ok(Answer {
             status,
             body: Ok(body.to_string()),
+            retry_after: None,
         })
+    }
+
+    /// A refusal that asks a wait, at each route a header service is asked:
+    /// the check's answer carries it, by a URL and by a binding.
+    #[tokio::test]
+    async fn the_wait_a_header_service_asks_reaches_the_checks_answer() {
+        let refusal = |retry_after| {
+            std::future::ready(Ok(Answer {
+                status: 429,
+                body: Ok(String::new()),
+                retry_after,
+            }))
+        };
+        for base in BASES {
+            for asked in [Some(30), None] {
+                let one = header_root_from(base, 7, |_| refusal(asked)).await;
+                let many = header_roots_from(base, &[7, 9], |_, _| refusal(asked)).await;
+                for said in [one.unwrap_err(), many.unwrap_err()] {
+                    let service = LookupFn(|_| {
+                        std::future::ready(Err::<Option<MerkleRoot>, _>(ServiceError::new(
+                            said.clone(),
+                        )))
+                    });
+                    let roots = [(7, "ab".to_string())];
+                    let outcome = bsv_middleware_core::check_roots(&roots, &service).await;
+                    let bsv_middleware_core::RootsOutcome::Unanswered { height, reason } = outcome
+                    else {
+                        panic!("{outcome:?}");
+                    };
+                    let error = accept_verdict(PaymentVerdict::Unverifiable {
+                        reason: UnverifiableReason::HeaderLookupFailed { height, reason },
+                    })
+                    .unwrap_err();
+                    assert_eq!(error.retry_after_seconds(), asked, "{error}");
+                    assert_eq!(error.response_class().0, 503);
+                }
+                let tip = chaintracks_from(base, "getChain", |_| refusal(asked)).await;
+                assert_eq!(tip.unwrap_err().retry_after_seconds(), asked);
+            }
+        }
+        assert_eq!(
+            PaymentVerifyError::NoHeaderService.retry_after_seconds(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_retry_after_is_read_in_whole_seconds() {
+        assert_eq!(retry_after_of("30"), Some(30));
+        assert_eq!(retry_after_of(" 0 "), Some(0));
+        for unread in ["", "-1", "1.5", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+            assert_eq!(retry_after_of(unread), None, "{unread}");
+        }
     }
 
     /// One table for both ways of sending: the same path and query, and the
@@ -3579,6 +3679,7 @@ mod host_header_service_tests {
                     Ok(Answer {
                         status: 200,
                         body: Err("cut".into()),
+                        retry_after: None,
                     }),
                     Err("read response: cut"),
                 ),
@@ -3670,6 +3771,7 @@ mod host_header_service_tests {
                     Ok(Answer {
                         status: 200,
                         body: Err("cut".into()),
+                        retry_after: None,
                     }),
                     Err("read response: cut"),
                 ),

@@ -19,7 +19,7 @@
 //! [`RefundError::CreateAction`] and the server's words, with nothing signed.
 
 use super::recover::{recover_with, RecoverStorage, Wanted};
-use super::{signer, RefundError, RefundInfo};
+use super::{signer, ChangeOutput, RefundError, RefundInfo, RefundSpend, RefundWithSpend};
 use crate::client::WorkerStorageClient;
 use bsv_middleware_core::refund::refund_locking_script;
 use bsv_sdk::primitives::{to_base64, PrivateKey};
@@ -451,6 +451,36 @@ pub async fn issue_refund_from_payment(
     originator: &str,
     storage_url: Option<&str>,
 ) -> Result<RefundInfo, PaymentRefundError> {
+    issue_refund_from_payment_with_spend(
+        server_key,
+        client_identity_key,
+        payment,
+        payment_satoshis,
+        satoshis,
+        description,
+        originator,
+        storage_url,
+    )
+    .await
+    .map(|issued| issued.refund)
+}
+
+/// [`issue_refund_from_payment`], its answer naming what the refund spent
+/// beside it ([`RefundWithSpend::spend`]): the fee, and the change that
+/// returned to the server's wallet, with the derivation that spends it
+/// ([`RefundSpend::change_outputs`]). The arguments, the rules and the
+/// errors are that call's.
+#[allow(clippy::too_many_arguments)]
+pub async fn issue_refund_from_payment_with_spend(
+    server_key: &str,
+    client_identity_key: &str,
+    payment: &PaymentOutpoint,
+    payment_satoshis: u64,
+    satoshis: u64,
+    description: &str,
+    originator: &str,
+    storage_url: Option<&str>,
+) -> Result<RefundWithSpend, PaymentRefundError> {
     check_request(payment, payment_satoshis, satoshis)?;
     // The refund's derivation is the rule's, not a nonce of this originator.
     let _ = originator;
@@ -475,15 +505,18 @@ pub async fn issue_refund_from_payment(
         satoshis,
         locking_script: &locking_script,
     };
-    let (txid, beef_bytes) = refund_with(&mut storage, &wallet, &refund, description).await?;
-    Ok(receipt(
-        refund_prefix,
-        refund_suffix,
-        server_identity,
-        satoshis,
-        txid,
-        &beef_bytes,
-    ))
+    let sent = refund_with(&mut storage, &wallet, &refund, description).await?;
+    Ok(RefundWithSpend {
+        refund: receipt(
+            refund_prefix,
+            refund_suffix,
+            server_identity,
+            satoshis,
+            sent.txid,
+            &sent.beef,
+        ),
+        spend: sent.spend,
+    })
 }
 
 /// The receipt of a refund handed to the server.
@@ -773,6 +806,9 @@ pub(super) trait RefundStorage {
 pub(super) struct Refusal {
     pub(super) text: String,
     pub(super) data: Option<Value>,
+    /// The action a reply names that is not the server's verified answer.
+    /// It is aborted, and nothing of it is signed.
+    pub(super) unverified: Option<String>,
 }
 
 /// The storage server, through a client with a session.
@@ -784,11 +820,12 @@ pub(super) struct Remote {
 impl RefundStorage for Remote {
     async fn create_action(&mut self, args: Value) -> Result<Value, Refusal> {
         self.client
-            .rpc_call_with_data("createAction", vec![self.auth.clone(), args])
+            .rpc_call_verified("createAction", vec![self.auth.clone(), args])
             .await
             .map_err(|f| Refusal {
                 text: f.error.to_string(),
                 data: f.data,
+                unverified: f.unverified_reference,
             })
     }
 
@@ -800,12 +837,12 @@ impl RefundStorage for Remote {
     async fn try_abort_action(&mut self, reference: &str) -> Result<(), String> {
         let answer: Value = self
             .client
-            .rpc_call(
+            .rpc_call_verified(
                 "abortAction",
                 vec![self.auth.clone(), json!({ "reference": reference })],
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|f| f.error.to_string())?;
         match answer.get("aborted").and_then(Value::as_bool) {
             Some(false) => Err("the server answered that it did not abort it".into()),
             _ => Ok(()),
@@ -814,9 +851,9 @@ impl RefundStorage for Remote {
 
     async fn process_action(&mut self, args: Value) -> Result<Value, String> {
         self.client
-            .process_action(self.auth.clone(), args)
+            .rpc_call_verified("processAction", vec![self.auth.clone(), args])
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|f| f.error.to_string())
     }
 
     /// Best effort, as `issue_refund`: the refund's output is the client's.
@@ -845,20 +882,24 @@ impl RecoverStorage for Remote {
     }
 }
 
-/// The refund's steps from `createAction` on: the signed refund's txid and
-/// its AtomicBEEF.
+/// The refund's steps from `createAction` on: the refund handed over.
 async fn refund_with<S: RefundStorage>(
     storage: &mut S,
     wallet: &ProtoWallet,
     refund: &Refund<'_>,
     description: &str,
-) -> Result<(String, Vec<u8>), PaymentRefundError> {
+) -> Result<super::Sent, PaymentRefundError> {
     let payment = refund.payment;
     let args = create_args(refund.locking_script, refund.satoshis, description, payment);
-    let template = storage
-        .create_action(args)
-        .await
-        .map_err(|refusal| classify_create_error(payment, &refusal))?;
+    let template = match storage.create_action(args).await {
+        Ok(template) => template,
+        Err(refusal) => {
+            if let Some(reference) = &refusal.unverified {
+                abort(storage, reference).await;
+            }
+            return Err(classify_create_error(payment, &refusal));
+        }
+    };
     let reference = template
         .get("reference")
         .and_then(|v| v.as_str())
@@ -906,7 +947,37 @@ async fn refund_with<S: RefundStorage>(
     }
 
     storage.relinquish_output(&format!("{}.0", txid)).await;
-    Ok((txid, beef_bytes))
+    Ok(super::Sent {
+        txid,
+        beef: beef_bytes,
+        spend: spend_of(&template),
+    })
+}
+
+/// What a refund of a template [`check_template`] passed spends beside the
+/// refund: [`payment_refund_fee`], and the server's change at output 1 when
+/// there is one.
+fn spend_of(template: &Value) -> RefundSpend {
+    let text = |value: &Value, name: &str| {
+        let member = value.get(name).and_then(Value::as_str);
+        member.unwrap_or("").to_string()
+    };
+    let change_outputs: Vec<ChangeOutput> = template
+        .pointer("/outputs/1")
+        .map(|change| ChangeOutput {
+            vout: 1,
+            satoshis: change.get("satoshis").and_then(Value::as_u64).unwrap_or(0),
+            derivation_prefix: text(template, "derivationPrefix"),
+            derivation_suffix: text(change, "derivationSuffix"),
+        })
+        .into_iter()
+        .collect();
+    RefundSpend {
+        fee: payment_refund_fee(),
+        charge: None,
+        change: change_outputs.iter().map(|c| c.satoshis).sum(),
+        change_outputs,
+    }
 }
 
 /// A storage client with a session, and the `auth` member of its calls.
@@ -1778,8 +1849,9 @@ mod tests {
         let r = refund(&client, &p, 1_000, satoshis, &script);
         let result = refund_with(server, &wallet, &r, "a refund")
             .await
-            .map(|(txid, beef)| {
-                receipt(prefix, suffix, identity(SERVER_KEY), satoshis, txid, &beef)
+            .map(|sent| {
+                let own = identity(SERVER_KEY);
+                receipt(prefix, suffix, own, satoshis, sent.txid, &sent.beef)
             });
         (result, script)
     }
@@ -1865,7 +1937,72 @@ mod tests {
         let script = refund_script();
         let payment = server.payment.clone();
         let r = refund(&client, &payment, payment_satoshis, satoshis, &script);
-        refund_with(server, &wallet, &r, "a refund").await
+        let sent = refund_with(server, &wallet, &r, "a refund").await?;
+        Ok((sent.txid, sent.beef))
+    }
+
+    /// A refund that returns change names it: its place, its amount, and the
+    /// derivation whose key it pays; a full refund has none.
+    #[tokio::test]
+    async fn the_answer_names_the_changes_derivation() {
+        let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
+        let client = identity(CLIENT_KEY);
+        for (satoshis, change) in [(977, 0), (600, 377)] {
+            let mut server = server_with_payment(1_000, Answer::Sending);
+            let p = server.payment.clone();
+            let (_, _, script) = payment_refund_key(&wallet, &client, &p).unwrap();
+            let r = refund(&client, &p, 1_000, satoshis, &script);
+            let Ok(sent) = refund_with(&mut server, &wallet, &r, "a refund").await else {
+                panic!("not handed over");
+            };
+            assert_eq!(sent.spend.fee, 23);
+            assert_eq!(sent.spend.charge, None);
+            assert_eq!(sent.spend.change, change);
+            let tx = Transaction::from_binary(&server.processed_raw.unwrap()).unwrap();
+            let named = &sent.spend.change_outputs;
+            assert_eq!(named.len(), usize::from(change > 0));
+            assert_eq!(tx.outputs().len(), 1 + named.len());
+            for output in named {
+                assert_eq!((output.vout, output.satoshis), (1, change));
+                assert_eq!(output.derivation_prefix, "c2VydmVy");
+                assert_eq!(output.derivation_suffix, "Y2hhbmdl");
+                let own = expected_locking_script(
+                    SERVER_KEY,
+                    &identity(SERVER_KEY),
+                    &output.derivation_prefix,
+                    &output.derivation_suffix,
+                )
+                .unwrap();
+                let paid = &tx.outputs()[output.vout as usize];
+                assert_eq!(hex::encode(paid.locking_script.to_binary()), own);
+                assert_eq!(paid.satoshis, Some(output.satoshis));
+            }
+        }
+    }
+
+    /// A building answer that is not the server's verified one is the
+    /// fault of the call: its action is aborted, and nothing is signed.
+    #[tokio::test]
+    async fn an_answer_that_does_not_verify_is_aborted_and_not_signed() {
+        let text = "Transport error: storage reply is not the server's verified answer: x";
+        for (named, calls) in [
+            (Some("ref"), vec!["createAction", "abortAction ref"]),
+            (None, vec!["createAction"]),
+        ] {
+            let mut server = server_with_payment(1_000, Answer::Sending);
+            server.refusal = Some(Refusal {
+                text: text.into(),
+                data: None,
+                unverified: named.map(str::to_string),
+            });
+            let err = run(&mut server, 1_000, 977).await.unwrap_err();
+            assert!(
+                matches!(&err, PaymentRefundError::Refund(RefundError::CreateAction(t)) if t == text),
+                "{err:?}"
+            );
+            assert_eq!(server.calls, calls);
+            assert!(server.processed.is_none());
+        }
     }
 
     /// The whole flow against the server's shape: the refund is handed over
@@ -3442,6 +3579,7 @@ mod tests {
     /// A refusal in words alone, as an older server answers.
     fn words(text: &str) -> Refusal {
         Refusal {
+            unverified: None,
             text: text.to_string(),
             data: None,
         }
@@ -3460,6 +3598,7 @@ mod tests {
             ("sourcePending", InputUnavailableReason::SourcePending),
         ] {
             let refusal = Refusal {
+                unverified: None,
                 text: "RPC error: JSON-RPC error -32602: words of another form".into(),
                 data: Some(json!({
                     "code": "ERR_INPUT_UNAVAILABLE",
@@ -3479,6 +3618,7 @@ mod tests {
 
         // Another output named in the data is not this payment's refusal.
         let other = Refusal {
+            unverified: None,
             text: "words".into(),
             data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE",
                               "outpoint": format!("{}.9", "cd".repeat(32)),
@@ -3491,6 +3631,7 @@ mod tests {
 
         // A reason this crate does not know is no reason.
         let new = Refusal {
+            unverified: None,
             text: "words".into(),
             data: Some(
                 json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint(),
@@ -3530,6 +3671,7 @@ mod tests {
         assert_eq!(err.input_unavailable_reason(), None);
 
         let no_reason = Refusal {
+            unverified: None,
             text: text.clone(),
             data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint()})),
         };
@@ -3539,6 +3681,7 @@ mod tests {
         );
 
         let odd = Refusal {
+            unverified: None,
             text: "words".into(),
             data: Some(
                 json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint(),
@@ -3556,6 +3699,7 @@ mod tests {
             p.outpoint()
         );
         let nested_no_reason = Refusal {
+            unverified: None,
             text: nested.clone(),
             data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint()})),
         };
@@ -3566,6 +3710,7 @@ mod tests {
         }
 
         let stated = Refusal {
+            unverified: None,
             text,
             data: Some(
                 json!({"code": "ERR_INPUT_UNAVAILABLE", "outpoint": p.outpoint(),
@@ -3613,6 +3758,7 @@ mod tests {
     async fn a_held_output_is_answered_with_its_reason() {
         let mut server = server_with_payment(1_000, Answer::Sending);
         server.refusal = Some(Refusal {
+            unverified: None,
             text: "RPC error: JSON-RPC error -32602: createAction: explicit input is unavailable"
                 .into(),
             data: Some(json!({"code": "ERR_INPUT_UNAVAILABLE",

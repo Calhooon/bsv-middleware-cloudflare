@@ -8,8 +8,8 @@ use bsv_middleware_core::conformance::payment::{
     self as kit, build, Built, Spend, Tx, ANY_ERA, PRICE,
 };
 use bsv_middleware_core::{
-    check_roots, verify_brc29_payment_verified, HeaderService, MerkleRoot, PaymentVerdict,
-    RootsOutcome, ServiceError, UnverifiableReason, VerifiedPayment,
+    check_roots, verify_brc29_payment_verified, HeaderService, LookupFn, MerkleRoot,
+    PaymentVerdict, RootsOutcome, ServiceError, UnverifiableReason, VerifiedPayment,
 };
 use std::cell::RefCell;
 
@@ -103,6 +103,29 @@ async fn the_reads_end_at_the_first_one_not_answered() {
         })
     );
     assert_eq!(service.asked.borrow().len(), 10, "reads asked");
+}
+
+/// The wait a header service asks with its refusal is the answer's, whether
+/// the lowest height is the one refused or one it holds no header at.
+#[tokio::test]
+async fn the_wait_the_service_asks_is_the_answers() {
+    let service = LookupFn(|height: u32| async move {
+        if height == FIRST {
+            return Ok(None);
+        }
+        Err(ServiceError::new("header service HTTP 429").with_retry_after_seconds(30))
+    });
+    let roots = |from: u32| vec![(from, "aa".to_string()), (from + 1, "bb".to_string())];
+    for from in [FIRST, FIRST + 1] {
+        let RootsOutcome::Unanswered { height, reason } = check_roots(&roots(from), &service).await
+        else {
+            panic!("no root is answered");
+        };
+        assert_eq!(height, from);
+        assert_eq!(reason.contains("HTTP 429"), from != FIRST, "{reason}");
+        let answer = UnverifiableReason::HeaderLookupFailed { height, reason };
+        assert_eq!(answer.retry_after_seconds(), Some(30));
+    }
 }
 
 #[tokio::test]

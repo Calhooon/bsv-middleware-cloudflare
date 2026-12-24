@@ -3,6 +3,15 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## 0.5.4 (adapter 0.8.5) (unreleased)
+
+The wait a header service asks reaches the payment check's answer. No public signature moves.
+
+- `ServiceError::with_retry_after_seconds` and `ServiceError::retry_after_seconds`, additive: the wait a header service
+  asked before the next call, in seconds, carried as the last words of the reason (` (retry after 30 s)`).
+- `UnverifiableReason::retry_after_seconds`, additive: that wait, for a `HeaderLookupFailed` whose service asked one.
+- `BodyRefusal::to_json()` carries `"status": "error"` beside its other members.
+
 ## 0.5.3 (adapter 0.8.4) (unreleased)
 
 The payment check asks the header service one question for a payment's heights. No public signature moves.

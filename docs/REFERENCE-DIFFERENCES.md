@@ -27,7 +27,8 @@ declares and its own dependency closure alone (`toBinaryAtomic`, `index.ts:114-1
 Beside the reference's members, some bodies carry the door's own: the 409 of a wallet result that is not newly accepted
 names the payment's `txid`, `derivationPrefix` and `derivationSuffix` and the payer's `senderIdentityKey`, what a payer
 or a host needs to settle that payment by hand, and the door logs one line with the same four. Every
-503 this door gives is meant to be retried and carries `retryable: true` and `Retry-After: 5` (the reference's 503 body
+503 this door gives is meant to be retried and carries `retryable: true` and `Retry-After` (5 seconds, or the wait a
+header service asked with its refusal; the reference's 503 body
 carries neither), signed where the door signs its answers: a fault of the store that records payments (retry the same
 payment), a challenge that cannot be made (send the request again). The 503 of a root the header service could not check
 and the 500 of a missing header service are the verifying doors' answers (below): the stock door's output check asks no

@@ -3,10 +3,10 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Adapter 0.8.5 (unreleased)
+## Core 0.5.4 and adapter 0.8.5 (unreleased)
 
 What the client signs of a refund a storage server builds, stated and held. No public signature moves: a host takes this
-release by its locks alone. The core stays at 0.5.3.
+release by its locks alone.
 
 - A refund from the server's own coins (`issue_refund`, `issue_refund_with_derivation`) is signed when every output of
   the action the storage server built is the refund asked, at its script and amount and there once, or change to a script
@@ -27,7 +27,24 @@ release by its locks alone. The core stays at 0.5.3.
   (`RefusedRule`) and `abort_error`.
 - `RefundInfo::beside_refund()`, additive: the fee and what the outputs after the refund hold (`BesideRefund`), read from
   the receipt's transaction.
-- `issue_refund_from_payment` is unchanged.
+- `RefundSpend::change_outputs`: each change output of a refund as a `ChangeOutput`, its `vout`, its satoshis and the
+  derivation prefix and suffix whose key spends it. `issue_refund_with_spend` and `issue_refund_from_payment_with_spend`,
+  additive, are `issue_refund` and `issue_refund_from_payment` answering a `RefundWithSpend`.
+- An input whose source transaction the `inputBeef` names by its id alone is refused by name (`RefusedRule::Input`) and
+  the action aborted: nothing was sent, and presenting the refund again is safe.
+- Every refund acts on the storage server's verified answers alone: the answers to `createAction`, `processAction` and
+  `abortAction` are read once their signature verifies. A `createAction` answer that does not verify is
+  `RefundError::CreateAction`, nothing signed and its action aborted; a `processAction` answer that does not is
+  `ProcessAction`, and the door recovers the refund.
+- Every error a door answers has one body: `"status": "error"`, `code` and its text. The bodies of `ERR_PAYMENT_MEMORY`,
+  `ERR_PAYMENT_SIZE`, `ERR_AUTH_BODY_TOO_LARGE`, `ERR_AUTH_BODIES_FULL` and `ERR_AUTH_BODY_TIMEOUT` gain the `status`
+  member; their other members do not move.
+- `PaymentVerifyError::retry_after_seconds()`, additive: the wait a header service asked with its refusal (its
+  `Retry-After`, in whole seconds). The door's 503 `ERR_HEADER_SERVICE_UNAVAILABLE` carries it as `Retry-After`, and 5
+  where none was asked.
+- The README states how long a refund the server answered `failed` stands, and what ends it: from the server's own coins,
+  the server listing it as taken; from the payment, a second issue, which spends the same output.
+- The rules of `issue_refund_from_payment` (the output it spends, its fee, the template it signs) are unchanged.
 - The payment example (`examples/basic_server.rs`) reads the wallet storage server's URL from the host's `STORAGE_URL`:
   the server is the host's own choice.
 
