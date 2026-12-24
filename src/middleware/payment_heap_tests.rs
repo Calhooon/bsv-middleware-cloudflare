@@ -10,8 +10,10 @@
 //! handed to the fetch. The bound is a fixed floor plus a multiple of the
 //! header's size: 1.25 MiB plus 4 bytes per header byte, on headers of
 //! 1 KiB to 128 KiB and on the 22 vectors. A control wallet step that holds
-//! the request as a `serde_json::Value` must exceed the bound at 8 KiB and
-//! above, so the measurement is known to register the request's size.
+//! the request as a `serde_json::Value` must cost, at 8 KiB and above, at
+//! least `CONTROL_PER_HEADER_BYTE` heap bytes per header byte more than the
+//! paid path measured in the same run, so the measurement is known to
+//! register the request's size whatever the library's fixed heap is.
 
 use super::*;
 use crate::client::wire::RpcPayload;
@@ -113,6 +115,17 @@ const PER_HEADER_BYTE: usize = 4;
 fn bound(header_len: usize) -> usize {
     FLOOR + PER_HEADER_BYTE * header_len
 }
+
+/// What the control costs over the paid path of the same run, at least, in
+/// heap bytes per header byte: half, rounded down, of the smallest
+/// `(control - peak) / len` measured at the headers of 8 KiB and more. That
+/// was 58.15 (at 16,382 B; the largest 59.57) on bsv-rs 0.9.13 as released,
+/// on its line at e059c7af and at the head of Calhooon/bsv-rs#1739 alike,
+/// and 117.59 under serde_json's `preserve_order`. The paid step put in the
+/// control's place reads 1.00, not 0: the control is handed a clone of the
+/// header, exact in its capacity, the paid path the header itself, whose
+/// capacity is about twice its length.
+const CONTROL_PER_HEADER_BYTE: usize = 29;
 
 // ── payments ────────────────────────────────────────────────────────────
 
@@ -336,15 +349,27 @@ fn the_paid_path_to_the_wallet_call_is_a_floor_plus_a_multiple_of_the_header() {
         if len > len0 {
             worst = worst.max((peak as f64 - peak0 as f64) / (len - len0) as f64);
         }
-        eprintln!("header {len:>6} B: peak {peak:>8} B");
+        eprintln!("header {len:>6} B: peak {peak:>8} B, control {replica:>8} B");
         assert!(
             peak <= bound(len),
             "header {len} B: peak {peak} B over {FLOOR} + {PER_HEADER_BYTE} x {len}"
         );
         if len >= 8 << 10 {
+            // The control is held against the paid path of this run, not
+            // against the bound. Against the bound it proved that the bound
+            // catches the wasteful path from 8 KiB, and only while the
+            // library's fixed heap stood where `FLOOR` was fitted: under a
+            // library that holds less (Calhooon/bsv-rs#1739, about 590 KB
+            // less at this path's peak) the control at 12,342 B lands below
+            // the bound. Against the paid path it proves that the wasteful
+            // path costs at least `CONTROL_PER_HEADER_BYTE` bytes a header
+            // byte more, on any library floor. It does not prove the bound
+            // tight: `FLOOR` is fitted to the older library, and is looser
+            // than it was once the library holds less.
             assert!(
-                replica > bound(len),
-                "header {len} B: the control must exceed the bound"
+                replica >= peak + CONTROL_PER_HEADER_BYTE * len,
+                "header {len} B: the control ({replica} B) must cost \
+                 {CONTROL_PER_HEADER_BYTE} B a header byte over the paid path ({peak} B)"
             );
         }
     }

@@ -400,12 +400,60 @@ async fn vectors_keep_their_words_with_default_and_fleet_budget() {
     }
 }
 
+// The work figures below are the LIBRARY's (bsv-rs's accounting of a
+// script's work), not this crate's: a test pins them so a change of that
+// accounting is read here, not missed. bsv-rs 0.9.15 (Calhooon/bsv-rs#1793)
+// also charges the scriptCode a signature check builds, which moves both
+// figures. This crate's requirement admits both lines, so each figure is
+// pinned per line. The earlier line's figures are removed when this
+// repository's bsv-rs requirement moves to 0.9.15 or later.
+
+/// The honest one-input P2PKH payment's smallest work limit on bsv-rs up to
+/// 0.9.14 (the scriptCode a signature check builds is not charged).
+const HONEST_SMALLEST_LIMIT_TO_0_9_14: u64 = 490;
+/// The same payment's smallest work limit from bsv-rs 0.9.15: the 25-byte
+/// P2PKH scriptCode its one signature check builds is charged too.
+const HONEST_SMALLEST_LIMIT_FROM_0_9_15: u64 = 515;
+/// The hostile body's decline text on bsv-rs up to 0.9.14: the four
+/// opcodes before its opening signature check (measured, the same in each run).
+const HOSTILE_WORK_DONE_TO_0_9_14: &str = "work_done: 4 }";
+/// The hostile body's decline text from bsv-rs 0.9.15: the same four plus
+/// the 360,002-byte scriptCode its opening signature check builds (measured,
+/// the same in each run).
+const HOSTILE_WORK_DONE_FROM_0_9_15: &str = "work_done: 360006 }";
+
+/// Whether the bsv-rs this test is built against is 0.9.15 or later, read
+/// from the library itself: its ProtoWallet's BRC-100 version,
+/// `bsv-rs-<its CARGO_PKG_VERSION>`.
+async fn charges_script_code() -> bool {
+    use bsv_sdk::wallet::{ProtoWallet, WalletInterface};
+    let version = ProtoWallet::new(None)
+        .get_version(None)
+        .await
+        .unwrap()
+        .version;
+    let numbers: Vec<u64> = version
+        .strip_prefix("bsv-rs-")
+        .unwrap_or_else(|| panic!("not a bsv-rs version: {version}"))
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|n| n.parse().unwrap_or_else(|_| panic!("{version}")))
+        .collect();
+    assert_eq!(numbers.len(), 3, "{version}");
+    (numbers[0], numbers[1], numbers[2]) >= (0, 9, 15)
+}
+
 #[tokio::test]
-async fn honest_p2pkh_verifies_at_490_and_declines_at_489() {
+async fn honest_p2pkh_verifies_at_its_smallest_limit_and_declines_one_under() {
+    let n = if charges_script_code().await {
+        HONEST_SMALLEST_LIMIT_FROM_0_9_15
+    } else {
+        HONEST_SMALLEST_LIMIT_TO_0_9_14
+    };
     let p = honest(1, 1);
-    assert_eq!(smallest_limit(&p).await, 490);
-    assert!(verifies(&p, Some(490)).await);
-    let refused = run(&p, Some(489)).await.unwrap().unwrap_err();
+    assert_eq!(smallest_limit(&p).await, n);
+    assert!(verifies(&p, Some(n)).await);
+    let refused = run(&p, Some(n - 1)).await.unwrap().unwrap_err();
     assert!(!refused.is_server_side_unverifiable());
     assert!(refused.to_string().contains("work resource bound"));
     // The work bound is the host's: not judged, never the payer's refusal.
@@ -453,6 +501,11 @@ async fn hostile_body_declines_at_one_million() {
         .unwrap()
         .unwrap_err()
         .is_size_decline());
+    let work_done = if charges_script_code().await {
+        HOSTILE_WORK_DONE_FROM_0_9_15
+    } else {
+        HOSTILE_WORK_DONE_TO_0_9_14
+    };
     let figure = Some(2 * 1024 * 1024);
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
@@ -465,8 +518,15 @@ async fn hostile_body_declines_at_one_million() {
         assert!(!word.is_server_side_unverifiable());
         let reason = word.to_string();
         assert!(
-            reason.contains("work resource bound") && reason.contains("work_done: 4"),
+            reason.contains("work resource bound")
+                && reason.contains("budget: 1000000, ")
+                && reason.contains(work_done),
             "{reason}"
+        );
+        // Under the budget named the decline is the host's work decline.
+        assert!(
+            matches!(&word, PaymentVerdict::Unverifiable { reason } if reason.is_work_decline()),
+            "{word:?}"
         );
     }
     println!(
