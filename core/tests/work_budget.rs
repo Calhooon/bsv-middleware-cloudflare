@@ -59,4 +59,7 @@ fn work_budget_fixtures_read_the_same_subject() {
 #[path = "support/subject_read.rs"]
 mod subject_read;
 
+#[path = "support/vectors.rs"]
+mod vectors;
+
 include!("support/work_budget.rs");

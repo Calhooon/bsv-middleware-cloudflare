@@ -10,7 +10,8 @@
 //!
 //! - [`UrlHeaderService`]: the core's [`HeaderService`] over a
 //!   ChainTracks-compatible base URL fetched with Workers `fetch`, behind the
-//!   0.3.6 configuration gate (below);
+//!   0.3.6 configuration gate (below), and [`HostHeaderService`], the same
+//!   requests through a service binding where the host declares one;
 //! - [`PaymentVerifyError`], the 0.3 error type, and [`accept_verdict`], the
 //!   one visible match that maps the core's words onto it;
 //! - the 0.3 functions, name for name and signature for signature, and
@@ -24,12 +25,15 @@
 //! BEEF or transaction as bytes, never the length of the header's value or
 //! the multipart part that carried them) unless the host names another figure, and
 //! refuses a longer one before it parses or verifies any of it (below). A
-//! payment within the figure is read ONCE through the streaming reader of
-//! bsv-rs 0.5 (0.5.0 at least) (`transaction::verify_stream`), the scripts
-//! run: every unproven transaction's inputs are executed against the parent
-//! outputs the BEEF carries, and an Atomic subject is held to its rule. A
-//! refusal of the bytes names the offset and the reader's kind. This crate
-//! carries no count bound.
+//! payment within the figure is read through the streaming reader of bsv-rs
+//! (`transaction::verify_stream`) twice, for its structure alone and then
+//! with the scripts run: every unproven transaction's inputs are executed
+//! against the parent outputs the BEEF carries, and an Atomic subject is held
+//! to its rule; between the two it is read whole once more by the library's
+//! in-memory reader under the proportional parse budget (at most 96 times its
+//! bytes), and every proof's root is asked of the header service before any
+//! script runs. A refusal of the bytes names the offset and
+//! the reader's kind. This crate carries no count bound.
 //!
 //! ## What the words map to (0.5.0)
 //!
@@ -37,17 +41,22 @@
 //! |---|---|---|
 //! | `Verified { satoshis }` | `Ok(satoshis)` | serve |
 //! | `NoHeaderService` | `Err(NoHeaderService)` | 500 `ERR_SERVER_MISCONFIGURED`: a misconfiguration, fix the deployment |
-//! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
+//! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`, `MiningContextUnavailable`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_work_decline()` (`WorkNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 [`ERR_PAYMENT_WORK`]: NOT JUDGED at this host's work bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
-//! | `Unverifiable { reason }`, `SubjectNotLast` (no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
-//! | `Unverifiable { reason }`, `SubjectNotDetermined` (no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
-//! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
+//! | `Unverifiable { reason }`, `reason.is_not_judged()` (`NotJudged`: a spend this check did not settle under the node's word, or whose parent the payment gives by its id alone; the cause in `reason.node_answer()`) | `Err(Unverifiable { reason })` | 422 [`ERR_NOT_JUDGED`]: no verdict on the payment; not judged here means ask the wallet's door (`internalizeAction` judges it whole) |
+//! | `Unverifiable { reason }`, `SubjectNotLast` (not answered by a door of this crate since 0.8.3, `NotAtomic` coming first; no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
+//! | `Unverifiable { reason }`, `SubjectNotDetermined` (likewise; no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
+//! | `Unverifiable { reason }`, `SpendRefused` (a spend judged and refused) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept, by the code of `reason.node_answer()`: `ERR_SPEND_REFUSED` of the payment itself or of one it rests on, a new payment may be asked for and the refused one's record is kept; `ERR_NOT_FINAL`, present the same payment again once it is final; `ERR_IMMATURE_COINBASE`, the same payment once the coinbase is mature |
+//! | `Unverifiable { reason }`, the payer's bytes (`NotAtomic`, `InvalidBeef`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: present the same payment again once it is whole, in the form the reason names |
 //! | `Underpaid { paid, required }` | `Err(Underpaid { satoshis: paid, required })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
 //! | `WrongScript { expected, actual }` | `Err(WrongScript { expected, actual })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
 //! | `RootMismatch { height, root }` | `Err(RootMismatch { height, root })` | 400 `ERR_PAYMENT_INVALID`: a fraud signal |
 //! | `PaymentFault::KeyDerivation` (the SERVER's key) | `Err(KeyDerivation)` | 500: the host's own fault |
+//!
+//! "The node's word" in this table and in this crate is what bsv-rs's verifier
+//! answers under the node's standard rules; no node is asked.
 //!
 //! [`PaymentVerifyError::is_server_side`] is the one predicate a host needs
 //! for the 503 row: `true` for `Unverifiable` with a server-side reason and
@@ -99,10 +108,10 @@
 //! > (the payment itself or one of its ancestors). This host's memory bound
 //! > is {budget} bytes per stack: a bound of this host, not a rule of the
 //! > chain, and no verdict on the payment. Present this payment again once
-//! > transaction {txid} has its proof, or pay with other coins.
+//! > transaction {txid} has its proof; do not pay a second time for it.
 //!
-//! The two ways out, the free one first: present the same payment again once
-//! that transaction has its proof, or pay with other coins. It is never a 5xx
+//! The way out: present the same payment again once that transaction has its
+//! proof. It is never a 5xx
 //! and never served. Each door logs one line per such
 //! decline (`payment.not_judged code=ERR_PAYMENT_MEMORY resource=... txid=...
 //! input=... payer=<the sender's public identity key>`), for a host to count
@@ -130,9 +139,9 @@
 //!
 //! > Not judged: this payment is {size} bytes, and this host reads at most
 //! > {budget} bytes of a payment: a bound of this host, not a rule of the
-//! > chain, and no verdict on the payment. Pay with other coins. If this
-//! > payment's size is unconfirmed ancestry, it will be smaller after the
-//! > next block.
+//! > chain, and no verdict on the payment. Present this payment
+//! > again after the next block: if its size is unconfirmed ancestry, it will
+//! > be smaller. Do not pay a second time for it.
 //!
 //! (With the size not known: "this payment is more than {budget} bytes, the
 //! most this host reads of a payment".) A Worker's isolate is
@@ -185,6 +194,14 @@
 //! | the header at that height carries a different root | `Err(RootMismatch)` (fail-closed) |
 //! | the header carries the proof's root | `Ok(satoshis)` |
 //!
+//! **Mainnet unless told.** Every function here that takes a `header_url`
+//! builds a [`UrlHeaderService`] on mainnet's parameters, and the lookup
+//! closure's door judges under mainnet's activation heights with no tip: a
+//! host on another chain passes `UrlHeaderService::resolve(..)?.with_chain_params(..)`,
+//! or its own [`HeaderService`] naming its chain, to
+//! [`verify_brc29_payment_verdict`],
+//! [`verify_brc29_payment_source_with_header_service`] or the core's doors.
+//!
 //! The configuration gate (`resolve_header_service`) is a pure function,
 //! pinned by table tests; the per-root decision is the core's
 //! (`bsv_middleware_core::spv::decide_root`), pinned there.
@@ -235,6 +252,14 @@ pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
 /// (`WorkNotJudged`): not judged, 422, the host's own answer.
 pub const ERR_PAYMENT_WORK: &str = "ERR_PAYMENT_WORK";
 
+/// The code of a spend this check did not judge under the node's word
+/// ([`UnverifiableReason::NotJudged`], the wallet server's `ERR_NOT_JUDGED`
+/// with its cause, [`UnverifiableReason::node_answer`]): no verdict on the
+/// payment, 422. Not judged here means ask the wallet's door: a host hands
+/// the payment to the storage server's `internalizeAction`, which judges it
+/// whole, and does not refuse its buyer on this answer.
+pub const ERR_NOT_JUDGED: &str = "ERR_NOT_JUDGED";
+
 /// The most every verifying function of this adapter reads of a payment
 /// unless the host names another figure: 614,400 bytes (600 KiB) of the
 /// payment itself, measured on the decoded transaction (the BEEF or
@@ -253,15 +278,18 @@ pub use bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT;
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::size_decline_body`]).
 pub const ERR_PAYMENT_SIZE: &str = "ERR_PAYMENT_SIZE";
 
-/// The code of the door's own answer to a payment BEEF with no Atomic prefix
+/// The code of [`UnverifiableReason::SubjectNotLast`], which no door of this
+/// crate answers since 0.8.3 (a BEEF with no Atomic prefix is
+/// [`UnverifiableReason::NotAtomic`], `ERR_PAYMENT_INVALID`): a payment BEEF
 /// whose transaction written last is spent by an unproven entry of the same BEEF
 /// (HTTP 400, [`UnverifiableReason::SubjectNotLast`]): the door judges the
 /// transaction written last, and the payment is one no unproven entry spends
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::subject_not_last_body`]).
 pub const ERR_SUBJECT_NOT_LAST: &str = "ERR_SUBJECT_NOT_LAST";
 
-/// The code of the door's own answer to a payment BEEF with no Atomic prefix
-/// for which the reader cannot tell whether another entry spends the
+/// The code of [`UnverifiableReason::SubjectNotDetermined`], which no door of
+/// this crate answers since 0.8.3 (likewise): a payment BEEF with no Atomic
+/// prefix for which the reader cannot tell whether another entry spends the
 /// transaction written last (HTTP 400,
 /// [`UnverifiableReason::SubjectNotDetermined`]): never accepted; the payer
 /// writes each transaction once with the payment last, or names the payment
@@ -303,8 +331,11 @@ pub const DEFAULT_CHAINTRACKS_URL: &str = "https://chaintracks.invalid";
 /// `is_server_side()` 503, `Unverifiable` with `is_size_decline()` 413
 /// [`ERR_PAYMENT_SIZE`] (not judged: longer than this host reads),
 /// `Unverifiable` with `is_memory_decline()` 422
-/// [`ERR_PAYMENT_MEMORY`] (not judged at this host's memory bound), everything
-/// else 400 (the payer's, quote kept).
+/// [`ERR_PAYMENT_MEMORY`] (not judged at this host's memory bound),
+/// `Unverifiable` with `is_work_decline()` 422 [`ERR_PAYMENT_WORK`] (not
+/// judged at this host's work bound), `Unverifiable` with `is_not_judged()`
+/// 422 [`ERR_NOT_JUDGED`] (ask the wallet's door), everything else 400 (the
+/// payer's, quote kept).
 #[derive(Debug)]
 pub enum PaymentVerifyError {
     /// The output's locking script does not pay the server's derived key.
@@ -334,9 +365,12 @@ pub enum PaymentVerifyError {
     /// service could not answer at `HeaderLookupFailed.height`): fail-closed
     /// since 0.4.0, 503-class (`ERR_HEADER_SERVICE_UNAVAILABLE`), the quote
     /// kept, the client retries the same payment once the service answers.
-    /// Payer-side (invalid BEEF bytes, a spend the interpreter refused, no
+    /// Payer-side (no Atomic prefix, invalid BEEF bytes, a spend refused, no
     /// proof, no such output, no transaction, a sender key that does not
-    /// derive): 400-class, the quote kept, the client sends another payment.
+    /// derive): 400-class, the quote kept. A payment not final yet, or over a
+    /// coinbase not matured, is presented again, the same payment, once it
+    /// is; only a spend refused of the payment itself or of one it rests on
+    /// ends it ([`UnverifiableReason::node_answer`]).
     /// Not judged ([`UnverifiableReason::MemoryNotJudged`], a script this
     /// host declined memory for, [`is_memory_decline`](Self::is_memory_decline)):
     /// 422 [`ERR_PAYMENT_MEMORY`], no verdict on the payment. Not judged
@@ -366,6 +400,7 @@ impl PaymentVerifyError {
             }
             Self::Unverifiable { reason } if reason.is_work_decline() => (422, ERR_PAYMENT_WORK),
             Self::Unverifiable { reason } if reason.is_size_decline() => (413, ERR_PAYMENT_SIZE),
+            Self::Unverifiable { reason } if reason.is_not_judged() => (422, ERR_NOT_JUDGED),
             Self::Unverifiable {
                 reason: UnverifiableReason::SubjectNotLast { .. },
             } => (400, ERR_SUBJECT_NOT_LAST),
@@ -390,6 +425,15 @@ impl PaymentVerifyError {
     }
 
     /// `true` for [`Unverifiable`](Self::Unverifiable) with
+    /// [`UnverifiableReason::NotJudged`]: this check did not judge a spend
+    /// under the node's word (its cause in
+    /// [`UnverifiableReason::node_answer`]). Answered 422 [`ERR_NOT_JUDGED`];
+    /// not judged here means ask the wallet's door.
+    pub fn is_not_judged(&self) -> bool {
+        matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_not_judged())
+    }
+
+    /// `true` for [`Unverifiable`](Self::Unverifiable) with
     /// [`UnverifiableReason::MemoryNotJudged`]: this host declined memory for
     /// a script, which was not judged. Answered 422 [`ERR_PAYMENT_MEMORY`]
     /// with [`memory_decline_body`](Self::memory_decline_body).
@@ -409,9 +453,8 @@ impl PaymentVerifyError {
     /// itself or one of its ancestors). This host's memory bound is {budget}
     /// bytes per stack: a bound of this host, not a rule of the chain, and no
     /// verdict on the payment. Present this payment again once transaction
-    /// {txid} has its proof, or pay with other coins." (With the input not
-    /// known, "for a script of transaction {txid}".) The ways out, the free
-    /// one first: the same payment once `txid` has its proof, or other coins.
+    /// {txid} has its proof; do not pay a second time for it." (With the input
+    /// not known, "for a script of transaction {txid}".)
     ///
     /// A host that maps [`PaymentVerifyError`] to a response itself answers
     /// this body only once it has an arm for it before its catch-all:
@@ -459,8 +502,9 @@ impl PaymentVerifyError {
     /// The description is the reason's text, one sentence: "Not judged: this
     /// payment is {size} bytes, and this host reads at most {budget} bytes of
     /// a payment: a bound of this host, not a rule of the chain, and no
-    /// verdict on the payment. Pay with other coins. If this payment's size
-    /// is unconfirmed ancestry, it will be smaller after the next block."
+    /// verdict on the payment. Present this payment again after the next
+    /// block: if its size is unconfirmed ancestry, it will be smaller. Do not
+    /// pay a second time for it."
     /// (With the size not known: "this payment is more than {budget} bytes,
     /// the most this host reads of a payment".)
     ///
@@ -475,6 +519,33 @@ impl PaymentVerifyError {
             return None;
         };
         size_decline_json(reason)
+    }
+
+    /// The JSON body of an answer that carries the wallet server's wire
+    /// ([`UnverifiableReason::node_answer`]; `None` for every other error):
+    /// `status`, `code` (this answer's code, [`response_class`](Self::response_class)),
+    /// `description` (the reason's text) and `data`, the storage server's
+    /// `data` member for member: `code` (`ERR_SPEND_REFUSED`,
+    /// `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE` or `ERR_NOT_JUDGED`),
+    /// `cause` (NOT JUDGED alone), `txid`, `input`, and `lockTime` or
+    /// `coinbaseHeight` where they apply. A host that builds its own body
+    /// answers this one with the status [`response_class`](Self::response_class)
+    /// names:
+    ///
+    /// ```rust,ignore
+    /// e if e.node_answer_body().is_some() => (e.response_class().0, e.node_answer_body().unwrap()),
+    /// ```
+    pub fn node_answer_body(&self) -> Option<serde_json::Value> {
+        let PaymentVerifyError::Unverifiable { reason } = self else {
+            return None;
+        };
+        let answer = reason.node_answer()?;
+        Some(serde_json::json!({
+            "status": "error",
+            "code": self.response_class().1,
+            "description": reason.to_string(),
+            "data": answer.data(),
+        }))
     }
 
     /// The JSON body of the 400 [`ERR_SUBJECT_NOT_LAST`] answer, for
@@ -821,31 +892,116 @@ fn parse_header_response(body: &str, height: u32) -> std::result::Result<String,
         .ok_or_else(|| "response missing merkleRoot".to_string())
 }
 
-/// The network half of the header lookup: the merkle root the header service
-/// reports for the block at `height`, or why it could not answer.
-async fn fetch_header_root(base_url: &str, height: u32) -> std::result::Result<String, String> {
-    let base = base_url.trim_end_matches('/');
-    let url = format!("{}/findHeaderHexForHeight?height={}", base, height);
-    let mut init = worker::RequestInit::new();
-    init.with_method(worker::Method::Get);
-    let request =
-        worker::Request::new_with_init(&url, &init).map_err(|e| format!("request build: {}", e))?;
-    let mut response = worker::Fetch::Request(request)
-        .send()
-        .await
-        .map_err(|e| format!("fetch height {}: {}", height, e))?;
+/// What a header service answered: the status, and the body of an answer
+/// below 400 or why it could not be read.
+struct Answer {
+    status: u16,
+    body: std::result::Result<String, String>,
+}
+
+/// Why a request has no answer: it could not be built, or not be sent.
+enum Unsent {
+    Request(String),
+    Fetch(String),
+}
+
+/// The base every request through a service binding is written on. A request
+/// needs a host name and a binding does not route by it: `.invalid` never
+/// resolves (RFC 2606), so this one names no service.
+const BOUND_SERVICE_BASE: &str = "https://header-service.invalid";
+
+/// A binding's answer as this crate reads one: worker gives an
+/// `http::Response` where a host turns on its `http` feature.
+fn response_of<T>(answer: T) -> std::result::Result<worker::Response, Unsent>
+where
+    T: TryInto<worker::Response>,
+    T::Error: std::fmt::Display,
+{
+    answer.try_into().map_err(|e| Unsent::Fetch(e.to_string()))
+}
+
+/// `GET url`, through `service` where there is one and by Workers `fetch`
+/// otherwise: the one place the two ways of reaching a header service differ.
+async fn get(
+    service: Option<&worker::Fetcher>,
+    url: String,
+) -> std::result::Result<Answer, Unsent> {
+    let request = worker::Request::new(&url, worker::Method::Get)
+        .map_err(|e| Unsent::Request(e.to_string()))?;
+    let mut response = match service {
+        None => worker::Fetch::Request(request)
+            .send()
+            .await
+            .map_err(|e| Unsent::Fetch(e.to_string()))?,
+        Some(service) => {
+            let answer = service
+                .fetch_request(request)
+                .await
+                .map_err(|e| Unsent::Fetch(e.to_string()))?;
+            response_of(answer)?
+        }
+    };
     let status = response.status_code();
-    if status >= 400 {
+    let body = if status >= 400 {
+        Ok(String::new())
+    } else {
+        response.text().await.map_err(|e| e.to_string())
+    };
+    Ok(Answer { status, body })
+}
+
+/// The header lookup over `get`: the merkle root the header service reports
+/// for the block at `height`, or why it could not answer.
+async fn header_root_from<F, Fut>(
+    base: &str,
+    height: u32,
+    get: F,
+) -> std::result::Result<String, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = std::result::Result<Answer, Unsent>>,
+{
+    let url = format!("{base}/findHeaderHexForHeight?height={height}");
+    let answer = get(url).await.map_err(|e| match e {
+        Unsent::Request(e) => format!("request build: {e}"),
+        Unsent::Fetch(e) => format!("fetch height {height}: {e}"),
+    })?;
+    if answer.status >= 400 {
         return Err(format!(
             "header service HTTP {} at height {}",
-            status, height
+            answer.status, height
         ));
     }
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("read response: {}", e))?;
+    let body = answer.body.map_err(|e| format!("read response: {e}"))?;
     parse_header_response(&body, height)
+}
+
+/// The value a header service answers at `route`, over `get`.
+async fn chaintracks_from<F, Fut>(
+    base: &str,
+    route: &str,
+    get: F,
+) -> Result<serde_json::Value, ServiceError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = std::result::Result<Answer, Unsent>>,
+{
+    let answer = get(format!("{base}/{route}")).await.map_err(|e| match e {
+        Unsent::Request(e) | Unsent::Fetch(e) => ServiceError::new(e),
+    })?;
+    if answer.status != 200 {
+        return Err(ServiceError::new(format!(
+            "header service HTTP {} for {route}",
+            answer.status
+        )));
+    }
+    let body = answer.body.map_err(ServiceError::new)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| ServiceError::new(e.to_string()))?;
+    if value["status"] != "success" {
+        return Err(ServiceError::new("header service did not answer success"));
+    }
+    Ok(value["value"].clone())
 }
 
 #[derive(Deserialize)]
@@ -855,30 +1011,6 @@ struct MiningHeader {
     time: u32,
     hash: String,
     previous_hash: String,
-}
-
-async fn fetch_chaintracks(base: &str, route: &str) -> Result<serde_json::Value, ServiceError> {
-    let url = format!("{base}/{route}");
-    let request = worker::Request::new(&url, worker::Method::Get)
-        .map_err(|e| ServiceError::new(e.to_string()))?;
-    let mut response = worker::Fetch::Request(request)
-        .send()
-        .await
-        .map_err(|e| ServiceError::new(e.to_string()))?;
-    if response.status_code() != 200 {
-        return Err(ServiceError::new(format!(
-            "header service HTTP {} for {route}",
-            response.status_code()
-        )));
-    }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| ServiceError::new(e.to_string()))?;
-    if value["status"] != "success" {
-        return Err(ServiceError::new("header service did not answer success"));
-    }
-    Ok(value["value"].clone())
 }
 
 // SV node chainparams.cpp: main/test CSVHeight and GENESIS_ACTIVATION constants.
@@ -897,10 +1029,15 @@ fn mining_header(value: serde_json::Value) -> Result<MiningHeader, ServiceError>
     serde_json::from_value(value).map_err(|e| ServiceError::new(format!("mining header: {e}")))
 }
 
-async fn fetch_mining_tip(
-    base: &str,
-) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
-    mining_tip_from(|route| async move { fetch_chaintracks(base, &route).await }).await
+/// The tip's height alone: one request, the tip's header.
+async fn tip_height_from<F, Fut>(fetch: F) -> Result<Option<u32>, ServiceError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, ServiceError>>,
+{
+    Ok(Some(
+        mining_header(fetch("findChainTipHeaderHex".into()).await?)?.height,
+    ))
 }
 
 async fn mining_tip_from<F, Fut>(
@@ -953,6 +1090,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlHeaderService {
     base_url: String,
+    chain: bsv_middleware_core::ChainParams,
 }
 
 impl UrlHeaderService {
@@ -964,28 +1102,165 @@ impl UrlHeaderService {
         let base = resolve_header_service(header_url)?;
         Ok(Self {
             base_url: base.to_string(),
+            chain: bsv_middleware_core::ChainParams::mainnet(),
         })
+    }
+
+    /// This service on another chain than mainnet: the parameters the
+    /// payment check judges a payment's scripts under
+    /// ([`HeaderService::chain_params`]).
+    #[must_use]
+    pub fn with_chain_params(mut self, chain: bsv_middleware_core::ChainParams) -> Self {
+        self.chain = chain;
+        self
     }
 
     /// The base URL SPV queries: trimmed, without trailing slashes.
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
+
+    async fn mining_tip_through(
+        &self,
+        service: Option<&worker::Fetcher>,
+    ) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
+        mining_tip_from(|route| async move {
+            chaintracks_from(&self.base_url, &route, |url| get(service, url)).await
+        })
+        .await
+    }
+
+    async fn tip_height_through(
+        &self,
+        service: Option<&worker::Fetcher>,
+    ) -> Result<Option<u32>, ServiceError> {
+        tip_height_from(|route| async move {
+            chaintracks_from(&self.base_url, &route, |url| get(service, url)).await
+        })
+        .await
+    }
+
+    async fn merkle_root_through(
+        &self,
+        service: Option<&worker::Fetcher>,
+        height: u32,
+    ) -> Result<Option<MerkleRoot>, ServiceError> {
+        header_root_from(&self.base_url, height, |url| get(service, url))
+            .await
+            .map(|root| Some(MerkleRoot::new(root)))
+            .map_err(ServiceError::new)
+    }
 }
 
 impl HeaderService for UrlHeaderService {
+    fn chain_params(&self) -> bsv_middleware_core::ChainParams {
+        self.chain.clone()
+    }
+
     async fn mining_tip(&self) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
-        fetch_mining_tip(&self.base_url).await
+        self.mining_tip_through(None).await
+    }
+
+    /// One request, `GET {base}/findChainTipHeaderHex`: the tip's height
+    /// alone, without the median time's further headers.
+    async fn tip_height(&self) -> Result<Option<u32>, ServiceError> {
+        self.tip_height_through(None).await
     }
 
     async fn merkle_root(
         &self,
         height: u32,
     ) -> std::result::Result<Option<MerkleRoot>, ServiceError> {
-        fetch_header_root(&self.base_url, height)
+        self.merkle_root_through(None, height).await
+    }
+}
+
+/// The header service a host configures: a Worker bound by name, or a URL.
+///
+/// [`HostHeaderService::resolve`] takes the service binding where the host's
+/// configuration declares it and the URL otherwise. Through a binding the
+/// requests are those of [`UrlHeaderService`], the same paths and queries
+/// from the bound Worker's root, and every answer is read by the same code;
+/// a call through a service binding stays on the platform.
+///
+/// Pass it to [`verify_brc29_payment_verdict`], to
+/// [`verify_brc29_payment_source_with_header_service`] for a byte source, or
+/// to a door of the core that takes a [`HeaderService`].
+#[derive(Debug, Clone)]
+pub struct HostHeaderService {
+    service: Option<worker::Fetcher>,
+    /// The URL's service, or, through a binding, the same requests written
+    /// on [`BOUND_SERVICE_BASE`].
+    at: UrlHeaderService,
+}
+
+impl HostHeaderService {
+    /// The header service `env` declares as the service binding `binding`
+    /// (the name is the host's own choice), or the one at `header_url` where
+    /// there is no service binding of that name. With the binding declared
+    /// `header_url` is not read and no request goes to it. With neither,
+    /// [`PaymentVerifyError::NoHeaderService`], as
+    /// [`UrlHeaderService::resolve`] answers.
+    pub fn resolve(
+        env: &worker::Env,
+        binding: &str,
+        header_url: Option<&str>,
+    ) -> std::result::Result<Self, PaymentVerifyError> {
+        Self::choose(env.service(binding).ok(), header_url)
+    }
+
+    fn choose(
+        service: Option<worker::Fetcher>,
+        header_url: Option<&str>,
+    ) -> std::result::Result<Self, PaymentVerifyError> {
+        match service {
+            Some(service) => Ok(Self::from(service)),
+            None => Ok(Self {
+                service: None,
+                at: UrlHeaderService::resolve(header_url)?,
+            }),
+        }
+    }
+
+    /// This service on another chain than mainnet, as
+    /// [`UrlHeaderService::with_chain_params`].
+    #[must_use]
+    pub fn with_chain_params(mut self, chain: bsv_middleware_core::ChainParams) -> Self {
+        self.at = self.at.with_chain_params(chain);
+        self
+    }
+}
+
+/// The header service behind a service binding (`env.service(name)`).
+impl From<worker::Fetcher> for HostHeaderService {
+    fn from(service: worker::Fetcher) -> Self {
+        Self {
+            service: Some(service),
+            at: UrlHeaderService {
+                base_url: BOUND_SERVICE_BASE.to_string(),
+                chain: bsv_middleware_core::ChainParams::mainnet(),
+            },
+        }
+    }
+}
+
+impl HeaderService for HostHeaderService {
+    fn chain_params(&self) -> bsv_middleware_core::ChainParams {
+        self.at.chain_params()
+    }
+
+    async fn mining_tip(&self) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
+        self.at.mining_tip_through(self.service.as_ref()).await
+    }
+
+    async fn tip_height(&self) -> Result<Option<u32>, ServiceError> {
+        self.at.tip_height_through(self.service.as_ref()).await
+    }
+
+    async fn merkle_root(&self, height: u32) -> Result<Option<MerkleRoot>, ServiceError> {
+        self.at
+            .merkle_root_through(self.service.as_ref(), height)
             .await
-            .map(|root| Some(MerkleRoot::new(root)))
-            .map_err(ServiceError::new)
     }
 }
 
@@ -1101,6 +1376,10 @@ pub async fn verify_brc29_payment_verdict<H: HeaderService + ?Sized>(
 /// [`verify_brc29_payment_structural_only`] instead. For a service binding,
 /// a cached header store, or a conformance runner
 /// (`conformance/brc29-payment-vectors.json`) that answers from a fixture.
+/// The closure names no chain and no tip: the payment is judged under
+/// mainnet's activation heights, each spend at the latest activation they
+/// know; a host on another chain implements [`HeaderService`] naming its
+/// chain and calls [`verify_brc29_payment_verdict`].
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_with_header_lookup<F, Fut>(
     server_key: &str,
@@ -1147,15 +1426,17 @@ where
 /// Runs, in order (the core's
 /// [`verify_brc29_payment`](bsv_middleware_core::verify_brc29_payment)):
 ///   0. configuration gate: `header_url` must name a header service (below).
-///   1. the bytes are a valid BEEF by the streaming reader, the scripts run
-///      (every unproven transaction spends the parent outputs the BEEF
-///      carries; an Atomic subject is the tip of its ancestry);
-///   2. the subject's output `output_index` pays the server's derived key at
-///      least `required_satoshis` (script before amount);
-///   3. a proof is present (no BUMP, or an unproven transaction with no
-///      input, is `NoProof`: the payer's);
-///   4. each merkle root, lowest height first, matches the block header the
-///      service answers.
+///   1. the bytes' own words, no header asked and no script run: the size;
+///      the payment is Atomic BEEF; its structure is valid, the named
+///      transaction the tip of its ancestry; that transaction's output
+///      `output_index` pays the server's derived key at least
+///      `required_satoshis` (script before amount); a proof is present;
+///   2. every merkle root, lowest height first, matches the block header the
+///      service answers;
+///   3. the tip, only where it can move the spend's era or where a lock time
+///      or a coinbase's depth needs it;
+///   4. the scripts: every unproven transaction spends the parent outputs the
+///      BEEF carries, under the node's standard word.
 ///
 /// **`header_url` is required.** Pass the base URL of your own
 /// ChainTracks-compatible header service (for example a ChainTracks deployment
@@ -1456,7 +1737,7 @@ pub async fn verify_brc29_payment_source_with_limits<S: bsv_middleware_core::Asy
     payment_bytes_limit: Option<usize>,
 ) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
     let service = UrlHeaderService::resolve(header_url).ok();
-    match bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+    verify_brc29_payment_source_with_header_service(
         server_key,
         sender_identity_key,
         derivation_prefix,
@@ -1465,6 +1746,46 @@ pub async fn verify_brc29_payment_source_with_limits<S: bsv_middleware_core::Asy
         output_index,
         required_satoshis,
         service.as_ref(),
+        work_limit,
+        memory_limit,
+        payment_bytes_limit,
+    )
+    .await
+}
+
+/// [`verify_brc29_payment_source_with_limits`] through a header service the
+/// host passes, in place of a `header_url`: a [`HostHeaderService`], a
+/// [`UrlHeaderService`] on another chain, or the host's own
+/// [`HeaderService`]. The other arguments, the answer and the refusals are
+/// the same; `None` is [`PaymentVerifyError::NoHeaderService`] before a byte
+/// of the source is read. The byte-source functions that take a `header_url`
+/// call this one.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_brc29_payment_source_with_header_service<
+    S: bsv_middleware_core::AsyncByteSource,
+    H: HeaderService + ?Sized,
+>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    source: &mut S,
+    output_index: usize,
+    required_satoshis: u64,
+    service: Option<&H>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+    payment_bytes_limit: Option<usize>,
+) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
+    match bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        source,
+        output_index,
+        required_satoshis,
+        service,
         work_limit,
         memory_limit,
         payment_bytes_limit,
@@ -1588,8 +1909,17 @@ mod tests {
     /// element the BEEF does not carry).
     fn beef_with_unproven_payment(script_hex: &str, satoshis: u64) -> Vec<u8> {
         let mut beef = Beef::new();
-        beef.merge_transaction(payment_tx(script_hex, satoshis));
-        beef.to_binary().unwrap()
+        let tx = payment_tx(script_hex, satoshis);
+        beef.merge_transaction(tx.clone());
+        named(&tx, &beef.to_binary().unwrap())
+    }
+
+    /// `beef` as Atomic BEEF naming `subject`.
+    fn named(subject: &Transaction, beef: &[u8]) -> Vec<u8> {
+        let mut v = bsv_sdk::transaction::ATOMIC_BEEF.to_le_bytes().to_vec();
+        v.extend_from_slice(&bsv_sdk::primitives::sha256d(&subject.to_binary()));
+        v.extend_from_slice(beef);
+        v
     }
 
     /// A BEEF holding ONE transaction proven by a one-leaf BUMP at
@@ -1604,8 +1934,8 @@ mod tests {
             MerklePath::new(PROOF_HEIGHT, vec![vec![MerklePathLeaf::new_txid(0, txid)]]).unwrap();
         let mut beef = Beef::new();
         beef.merge_bump(bump);
-        beef.merge_transaction(tx);
-        (beef.to_binary().unwrap(), txid.to_string())
+        beef.merge_transaction(tx.clone());
+        (named(&tx, &beef.to_binary().unwrap()), txid.to_string())
     }
 
     /// A transaction with no input paying `outputs` (satoshis, script bytes).
@@ -1645,7 +1975,8 @@ mod tests {
             beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0))
                 .unwrap();
         }
-        (beef.to_binary().unwrap(), root.to_string())
+        let subject = txs[txs.len() - 1];
+        (named(subject, &beef.to_binary().unwrap()), root.to_string())
     }
 
     fn p2pkh(hash: &[u8; 20]) -> Vec<u8> {
@@ -1982,17 +2313,17 @@ mod tests {
         let (mut beef, root) = beef_of(&[&parent, &subject], true);
         let (ok, _) = verify_with(&beef, Ok(root.clone())).await;
         assert_eq!(ok.unwrap(), 1000);
-        assert_eq!(beef[4], 1);
-        beef.splice(4..5, [0xfd, 1, 0]);
+        assert_eq!(beef[40], 1);
+        beef.splice(40..41, [0xfd, 1, 0]);
         let (err, asked) = verify_with(&beef, Ok(root)).await;
         let err = err.unwrap_err();
         let reason = reason_of(&err);
         assert_eq!(
             *reason,
             UnverifiableReason::InvalidBeef {
-                offset: 4,
+                offset: 40,
                 kind: "BadVarint".into(),
-                reason: "invalid BEEF at byte 4: BadVarint".into(),
+                reason: "invalid BEEF at byte 40: BadVarint".into(),
             }
         );
         assert!(!err.is_server_side());
@@ -2001,9 +2332,9 @@ mod tests {
         assert!(asked.is_empty());
     }
 
-    /// The scripts run (0.5.0): a payment spending a proven parent locked to
-    /// a key, with no signature, is `SpendRefused`; the lookup is not asked.
-    /// 0.4.x checked the structure alone and served it.
+    /// The scripts run: a payment spending a proven parent locked to a key,
+    /// with no signature, is `SpendRefused`, answered once the proof's root,
+    /// whose height the script's era rests on, is checked.
     #[tokio::test]
     async fn test_unsigned_spend_is_refused_by_the_reader() {
         let parent = spending(&rootless(&[(1, vec![0x52])]), &[(1000, p2pkh(&[7u8; 20]))]);
@@ -2019,7 +2350,7 @@ mod tests {
             "{err}"
         );
         assert!(!err.is_server_side());
-        assert!(asked.is_empty());
+        assert_eq!(asked, vec![PROOF_HEIGHT]);
 
         // Spendable (the parent is OP_TRUE): verified, one lookup.
         let parent = spending(&rootless(&[(1, vec![0x52])]), &[(1000, OP_TRUE.to_vec())]);
@@ -2033,7 +2364,7 @@ mod tests {
     /// No proof is the payer's (ruled 2026-10-09). An unproven transaction
     /// with no input is invalid bytes to the reader since bsv-rs 0.4.1
     /// (bsv-stack-lean #58): `InvalidBeef { kind: "NoInputs" }` at the
-    /// transaction's leading byte (7: the version, the two counts, the
+    /// transaction's leading byte (43: the Atomic prefix, the version, the two counts, the
     /// has-BUMP byte), the offset in the words, no lookup. 0.5.0 on 0.4.0
     /// refused the same bytes as the door's own `NoProof { txid: parent }`;
     /// that rule stays beneath the reader's in the core, and the word's
@@ -2049,15 +2380,15 @@ mod tests {
         assert_eq!(
             *reason_of(&err),
             UnverifiableReason::InvalidBeef {
-                offset: 7,
+                offset: 43,
                 kind: "NoInputs".into(),
-                reason: "invalid BEEF at byte 7: NoInputs".into()
+                reason: "invalid BEEF at byte 43: NoInputs".into()
             }
         );
         assert!(!err.is_server_side());
         let shown = err.to_string();
         assert!(
-            shown.contains("offset 7") && shown.contains("NoInputs"),
+            shown.contains("offset 43") && shown.contains("NoInputs"),
             "{shown}"
         );
         assert!(asked.is_empty());
@@ -2353,7 +2684,7 @@ mod tests {
             assert_eq!(
                 description,
                 format!(
-                    "Not judged: this host declined memory for the script of input 1 of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof, or pay with other coins.",
+                    "Not judged: this host declined memory for the script of input 1 of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof; do not pay a second time for it.",
                     t = "ab".repeat(32)
                 )
             );
@@ -2382,7 +2713,7 @@ mod tests {
         assert_eq!(
             memory_decline("Stack", None).memory_decline_body().unwrap()["description"],
             format!(
-                "Not judged: this host declined memory for a script of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof, or pay with other coins.",
+                "Not judged: this host declined memory for a script of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof; do not pay a second time for it.",
                 t = "ab".repeat(32)
             )
         );
@@ -2484,7 +2815,7 @@ mod tests {
             error.size_decline_body().unwrap(),
             serde_json::json!({
                 "code": "ERR_PAYMENT_SIZE",
-                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
                 "size": 614_401,
             })
@@ -2493,7 +2824,7 @@ mod tests {
             size_decline(None).size_decline_body().unwrap(),
             serde_json::json!({
                 "code": "ERR_PAYMENT_SIZE",
-                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
             })
         );
@@ -2768,7 +3099,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(reason_of(&err), UnverifiableReason::InvalidBeef { offset: 7, kind, .. } if kind == "NoInputs"),
+            matches!(reason_of(&err), UnverifiableReason::InvalidBeef { offset: 43, kind, .. } if kind == "NoInputs"),
             "a transaction with no input is invalid bytes, even by name: {err}"
         );
 
@@ -2941,5 +3272,264 @@ mod mining_call_tests {
         assert!(calls.values().all(|count| *count == 1));
         assert_eq!(calls["findChainTipHeaderHex"], 1);
         println!("mining context GETs: tip=1, network=1, distinct parent headers=10 (each once)");
+    }
+
+    /// The body of an answer in the wallet server's words: the answer's own
+    /// code and the server's `data`, its members those of the server.
+    #[test]
+    fn a_node_answer_body_carries_the_code_and_the_cause() {
+        let not_judged = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::NotJudged {
+                offset: 0,
+                txid: "ab".repeat(32),
+                input: Some(1),
+                cause: "coinEraUnsettled",
+                detail: "the readings differ".into(),
+            },
+        })
+        .unwrap_err();
+        let body = not_judged.node_answer_body().unwrap();
+        assert_eq!(body["code"], "ERR_NOT_JUDGED");
+        assert_eq!(
+            body["data"],
+            serde_json::json!({"code": "ERR_NOT_JUDGED", "cause": "coinEraUnsettled",
+                "txid": "ab".repeat(32), "input": 1})
+        );
+        let not_final = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::SpendRefused {
+                offset: 0,
+                txid: "cd".repeat(32),
+                input: None,
+                why: "NonFinal { lock_time: 800051 }".into(),
+            },
+        })
+        .unwrap_err();
+        let body = not_final.node_answer_body().unwrap();
+        assert_eq!(body["code"], "ERR_PAYMENT_INVALID");
+        assert_eq!(body["data"]["code"], "ERR_NOT_FINAL");
+        assert_eq!(body["data"]["lockTime"], 800_051);
+        assert_eq!(PaymentVerifyError::NoHeaderService.node_answer_body(), None);
+    }
+
+    /// Where only the spend's era is in question the check asks the tip's
+    /// height alone: one request, the tip's header.
+    #[tokio::test]
+    async fn the_tips_height_alone_is_one_request() {
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let height = tip_height_from(|route| {
+            calls.borrow_mut().push(route.clone());
+            async move {
+                Ok(serde_json::json!({"height": 967_896, "time": 1_765_000_000,
+                    "hash": "aa".repeat(32), "previousHash": "bb".repeat(32)}))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(height, Some(967_896));
+        assert_eq!(*calls.borrow(), vec!["findChainTipHeaderHex".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod node_word_tests {
+    use super::*;
+
+    /// A spend the check did not settle under the node's word: 422
+    /// `ERR_NOT_JUDGED`, neither the server's side nor a refusal of the
+    /// payer's bytes; its cause on the wallet server's wire.
+    #[test]
+    fn a_spend_not_judged_here_is_422_and_names_its_cause() {
+        let reason = UnverifiableReason::NotJudged {
+            offset: 0,
+            txid: "ab".repeat(32),
+            input: Some(1),
+            cause: "coinEraUnsettled",
+            detail: "the coin's readings differ".into(),
+        };
+        let error = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: reason.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(error.response_class(), (422, ERR_NOT_JUDGED));
+        assert!(error.is_not_judged() && !error.is_server_side());
+        let answer = reason.node_answer().unwrap();
+        assert_eq!(
+            answer.data(),
+            serde_json::json!({
+                "code": "ERR_NOT_JUDGED", "cause": "coinEraUnsettled",
+                "txid": "ab".repeat(32), "input": 1,
+            })
+        );
+    }
+
+    /// The URL header service is mainnet's unless the host names another
+    /// chain.
+    #[test]
+    fn the_url_service_names_its_chain() {
+        let service = UrlHeaderService::resolve(Some("https://headers.example.com")).unwrap();
+        assert_eq!(
+            service.chain_params(),
+            bsv_middleware_core::ChainParams::mainnet()
+        );
+        let test = service.with_chain_params(bsv_middleware_core::ChainParams::testnet());
+        assert_eq!(
+            test.chain_params(),
+            bsv_middleware_core::ChainParams::testnet()
+        );
+    }
+}
+
+#[cfg(test)]
+mod host_header_service_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// The two ways of sending: a URL's base, and the base every request
+    /// through a binding is written on.
+    const BASES: [&str; 2] = ["https://headers.example/v1", BOUND_SERVICE_BASE];
+
+    fn answer(status: u16, body: &str) -> std::result::Result<Answer, Unsent> {
+        Ok(Answer {
+            status,
+            body: Ok(body.to_string()),
+        })
+    }
+
+    /// One table for both ways of sending: the same path and query, and the
+    /// same reading of a header, a header not found, a status of 400 or
+    /// more, a malformed body, a body that does not arrive and a request
+    /// that is not answered.
+    #[tokio::test]
+    async fn a_header_is_asked_and_read_alike_by_url_and_by_binding() {
+        type Row = (
+            std::result::Result<Answer, Unsent>,
+            std::result::Result<&'static str, &'static str>,
+        );
+        let table = || -> Vec<Row> {
+            vec![
+                (
+                    answer(200, r#"{"status":"success","value":{"merkleRoot":"AbCd"}}"#),
+                    Ok("AbCd"),
+                ),
+                (
+                    answer(200, r#"{"status":"success","value":{"merkleroot":"ef01"}}"#),
+                    Ok("ef01"),
+                ),
+                (
+                    answer(200, r#"{"status":"success"}"#),
+                    Err("no header at height 7"),
+                ),
+                (
+                    answer(200, r#"{"status":"error","value":null}"#),
+                    Err("header service status 'error' at height 7"),
+                ),
+                (answer(400, "x"), Err("header service HTTP 400 at height 7")),
+                (answer(404, "x"), Err("header service HTTP 404 at height 7")),
+                (answer(429, "x"), Err("header service HTTP 429 at height 7")),
+                (answer(503, "x"), Err("header service HTTP 503 at height 7")),
+                (
+                    answer(200, "not json"),
+                    Err("parse response: expected ident at line 1 column 2"),
+                ),
+                (
+                    Ok(Answer {
+                        status: 200,
+                        body: Err("cut".into()),
+                    }),
+                    Err("read response: cut"),
+                ),
+                (
+                    Err(Unsent::Request("bad".into())),
+                    Err("request build: bad"),
+                ),
+                (
+                    Err(Unsent::Fetch("lost".into())),
+                    Err("fetch height 7: lost"),
+                ),
+            ]
+        };
+        for base in BASES {
+            for (given, want) in table() {
+                let given = RefCell::new(Some(given));
+                let asked = RefCell::new(Vec::new());
+                let got = header_root_from(base, 7, |url| {
+                    asked.borrow_mut().push(url);
+                    std::future::ready(given.borrow_mut().take().expect("asked once"))
+                })
+                .await;
+                assert_eq!(got.as_deref().map_err(String::as_str), want, "{base}");
+                assert_eq!(
+                    *asked.borrow(),
+                    [format!("{base}/findHeaderHexForHeight?height=7")]
+                );
+            }
+        }
+    }
+
+    /// The tip's routes, by one table for both ways of sending: 200 alone is
+    /// read.
+    #[tokio::test]
+    async fn the_tips_routes_are_asked_and_read_alike_by_url_and_by_binding() {
+        for base in BASES {
+            for (given, want) in [
+                (
+                    answer(200, r#"{"status":"success","value":"main"}"#),
+                    Ok(()),
+                ),
+                (
+                    answer(200, r#"{"status":"error"}"#),
+                    Err("header service did not answer success"),
+                ),
+                (answer(204, ""), Err("header service HTTP 204 for getChain")),
+                (
+                    answer(429, "x"),
+                    Err("header service HTTP 429 for getChain"),
+                ),
+                (Err(Unsent::Fetch("lost".into())), Err("lost")),
+                (Err(Unsent::Request("bad".into())), Err("bad")),
+            ] {
+                let given = RefCell::new(Some(given));
+                let got = chaintracks_from(base, "getChain", |url| {
+                    assert_eq!(url, format!("{base}/getChain"));
+                    std::future::ready(given.borrow_mut().take().expect("asked once"))
+                })
+                .await;
+                match want {
+                    Ok(()) => assert_eq!(got.unwrap(), "main"),
+                    Err(why) => assert_eq!(got.unwrap_err().reason(), why),
+                }
+            }
+        }
+    }
+
+    /// With no binding the service is the URL's; with neither there is none,
+    /// as for `UrlHeaderService::resolve`.
+    #[test]
+    fn with_no_binding_the_url_is_the_service_and_with_neither_there_is_none() {
+        let service = HostHeaderService::choose(None, Some(" https://headers.example/v1/ "))
+            .unwrap()
+            .with_chain_params(bsv_middleware_core::ChainParams::testnet());
+        assert!(service.service.is_none());
+        assert_eq!(service.at.base_url(), "https://headers.example/v1");
+        assert_eq!(
+            service.chain_params(),
+            bsv_middleware_core::ChainParams::testnet()
+        );
+        for none in [None, Some(""), Some(DEFAULT_CHAINTRACKS_URL)] {
+            assert!(matches!(
+                HostHeaderService::choose(None, none),
+                Err(PaymentVerifyError::NoHeaderService)
+            ));
+        }
+    }
+
+    /// The host a request through a binding is written on names no service:
+    /// the URL gate refuses it.
+    #[test]
+    fn the_bindings_placeholder_host_is_no_url_a_host_can_name() {
+        assert!(matches!(
+            UrlHeaderService::resolve(Some(BOUND_SERVICE_BASE)),
+            Err(PaymentVerifyError::NoHeaderService)
+        ));
     }
 }

@@ -1008,8 +1008,8 @@ mod tests {
 
     const LIMIT: usize = crate::DEFAULT_PAYMENT_BYTES_LIMIT;
 
-    /// The conformance vector `exact-amount`: its terms, its BEEF and a
-    /// service answering its root.
+    /// The conformance vector `exact-amount`: its terms and its payment as
+    /// a payer presents it.
     fn exact_amount() -> (serde_json::Value, Vec<u8>) {
         let doc: serde_json::Value =
             serde_json::from_str(include_str!("../../conformance/brc29-payment-vectors.json"))
@@ -1021,7 +1021,7 @@ mod tests {
             .find(|c| c["name"] == "exact-amount")
             .unwrap()
             .clone();
-        let beef = hex::decode(case["transaction"]["beef_hex"].as_str().unwrap()).unwrap();
+        let beef = crate::middleware::vectors::presented(&case);
         (case, beef)
     }
 

@@ -35,8 +35,9 @@ header service and runs no script, so a payer never meets them there.
 
 The door and the verifier are two things. The door answers HTTP and takes a payment only as Atomic BEEF. The verifier
 a host may call itself (`verify_brc29_payment` and its stream and source forms, `verify_brc29_payment_output`, the core's
-`verify_payment_output` and `payment_subject_txid`: the functions the 22 conformance vectors run) also reads a BEEF with
-no Atomic prefix, by bsv-rs's rule for the transaction written last, and answers it with its own classes.
+`verify_payment_output` and `payment_subject_txid`: the functions the 22 conformance vectors run) holds a payment
+to the same form (a BEEF with no Atomic prefix is 400 `ERR_PAYMENT_INVALID` there, the same payment to be sent again as
+Atomic BEEF) and answers with its own classes.
 
 ## The stock door
 

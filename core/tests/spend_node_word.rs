@@ -1,9 +1,11 @@
-//! The full check runs an unproven spend under bsv-rs 0.9's default
-//! evaluation mode, with the door's per-stack memory budget
-//! (`DEFAULT_STACK_MEMORY_LIMIT`): an unlocking script must be push-only at
-//! a transaction version of 1 or below alone; the Chronicle opcodes run at
-//! every version; a script step's working memory counts against the budget,
-//! as an element's storage does.
+//! The full check runs an unproven spend under the node's standard word of
+//! the spend's era (mainnet's parameters), with the door's per-stack memory
+//! budget (`DEFAULT_STACK_MEMORY_LIMIT`) on the node's count: an unlocking
+//! script must be push-only at a transaction version of 1 or below alone
+//! (the Chronicle era relaxes it above); the Chronicle opcodes run for a
+//! coin created after Chronicle, at every version, and not for an older
+//! one; an arithmetic operand is held to the standard number length; an
+//! element's storage counts against the budget.
 use bsv_middleware_core::{
     expected_locking_script, verify_brc29_payment_verified, LookupFn, MerkleRoot, PaymentVerdict,
     UnverifiableReason, DEFAULT_STACK_MEMORY_LIMIT,
@@ -47,16 +49,27 @@ fn tx(version: u32, inputs: &[([u8; 32], u32, Vec<u8>)], outputs: &[(u64, Vec<u8
     v
 }
 
-/// The payment a spend of `lock` makes: a V2 BEEF of the funding transaction
-/// (proven by a one-leaf BUMP) and the unproven spend paying the server at
-/// output 0, written in that order.
+/// After Chronicle: the funding transaction's height unless a test names
+/// another.
+const AFTER_CHRONICLE: u64 = 950_000;
+
+/// The payment a spend of `lock` makes: an Atomic BEEF (V2) of the funding transaction
+/// (proven by a one-leaf BUMP after Chronicle) and the unproven spend paying
+/// the server at output 0, written in that order.
 fn payment(lock: Vec<u8>, version: u32, unlock: Vec<u8>) -> (Vec<u8>, String) {
+    payment_at(AFTER_CHRONICLE, lock, version, unlock)
+}
+
+/// [`payment`] with the funding transaction proven at `height`.
+fn payment_at(height: u64, lock: Vec<u8>, version: u32, unlock: Vec<u8>) -> (Vec<u8>, String) {
     let funding = tx(1, &[([0xAA; 32], 0, vec![0x51])], &[(PRICE, lock)]);
     let id = sha256d(&funding);
     let spend = tx(version, &[(id, 0, unlock)], &[(PRICE, server_script())]);
-    let mut v = 0xEFBE_0002u32.to_le_bytes().to_vec();
+    let mut v = 0x0101_0101u32.to_le_bytes().to_vec();
+    v.extend_from_slice(&sha256d(&spend));
+    v.extend_from_slice(&0xEFBE_0002u32.to_le_bytes());
     v.push(1);
-    v.extend(to_var_int(800_000));
+    v.extend(to_var_int(height));
     v.extend_from_slice(&[1, 1, 0, 2]);
     v.extend_from_slice(&id);
     v.push(2);
@@ -110,11 +123,15 @@ async fn an_unlocking_script_is_push_only_at_version_1_alone() {
 }
 
 #[tokio::test]
-async fn the_chronicle_opcodes_run_at_every_version() {
+async fn the_chronicle_opcodes_run_for_a_coin_after_chronicle_alone() {
     // OP_NOP OP_1 OP_2MUL OP_2 OP_EQUAL
+    let lock = vec![0x61, 0x51, 0x8d, 0x52, 0x87];
     for version in [1, 2] {
-        let (bytes, root) = payment(vec![0x61, 0x51, 0x8d, 0x52, 0x87], version, vec![]);
+        let (bytes, root) = payment(lock.clone(), version, vec![]);
         assert_eq!(verify(&bytes, root).await, Ok(PRICE), "version {version}");
+        let (bytes, root) = payment_at(800_000, lock.clone(), version, vec![]);
+        let word = verify(&bytes, root).await.unwrap_err();
+        assert!(spend_refused(&word).contains("disabled"), "{word:?}");
     }
 }
 
@@ -129,13 +146,17 @@ fn doubling(k: usize, tail: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_steps_working_memory_counts_against_the_memory_budget() {
-    // OP_DUP OP_MUL OP_DROP OP_1 over an element of 2^k bytes: at k = 17 the
-    // stack holds well under the budget, the multiplication's working set
-    // does not.
-    let (bytes, root) = payment(doubling(16, &[0x76, 0x95, 0x75, 0x51]), 1, vec![]);
+async fn arithmetic_is_held_to_the_standard_number_length_and_storage_to_the_budget() {
+    // OP_DUP OP_MUL OP_DROP OP_1 over an element of 2^k bytes: 4,096 bytes
+    // multiply (a product of 8,191); 65,536 are past the standard word's number length (10,000
+    // bytes), a refusal of the node's word, not a decline.
+    let (bytes, root) = payment(doubling(12, &[0x76, 0x95, 0x75, 0x51]), 1, vec![]);
     assert_eq!(verify(&bytes, root).await, Ok(PRICE));
-    let (bytes, root) = payment(doubling(17, &[0x76, 0x95, 0x75, 0x51]), 1, vec![]);
+    let (bytes, root) = payment(doubling(16, &[0x76, 0x95, 0x75, 0x51]), 1, vec![]);
+    let word = verify(&bytes, root).await.unwrap_err();
+    assert!(spend_refused(&word).contains("number overflow"), "{word:?}");
+    // An element's storage past the budget is declined: not judged.
+    let (bytes, root) = payment(doubling(20, &[0x75, 0x51]), 1, vec![]);
     let word = verify(&bytes, root).await.unwrap_err();
     assert!(word.is_memory_decline(), "{word:?}");
     assert!(matches!(
@@ -144,7 +165,4 @@ async fn a_steps_working_memory_counts_against_the_memory_budget() {
             reason: UnverifiableReason::MemoryNotJudged { budget, attempted, .. },
         } if budget == DEFAULT_STACK_MEMORY_LIMIT as u64 && attempted > budget
     ));
-    // An element's storage past the budget is declined as before.
-    let (bytes, root) = payment(doubling(20, &[0x75, 0x51]), 1, vec![]);
-    assert!(verify(&bytes, root).await.unwrap_err().is_memory_decline());
 }

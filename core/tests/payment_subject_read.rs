@@ -5,7 +5,9 @@
 //! subject alone (`Transaction::from_beef_subject`). The reference read kept
 //! for comparison is `Transaction::from_beef`, which also links the subject's
 //! input ancestry. Both pick the subject the same way: the Atomic BEEF's
-//! named transaction, otherwise the last entry. This differential pin runs the
+//! named transaction. A body with no Atomic prefix is refused, and its Atomic
+//! form is compared: a vector's names the case's own txid, any other body's
+//! its last entry. This differential pin runs the
 //! two reads side by side (`support/subject_read.rs`) over the 22 conformance
 //! vectors, the shapes the crate's own fixtures build, and generated BEEFs of
 //! every shape the selection can meet: Atomic BEEF naming the tip, an ancestor
@@ -19,6 +21,12 @@
 #[path = "support/subject_read.rs"]
 mod subject_read;
 
+#[path = "support/doors.rs"]
+mod doors;
+
+#[path = "support/vectors.rs"]
+mod vectors;
+
 use bsv_middleware_core::expected_locking_script;
 use bsv_sdk::primitives::{PrivateKey, Writer};
 use bsv_sdk::script::{LockingScript, UnlockingScript};
@@ -26,7 +34,7 @@ use bsv_sdk::transaction::{
     Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
 };
 use serde_json::Value;
-use subject_read::{compare, Tally, Terms};
+use subject_read::{compare, compare_as, Tally, Terms};
 
 const VECTORS: &str = include_str!("../conformance/brc29-payment-vectors.json");
 
@@ -421,6 +429,7 @@ fn the_vectors_read_the_same_subject() {
     for case in cases {
         let (beef, server, sender, prefix, suffix, index, required) = vector_terms(case);
         largest = largest.max(beef.len());
+        let named = vectors::presented(case);
         for output_index in [index, 0, 1, 2] {
             let terms = Terms {
                 server_key: &server,
@@ -430,7 +439,12 @@ fn the_vectors_read_the_same_subject() {
                 output_index,
                 required,
             };
-            tally.add(compare(case["name"].as_str().unwrap(), &terms, &beef));
+            tally.add(compare_as(
+                case["name"].as_str().unwrap(),
+                &terms,
+                &beef,
+                &named,
+            ));
         }
     }
     println!("vectors: {tally:?}, largest BEEF {largest} B");
@@ -534,7 +548,8 @@ fn a_shared_parent_reads_the_same_subject() {
     println!("shared parent: {tally:?}");
     assert_eq!(tally.link_bound_only, 2, "{tally:?}");
     for proven in [false, true] {
-        let beef = shared_parent(1, 64 * 1024, 300, proven);
+        let beef =
+            subject_read::atomic_naming_last_entry(&shared_parent(1, 64 * 1024, 300, proven));
         assert_eq!(
             bsv_middleware_core::verify_payment_output(
                 SERVER_KEY, &sender, PREFIX, SUFFIX, &beef, 0, REQUIRED
@@ -543,4 +558,62 @@ fn a_shared_parent_reads_the_same_subject() {
             bsv_middleware_core::PaymentVerdict::Verified { satoshis: REQUIRED }
         );
     }
+}
+
+/// The generated BEEFs, each also truncated and with one byte changed,
+/// through every door of the full check (`doors::every_door`): the door that
+/// takes the expected script answers each as the doors that take the
+/// server's key, asks the header source the same questions in the same
+/// order, and carries the reader's typed value beside each word that holds
+/// it as text. The header source carries each proof's own root, and a tip.
+#[tokio::test]
+async fn generated_beefs_answer_alike_through_the_script_door() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut bodies = 0;
+    let roots_of = |bytes: &[u8]| -> Vec<(u32, String)> {
+        Beef::from_binary(bytes)
+            .map(|beef| {
+                beef.bumps()
+                    .iter()
+                    .filter_map(|b| {
+                        b.compute_root(None)
+                            .ok()
+                            .map(|root| (b.block_height, root.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for case in 0..GENERATED as u64 {
+        let (beef, output_index, required) = generated(&mut rng, case);
+        let cut = rng.below(beef.len());
+        let mut changed = beef.clone();
+        let at = rng.below(changed.len());
+        changed[at] ^= 1 + rng.below(255) as u8;
+        for body in [&beef[..], &beef[..cut], &changed[..]] {
+            let roots = roots_of(body);
+            let _ = doors::every_door(
+                body,
+                output_index,
+                required,
+                &roots,
+                Ok(Some(967_896)),
+                None,
+            )
+            .await;
+            bodies += 1;
+        }
+    }
+    let seen = doors::TYPED_SEEN.with(|s| s.borrow().clone());
+    println!(
+        "generated through every door: {bodies} bodies; typed values beside the word: {} ({:?})",
+        seen.len(),
+        seen.iter()
+            .fold(std::collections::BTreeMap::new(), |mut m, k| {
+                *m.entry(*k).or_insert(0) += 1;
+                m
+            })
+    );
+    assert_eq!(bodies, 3 * GENERATED);
+    assert_eq!(doors::DOORS_COMPARED.with(|n| n.get()), bodies);
 }

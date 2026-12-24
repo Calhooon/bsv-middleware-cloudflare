@@ -3,7 +3,98 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## 0.5.1 (adapter 0.8.2, unreleased)
+## 0.5.2 (adapter 0.8.3) (unreleased)
+
+The exported payment check judges a payment's scripts under the node's word of the spend's era, and settles an
+unproven coin's era by the stack's interval rule. No public signature moves.
+
+- The crate requires `bsv-rs = "0.9.15"` (caret; it required 0.9.5). A host whose lock holds an earlier 0.9 runs
+  `cargo update -p bsv-rs`; a host that pins one exactly moves its pin.
+- CHANGE OF BEHAVIOUR: a payment is Atomic BEEF (BRC-95). A V1 or V2 BEEF with no Atomic prefix is the payer's to send
+  again as Atomic BEEF: `Unverifiable` with the new `UnverifiableReason::NotAtomic`, at the full check, the structural
+  opt-out, `verify_payment_output` and `payment_subject_txid`, before any of it is parsed or a header is asked. No byte
+  of a payment is rewritten. `SubjectNotLast` and `SubjectNotDetermined` stay for a host's match; no door answers them.
+- A spend is `SpendRefused` only where it was judged. A parent given by its id alone is `NotJudged` (`other`), and a
+  work decline the library answers as a refusal is `WorkNotJudged`: present the same payment again.
+- `PaymentFault::ExpectedScript`, additive (`PaymentFault` is non-exhaustive): see the script door below.
+- The texts of `SizeNotJudged`, `MemoryNotJudged`, `WorkNotJudged` and `NotJudged` say to present the same payment
+  again and not to pay a second time for it.
+
+- `verify_brc29_payment` and its family give the library's verifier the chain's parameters, the tip and each proven
+  coin's height: the node's standard word, resolved per input by the library. A transaction the payment proves is not
+  run. The spend's height is the greater of the tip plus one and the highest height of any proof the payment carries
+  plus one; with no tip, the latest activation the parameters know.
+- `HeaderService::chain_params`, a provided method: mainnet unless a host on another chain says otherwise. A host's
+  code is unchanged. `LookupFn` names no chain: it judges under mainnet's activation heights.
+- `HeaderService::tip_height`, a provided method: the tip's height alone, asked where only the spend's era is in
+  question (no lock time, no coinbase spent); by default the height of `mining_tip`.
+- An unproven coin's era is an interval, `coin_era` (public, the stack's rule): from the floor its proven ancestry
+  gives to the spend. Each other era it touches is read by the library's one-input door: all pass, taken; all fail,
+  refused; they differ, not judged (`coinEraUnsettled`); one before Genesis, not judged (`beforeGenesis`). A
+  transaction's readings stop at its first input not taken.
+- A height comes only from a root checked against the host's headers: every proof's root is asked before the scripts
+  run, and the verifier grants a proof only where its root is among those checked, so no height reaches the tip's
+  question, an era, a floor or an answer unchecked; a root the headers do not carry is `RootMismatch` (or
+  `HeaderLookupFailed` where they cannot answer). The answers given with no header asked are those of the bytes
+  themselves, read before any script runs: their structure, the subject's place, the output, a missing proof, their
+  size, the parse budget. A payment whose bytes and output pass costs one header request a distinct root, asked once.
+- The payment's subject is one, the library's: the transaction the Atomic prefix names. The tip's
+  question, the output and the settlement read the same transaction; a
+  settlement whose subject is not the verifier's is not judged (`other`).
+- The bundle is read whole once more by the library's in-memory reader under the proportional parse budget the
+  output check uses (`PAYMENT_PARSE_OVERHEAD_MULTIPLE`); past it, not judged (`memoryBudget`). One copy of each
+  transaction is held, the first written, as the stream verifier holds it.
+- The work limit a host names bounds each input's other reading and, as one figure, a transaction's total of them
+  (as at the wallet server); a reading past either is not judged (`workBudget`). With no limit named, the library's
+  defaults: neither bound.
+- `UnverifiableReason::NotJudged { offset, txid, input, cause, detail }` and `is_not_judged()`. Not judged here means
+  ask the wallet's door: hand the payment to the storage server's `internalizeAction`; it is not a refusal of the
+  buyer. `UnverifiableReason` is non-exhaustive: a host's match keeps its catch-all arm.
+- `UnverifiableReason::node_answer()` gives a `NodeAnswer` (`code`, `cause`, `txid`, `input`, `lock_time`,
+  `coinbase_height`; non-exhaustive) in the wallet server's words: `ERR_SPEND_REFUSED`, `ERR_NOT_FINAL`,
+  `ERR_IMMATURE_COINBASE`, `ERR_NOT_JUDGED` with `beforeGenesis`, `coinEraUnsettled`, `memoryBudget`, `workBudget`,
+  `needsTip` or `other`; `NodeAnswer::data()` is the server's `data`, member for member (`lockTime` for not final,
+  with `input` null; `coinbaseHeight` for a coinbase not matured).
+- What a host meets: the check never takes what the node's standard word refuses (`SpendRefused`), in the fork id, a
+  failed signature check, the upgradable NOPs, and the Chronicle opcodes and hash type by the coin's era. Where it
+  cannot settle a coin's era it answers `NotJudged` for a payment the node may take (`coinEraUnsettled`; a coin before
+  Genesis, or one an unproven parent's interval places there, `beforeGenesis`): the host asks the wallet's door. The
+  library's not-judged causes other than a work budget are `NotJudged`.
+- The per-stack memory budget is counted as the node counts: each element's bytes and 32 of its own, one budget over
+  the main and the alt stack, a decline naming `Stack`. Arithmetic is held to the standard number length.
+- The tip is asked once per payment, where it can move the spend's era (an unproven transaction, every proof below
+  the latest activation, the subject's output paying) or where a lock time or a coinbase's depth needs it; for the era
+  alone, its height alone (`tip_height`).
+- With no header source the check is unchanged: `NoHeaderService` before the bytes are read, nothing judged.
+  `verify_brc29_payment_structural_only` runs no script, as before.
+- `verify_brc29_script_payment_stream_with_limits`, additive: a host that holds the expected locking script and not
+  the server's key calls the same check. It is given the script (hex) where the doors that take the key derive it,
+  and every step after that is the same code: given the script the key derives, it answers every payment with the
+  same word and asks the header source the same questions in the same order. An expected script that is empty, not hex
+  or of odd length is the host's own `PaymentFault::ExpectedScript`, before a byte of the payment is read.
+- `PaymentRefusal`, `ReaderRefusal` and `TipAnswer` (non-exhaustive), additive: that door's refusal carries the word
+  unchanged and, beside it, the library's typed refusal where the word carries it as text: the bundle's refusal; a
+  spend's refusal, a mining check, a memory decline's limit and a cause not judged, each with its offset, txid and
+  input. For a check only a tip settles, `TipAnswer` says
+  whether the header source named no tip or could not answer; the word is the same for both. The word's text is
+  rendered from the typed value in one place (`ReaderRefusal::reason`). The key doors' answers and types are
+  unchanged.
+- `getrandom` 0.4, the version bsv-rs names: one copy of it in a host's build. On wasm32-unknown-unknown its backend
+  is turned on by bsv-rs's own dependency line; a host names nothing for it.
+- `conformance::payment` (feature `conformance`, additive): the payment check's cases, the stack's ten coin-era rows
+  (`conformance/coin-era-vectors.json`) and its properties as one kit, run through a host's own door: `run(door)` and
+  `every_form(count, seed, door)` take a closure from a `Case` (the bytes, the output index, the price, the expected
+  script, the roots its header source confirms, the tip, the chain) to a `Class` (taken, refused, not judged with its
+  cause, a root mismatch, a header lookup failure, other). Each row is held to its verdict, the eras its coin is read
+  under and the spend height judged at. `every_form` draws bundles in every form the library's reader admits (Atomic
+  over V1 and V2, and with no prefix; an id alone anywhere; a transaction written more than once; a proven child ahead
+  of its parent; one proof of several transactions and a proof of none written; 64-byte transactions; signatures and
+  other unlocking scripts, right and wrong; lock times and coinbases on both sides of their rules; coins and tips on
+  both sides of each activation; a tip a block or two behind the newest proof) and holds that a door takes a payment only
+  where the library's verifier alone takes it, of the transaction the verifier
+  judged, every unproven transaction it rests on passing under every era its coins can lie in. No dependency is added.
+
+## 0.5.1 (adapter 0.8.2) - 2026-12-17
 
 - A release frees only the attempt that took the claim. `PaymentPrefixStore` gains two provided methods:
   `take_prefix(prefix, txid, agent) -> PrefixTake` (`Held { claim, hold }` for `Won` or `Retaken`, `NotHeld(claim)`

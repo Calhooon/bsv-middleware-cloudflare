@@ -192,18 +192,16 @@ pub(crate) fn judge_output(
     Ok(paid)
 }
 
-/// The payment's subject: the Atomic BEEF's named transaction, otherwise the
-/// last entry, read alone from one parse of the bytes. Its input ancestry is
-/// not linked: the output check and the subject's txid read the subject's
-/// own fields, which linking never changes. The parse carries the
-/// proportional parse budget at [`PAYMENT_PARSE_OVERHEAD_MULTIPLE`], which no
-/// payment within the door's figure reaches. With no Atomic prefix the
-/// reader's answer on the transaction written last decides
-/// ([`Beef::last_entry_spend`], asked on the BEEF as read): an unproven entry
-/// that spends it is the door's own answer
-/// [`SubjectNotLast`](UnverifiableReason::SubjectNotLast), and a BEEF for
-/// which the reader cannot tell is
-/// [`SubjectNotDetermined`](UnverifiableReason::SubjectNotDetermined).
+/// The payment's subject: the transaction its Atomic prefix names, read
+/// alone from one parse of the bytes. A BEEF with no prefix is
+/// [`NotAtomic`](UnverifiableReason::NotAtomic), before it is parsed. The
+/// subject's input ancestry is not linked: the output check and the
+/// subject's txid read the subject's own fields, which linking never changes.
+/// The parse carries the proportional parse budget at
+/// [`PAYMENT_PARSE_OVERHEAD_MULTIPLE`], which no payment within the door's
+/// figure reaches. What this reader does with a BEEF that names no subject
+/// (the last entry, by the library's [`Beef::last_entry_spend`]) stays
+/// beneath that refusal.
 /// Bytes that are not a BEEF, or a BEEF that does not carry its subject as a
 /// transaction, are the payer's
 /// [`MalformedTransaction`](UnverifiableReason::MalformedTransaction).
@@ -213,6 +211,7 @@ pub(crate) fn judge_output(
 /// is parsed.
 fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReason> {
     within_the_figure(tx_bytes)?;
+    names_its_subject(tx_bytes)?;
     let malformed = |e: bsv_sdk::Error| UnverifiableReason::MalformedTransaction(e.to_string());
     let beef = Beef::from_binary_with_parse_budget(
         tx_bytes,
@@ -270,8 +269,22 @@ fn within_the_figure(tx_bytes: &[u8]) -> Result<(), UnverifiableReason> {
     Ok(())
 }
 
+/// A payment's bundle names its subject by the Atomic prefix (BRC-95). A BEEF
+/// that does not (V1 or V2 written alone) is
+/// [`NotAtomic`](UnverifiableReason::NotAtomic), the payer's to send again:
+/// the bytes are never rewritten here. Bytes that are no BEEF at all are left
+/// to the reader's own refusal.
+pub(crate) fn names_its_subject(tx_bytes: &[u8]) -> Result<(), UnverifiableReason> {
+    use bsv_sdk::transaction::{BEEF_V1, BEEF_V2};
+    match tx_bytes.first_chunk::<4>().map(|v| u32::from_le_bytes(*v)) {
+        Some(BEEF_V1 | BEEF_V2) => Err(UnverifiableReason::NotAtomic),
+        _ => Ok(()),
+    }
+}
+
 /// Read the subject txid using the same selection as [`verify_payment_output`]:
-/// the Atomic BEEF's named transaction, otherwise the last transaction.
+/// the transaction the Atomic prefix names
+/// ([`NotAtomic`](UnverifiableReason::NotAtomic) with none).
 /// This reads the subject alone; it does not link its ancestry or verify
 /// scripts or proofs.
 pub fn payment_subject_txid(tx_bytes: &[u8]) -> Result<String, UnverifiableReason> {
@@ -293,8 +306,9 @@ pub fn payment_subject_txid(tx_bytes: &[u8]) -> Result<String, UnverifiableReaso
 /// [`KeyDerivation`](UnverifiableReason::KeyDerivation)). The one `Err` is
 /// the server's own key not deriving. Reference rule: the payment is the
 /// named output only, never a search for one that would pay. The subject is
-/// the Atomic BEEF's named transaction, else the last one, read alone (its
-/// input ancestry is not linked). A payment longer than
+/// the transaction the Atomic prefix names, read alone (its input ancestry
+/// is not linked); a BEEF with no prefix is
+/// [`NotAtomic`](UnverifiableReason::NotAtomic). A payment longer than
 /// [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT) bytes
 /// (the slice's length: the decoded transaction) is
 /// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged) before anything
@@ -421,8 +435,26 @@ pub(crate) mod test_support {
     /// element the BEEF does not carry).
     pub fn beef_with_unproven_payment(script_hex: &str, satoshis: u64) -> Vec<u8> {
         let mut beef = Beef::new();
-        beef.merge_transaction(payment_tx(script_hex, satoshis));
-        beef.to_binary().unwrap()
+        let tx = payment_tx(script_hex, satoshis);
+        beef.merge_transaction(tx.clone());
+        named(&tx, &beef.to_binary().unwrap())
+    }
+
+    /// `beef` as Atomic BEEF naming `subject`: the prefix, then the BEEF's own
+    /// bytes, those of an Atomic prefix already there left out.
+    pub fn named(subject: &Transaction, beef: &[u8]) -> Vec<u8> {
+        let mut v = bsv_sdk::transaction::ATOMIC_BEEF.to_le_bytes().to_vec();
+        v.extend_from_slice(&bsv_sdk::primitives::sha256d(&subject.to_binary()));
+        v.extend_from_slice(plain(beef));
+        v
+    }
+
+    /// The bytes of an Atomic BEEF after its prefix: the BEEF written alone.
+    pub fn plain(beef: &[u8]) -> &[u8] {
+        match beef.strip_prefix(&bsv_sdk::transaction::ATOMIC_BEEF.to_le_bytes()[..]) {
+            Some(rest) => &rest[32..],
+            None => beef,
+        }
     }
 
     /// A BEEF holding ONE transaction proven by a one-leaf BUMP at
@@ -443,8 +475,8 @@ pub(crate) mod test_support {
         .unwrap();
         let mut beef = Beef::new();
         beef.merge_bump(bump);
-        beef.merge_transaction(tx);
-        (beef.to_binary().unwrap(), txid)
+        beef.merge_transaction(tx.clone());
+        (named(&tx, &beef.to_binary().unwrap()), txid)
     }
 
     /// A transaction with no input, paying `outputs` (satoshis, script
@@ -472,8 +504,8 @@ pub(crate) mod test_support {
     }
 
     /// A BEEF of `txs` in order, the FIRST proven by a one-leaf BUMP at
-    /// `PROOF_HEIGHT` when `proven` (so its txid is the root). Returns the
-    /// bytes and the first transaction's txid.
+    /// `PROOF_HEIGHT` when `proven` (so its txid is the root), the Atomic
+    /// prefix naming the last. Returns the bytes and the first transaction's txid.
     pub fn beef_of(txs: &[&Transaction], proven: bool) -> (Vec<u8>, String) {
         let mut beef = Beef::new();
         let root = txs[0].id();
@@ -493,7 +525,8 @@ pub(crate) mod test_support {
             beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0))
                 .unwrap();
         }
-        (beef.to_binary().unwrap(), root)
+        let subject = txs[txs.len() - 1];
+        (named(subject, &beef.to_binary().unwrap()), root)
     }
 
     pub fn our_script() -> String {
@@ -785,46 +818,36 @@ mod tests {
         );
     }
 
-    /// The output check reads the subject of a plain BEEF (the last
-    /// transaction) and of an Atomic BEEF (the named one) alike.
+    /// The output check and the subject's txid read the transaction the Atomic
+    /// prefix names, and a BEEF with no prefix is the payer's to send again.
     #[test]
-    fn test_output_check_reads_the_subject_of_plain_and_atomic_beef() {
+    fn the_output_check_and_the_subjects_txid_read_the_named_transaction() {
         let parent = spending(&rootless(&[(1, vec![0x52])]), &[(1000, OP_TRUE.to_vec())]);
         let subject = spending(&parent, &[(1000, our_script_bytes())]);
-        let (plain, _) = beef_of(&[&parent, &subject], true);
-        let mut beef = bsv_sdk::transaction::Beef::from_binary(&plain).unwrap();
-        let atomic = beef.to_binary_atomic(subject.txid()).unwrap();
-        for bytes in [plain, atomic] {
-            let verdict = verify_payment_output(
+        let (atomic, _) = beef_of(&[&parent, &subject], true);
+        let check = |bytes: &[u8]| {
+            verify_payment_output(
                 SERVER_KEY,
                 &sender_identity(),
                 "prefix",
                 "suffix",
-                &bytes,
+                bytes,
                 0,
                 1000,
             )
-            .unwrap();
-            assert_eq!(verdict, PaymentVerdict::Verified { satoshis: 1000 });
-        }
-    }
-
-    #[test]
-    fn payment_subject_txid_selects_the_atomic_name_or_last_plain_transaction() {
-        let first = spending(&rootless(&[(1, vec![0x52])]), &[(1000, OP_TRUE.to_vec())]);
-        let last = spending(&first, &[(999, OP_TRUE.to_vec())]);
-        let (plain, _) = beef_of(&[&first, &last], true);
-        assert_eq!(payment_subject_txid(&plain).unwrap(), last.id());
-        let mut beef = bsv_sdk::transaction::Beef::from_binary(&plain).unwrap();
-        let atomic = beef.to_binary_atomic(first.txid()).unwrap();
-        assert_eq!(payment_subject_txid(&atomic).unwrap(), first.id());
-        for bytes in [&plain, &atomic] {
-            let txid = payment_subject_txid(bytes).unwrap();
-            assert_eq!(txid.len(), 64);
-            assert!(txid
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-        }
+            .unwrap()
+        };
+        assert_eq!(check(&atomic), PaymentVerdict::Verified { satoshis: 1000 });
+        assert_eq!(payment_subject_txid(&atomic).unwrap(), subject.id());
+        let first = named(&parent, &atomic);
+        assert!(matches!(check(&first), PaymentVerdict::WrongScript { .. }));
+        assert_eq!(payment_subject_txid(&first).unwrap(), parent.id());
+        let refusal = UnverifiableReason::NotAtomic;
+        assert_eq!(payment_subject_txid(plain(&atomic)), Err(refusal.clone()));
+        assert_eq!(
+            check(plain(&atomic)),
+            PaymentVerdict::Unverifiable { reason: refusal }
+        );
         assert!(matches!(
             payment_subject_txid(&[]),
             Err(UnverifiableReason::MalformedTransaction(_))

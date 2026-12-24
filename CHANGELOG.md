@@ -3,7 +3,89 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Adapter 0.8.2 (unreleased)
+## Core 0.5.2 and adapter 0.8.3 (unreleased)
+
+The exported payment check judges a payment's scripts under the node's word of the spend's era and settles an
+unproven coin's era (core 0.5.2, its changelog). No public signature moves. The adapter's own paying route,
+`process_payment_with_storage*`, takes and refuses what it did; the texts of its refusals change (below).
+
+- Both crates require `bsv-rs = "0.9.15"` (caret; the core required 0.9.5 and the adapter 0.9.6). A host whose lock
+  holds an earlier 0.9 runs `cargo update -p bsv-rs`; a host that pins one exactly moves its pin.
+- CHANGE OF BEHAVIOUR: a payment is Atomic BEEF (BRC-95) at every door that reads one. `verify_brc29_payment` and its
+  family, `verify_brc29_payment_output`, `verify_brc29_payment_structural_only` and the core's `payment_subject_txid`
+  answer a V1 or V2 BEEF with no Atomic prefix `UnverifiableReason::NotAtomic`, 400 `ERR_PAYMENT_INVALID`, before any of
+  it is read, a header is asked or anything is stored, the quote kept: "the payment is a BEEF that does not name its
+  transaction: send the same payment as Atomic BEEF (BRC-95), the form a BRC-100 wallet's createAction returns". A payer
+  whose wallet answers `createAction` with Atomic BEEF changes nothing; one that sends a plain BEEF sends the same
+  payment in that form. The stock paying route already took Atomic BEEF alone. `ERR_SUBJECT_NOT_LAST` and
+  `ERR_SUBJECT_NOT_DETERMINED` stay for a host's match and are answered by no door of this crate.
+- A payment that gives an input's parent by its id alone is not judged, 422 `ERR_NOT_JUDGED` with the cause `other`,
+  the transaction and the input: present the same payment again with that transaction's bytes.
+- No text of a refusal asks a payer to pay again where the payment may still be taken. Changed: the 409
+  `ERR_PAYMENT_REPLAYED` of `payment_prefix_gate` ("This payment is already being processed or was already used. It is
+  not taken twice. Do not pay again for the same request: ask this service what became of it."), both answers to a
+  prefix another transaction used, a wallet error's `ERR_PAYMENT_FAILED`, a prefix that does not verify, and the
+  descriptions of a payment not judged for its size, a script's memory or a script's work. Codes, statuses and the
+  other members are unchanged; a host or client that matches a description's text reads it again.
+- A coin's era not settled reads, in words, "the coin's creator is not proven, and the eras its height can lie in read
+  the coin differently: present the same payment again with the creator's proof, or once the creator is mined"; the
+  code and the cause are what a host matches.
+
+- `verify_brc29_payment` and its family answer as the core's check does: the check never takes what the node's
+  standard word refuses (400 `ERR_PAYMENT_INVALID`). Where it cannot settle a coin's era (a coin whose height can lie
+  on both sides of an activation and whose readings differ there, or one whose height can lie before Genesis, such as
+  a coin proven before Genesis spent through an unproven parent) it answers not judged, 422 `ERR_NOT_JUDGED`, for a
+  payment the node may take: the host asks the wallet's door. A spend the node takes is otherwise taken.
+- `UnverifiableReason::NotJudged` is 422 `ERR_NOT_JUDGED` (`PaymentVerifyError::is_not_judged`; its cause in
+  `UnverifiableReason::node_answer`). Not judged here means ask the wallet's door: hand the payment to
+  `internalizeAction`, do not refuse the buyer on it.
+- `PaymentVerifyError::node_answer_body()`, additive: the JSON body of an answer that carries the wallet server's
+  wire: `status`, `code`, `description` and `data` (`code`, `cause`, `txid`, `input`, and `lockTime` for
+  `ERR_NOT_FINAL` or `coinbaseHeight` for `ERR_IMMATURE_COINBASE`, the server's members).
+- Every proof's root is asked of the header service before any script is run, and a root it does not carry is
+  `RootMismatch` (400) or, where it cannot answer, `HeaderLookupFailed` (503), as for a payment it would take: a
+  refused spend, a memory or work decline (422) and a coinbase's depth (503) are answered only on checked heights.
+  The bytes' own words (invalid bytes, the subject's place, a wrong or short output, a missing proof, the size) come
+  first, before any script runs, with no header asked. A payment whose bytes and output pass costs one header request
+  a distinct root, asked once, whatever its scripts do.
+- `UrlHeaderService` answers the tip's height in one request (`findChainTipHeaderHex`) where only the spend's era is
+  in question; the tip with its median time (12 requests) is asked only for a lock time or a coinbase's depth.
+- `UrlHeaderService::with_chain_params` names another chain than mainnet, the default; a testnet host sets it. Every
+  function that takes a `header_url`, and the lookup closure's door, judges under mainnet's activation heights: a
+  host on another chain passes its own service to `verify_brc29_payment_verdict`, or for a byte source to
+  `verify_brc29_payment_source_with_header_service`.
+- `HostHeaderService`, additive: a host's header service reached through a service binding.
+  `HostHeaderService::resolve(env, binding, header_url)` takes the binding where the configuration declares it and the
+  URL otherwise; the requests and the reading of every answer are `UrlHeaderService`'s. The README shows the
+  configuration.
+- `verify_brc29_payment_source_with_header_service`, additive: `verify_brc29_payment_source_with_limits` with
+  `service: Option<&H>` (`H: HeaderService + ?Sized`) in place of `header_url`, the same `VerifiedPayment` and the same
+  refusals. A host passes its `HostHeaderService`, or a header service of its own, for a byte source.
+- A host with no header service meets no change at the full check: `NoHeaderService`, 500. One that calls
+  `verify_brc29_payment_structural_only` meets one: a BEEF with no Atomic prefix is `NotAtomic`, 400 (above).
+- A host that holds the expected locking script and not the server's key calls the same check
+  (`core::verify_brc29_script_payment_stream_with_limits`), and the library's typed refusal travels beside the word
+  (`PaymentRefusal`, `ReaderRefusal`, `TipAnswer`, re-exported beside `PaymentVerdict`). The adapter's own doors
+  answer as before. The core names `getrandom` 0.4, as bsv-rs does; the adapter's own line is unchanged.
+- The core's payment cases, the stack's coin-era rows and the check's properties are one kit a host runs through its
+  own door (`core::conformance::payment`, feature `conformance`).
+- Correction to 0.8.2's line on the typed storage error. `Answered` is the storage server's verified word for this
+  call. A host ends a payment's record only on a credit; a refusal's code chooses what the host tells its buyer, never
+  the record's end. For the wallet storage server's codes (`bsv-wallet-infra-cloudflare` v0.8.5), from
+  `internalizeAction`:
+
+  | `data.code` | stored | a host |
+  |---|---|---|
+  | `ERR_SPEND_REFUSED` | nothing | the server judged the transaction `data.txid` names under the network's relay rules, which refuse it as presented. Where it is the payment or one the payment rests on, a new payment may be asked for, and this payment's record (its txid) is kept; where it is another transaction of the bundle, the same payment is presented again without it, never a new one |
+  | `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE` | nothing | present THE SAME payment again, never a new one |
+  | `ERR_NOT_JUDGED` | nothing | no verdict, `data.cause` says why: never replaced by a new payment on this answer alone; the same payment again once its cause can change |
+  | `ERR_TX_REFUSED` | the payment may be | handle it as `NoAnswer`: the same payment again, never a second one |
+  | none: a refused argument (`-32602`) | nothing | present the same payment again once it is whole, or with the argument corrected, never a new one |
+  | none: an internal error (`-32603`) | the payment may be | handle it as `NoAnswer`: the same payment again, never a second one |
+
+  A code not in this table is handled as `NoAnswer` until its meaning at the server is read.
+
+## Adapter 0.8.2 - 2026-12-17
 
 A storage call's failure can be read typed, from a reply verified as the storage server's, and a claim's release is
 bound to the attempt that took it. No public signature, type, variant or field of 0.8.1 moves; the core is 0.5.1; the
@@ -25,7 +107,8 @@ token-less prefix take (below).
   whole), and reads `data_code()`, `data_cause()`, `data_refusal()`, `data_txid()`, `data_input()`; a code or a cause
   this crate has never seen, and `input: null`, are read. A host tells "refused, not taken" (`Answered`) from "no
   answer, may be taken" (`NoAnswer`) by the variant, never by an error's text: `NoAnswer`'s text may carry bytes of a
-  reply that was not verified.
+  reply that was not verified. (Corrected in 0.8.3: `Answered` is the server's verified word for this call; whether a
+  refusal is final is the meaning of its code at the server, tabled under 0.8.3.)
 - The untyped calls are unchanged: they read a reply as 0.8.1 does, verify nothing, and answer the same result and
   the same error, byte for byte; the typed calls are the verified ones. `AuthCloudflareError::from(StorageCallError)`
   gives the error the untyped call answers for the same reply (`NoAnswer` carries it; `Answered` is its

@@ -44,6 +44,10 @@ use bsv_sdk::transaction::{
 };
 use serde_json::{json, Value};
 
+#[path = "support/vectors.rs"]
+mod vectors;
+use vectors::presented;
+
 const PINNED: &str = include_str!("../conformance/brc29-payment-vectors.json");
 /// SHA-256 of the pinned copy: the owner's file (blob `8eede32d` of the
 /// stack review repository), byte for byte.
@@ -102,7 +106,7 @@ fn lookup_answer(lookup: &Value, height: u32) -> Result<String, String> {
 /// other stage through `verify_brc29_payment_with_header_lookup` with the
 /// case's lookup.
 async fn run_case(case: &Value) -> Outcome {
-    let tx = hex::decode(s(&case["transaction"], "beef_hex")).unwrap();
+    let tx = presented(case);
     let server_key = s(case, "server_private_key");
     let sender = s(case, "sender_identity_key");
     let prefix = s(case, "derivation_prefix");
@@ -323,7 +327,7 @@ async fn every_brc29_vector_gives_its_word() {
         // check alone on every `stage: "output"` case and must get the same
         // word.
         if s(case, "stage") == "output" {
-            let tx = hex::decode(s(&case["transaction"], "beef_hex")).unwrap();
+            let tx = presented(case);
             let pure = verify_brc29_payment_output(
                 s(case, "server_private_key"),
                 s(case, "sender_identity_key"),

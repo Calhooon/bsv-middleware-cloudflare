@@ -59,8 +59,10 @@ pub enum PaymentVerdict {
     /// answer for) is answered 5xx with the quote kept, since the payment
     /// may be good and only the check is missing; the payer's side (invalid
     /// bytes, a refused spend, no proof, a key that does not derive, a
-    /// missing output) is answered 4xx with the quote kept, since the payer
-    /// must send another payment. The one `Unverifiable` a host may serve on
+    /// missing output) is answered 4xx with the quote kept. A transaction not
+    /// final yet or a coinbase not matured is presented again, the same
+    /// payment, once it is; what a host may say of each refusal is
+    /// [`UnverifiableReason::node_answer`]'s code. The one `Unverifiable` a host may serve on
     /// is [`UnverifiableReason::RootsUnchecked`], and only through the
     /// opt-out that names it
     /// ([`verify_brc29_payment_structural_only`](crate::verify_brc29_payment_structural_only)).
@@ -110,10 +112,13 @@ pub enum UnverifiableReason {
     /// The BEEF's bytes are well formed up to `offset` and the script
     /// interpreter refused a spend of an unproven transaction: an input
     /// that does not unlock the parent output the BEEF carries, a parent
-    /// output that is not there to spend, or a transaction worth more than
-    /// its inputs, or a local evaluator decline under a work resource bound
-    /// (not a script validity judgment). The payer's side. A decline under a
-    /// memory bound is [`MemoryNotJudged`](Self::MemoryNotJudged), not this.
+    /// output that is not there to spend, or a transaction that breaks a rule
+    /// of its own (worth more than its inputs, not final, a coinbase not
+    /// matured). A judgment, the payer's side: nothing this check did not
+    /// judge is this reason. A decline under a memory bound is
+    /// [`MemoryNotJudged`](Self::MemoryNotJudged), under a work bound
+    /// [`WorkNotJudged`](Self::WorkNotJudged), and an input whose parent the
+    /// payment gives by its id alone [`NotJudged`](Self::NotJudged).
     SpendRefused {
         /// The offset of the input (or of the transaction, for the value
         /// rule).
@@ -137,10 +142,10 @@ pub enum UnverifiableReason {
     /// unless the host named another. The bound is a bound of this host, not
     /// a rule of the chain, so this is no verdict on the payment: the script
     /// was not judged. The reference verifier runs under no such ceiling and
-    /// names no budget here. The ways out, the first free: present this
+    /// names no budget here. The way out: present this
     /// payment again once `txid` has its proof (when `txid` is the payment
-    /// itself, once it is mined), or pay with other coins. A refusal (fail
-    /// closed), never served, never server-side;
+    /// itself, once it is mined). Never served (fail
+    /// closed), never server-side;
     /// [`is_memory_decline`](Self::is_memory_decline) names it. Its text is
     /// the description a host gives the payer. A decline under a WORK bound
     /// is [`WorkNotJudged`](Self::WorkNotJudged).
@@ -165,12 +170,12 @@ pub enum UnverifiableReason {
     /// NOT JUDGED: this host declined work for the script of an input of an
     /// unproven transaction in the payment's BEEF (the payment itself, or an
     /// ancestor the BEEF carries without a proof), under the work bound the
-    /// host named (bsv-rs's `NotJudgedCause::WorkBudgetExceeded` or
-    /// `TransactionWorkBudgetExceeded`). The bound is a bound of this host,
+    /// host named (bsv-rs's `NotJudgedCause::WorkBudgetExceeded`,
+    /// `TransactionWorkBudgetExceeded` or `StreamWorkBudgetExceeded`). The bound is a bound of this host,
     /// not a rule of the chain, so this is no verdict on the payment: the
-    /// script was not judged. The ways out, the first free: present this
-    /// payment again once `txid` has its proof, or pay with other coins. A
-    /// refusal (fail closed), never served, never server-side;
+    /// script was not judged. The way out: present this
+    /// payment again once `txid` has its proof.
+    /// Never served (fail closed), never server-side;
     /// [`is_work_decline`](Self::is_work_decline) names it. Its text is the
     /// description a host gives the payer.
     WorkNotJudged {
@@ -253,7 +258,15 @@ pub enum UnverifiableReason {
         /// How many distinct roots went unchecked.
         roots: usize,
     },
-    /// The door's own answer to a BEEF with no Atomic prefix whose
+    /// The payment is a BEEF (V1 or V2) with no Atomic prefix (BRC-95), so it
+    /// does not name its own transaction. Nothing of it is read, no header is
+    /// asked, and the bytes are never rewritten. The payer's side: send the
+    /// same payment as Atomic BEEF. The adapter answers it 400
+    /// `ERR_PAYMENT_INVALID`.
+    NotAtomic,
+    /// Not answered by a door of this crate since 0.5.2, which refuses a
+    /// BEEF with no Atomic prefix as [`NotAtomic`](Self::NotAtomic) first; kept
+    /// for a host's match. The answer to a BEEF with no Atomic prefix whose
     /// transaction written last is spent by an unproven entry of the same
     /// BEEF (an input of that entry names it, whichever output), by the
     /// reader's own answer (bsv-rs's `LastEntrySpend::UnprovenSpender`). The
@@ -269,7 +282,9 @@ pub enum UnverifiableReason {
         /// (display hex).
         spent_by: String,
     },
-    /// The door's own answer to a BEEF with no Atomic prefix for which the
+    /// Not answered by a door of this crate since 0.5.2, as
+    /// [`SubjectNotLast`](Self::SubjectNotLast). The answer to a BEEF with no
+    /// Atomic prefix for which the
     /// reader cannot tell whether another entry spends the transaction
     /// written last (bsv-rs's `LastEntrySpend::NotDetermined`): at these
     /// doors, a transaction written last whose txid is also written earlier
@@ -284,13 +299,42 @@ pub enum UnverifiableReason {
         /// (`LastEntryUndetermined`, e.g. `RepeatedLastEntry`).
         reason: String,
     },
+    /// NOT JUDGED HERE: this check did not settle a spend of an input of an
+    /// unproven transaction in the payment's BEEF under the node's word of
+    /// the spend's era; `cause` says why, in the wallet server's word
+    /// ([`crate::node_word`]): `beforeGenesis` (the coin, the spend, or the
+    /// interval the coin's era can lie in, reaches before Genesis),
+    /// `coinEraUnsettled` (the coin's creator is not proven, and its
+    /// readings across the eras its height can lie in differ), `memoryBudget`,
+    /// `workBudget`, `needsTip` or `other`. No verdict on the payment: a host
+    /// does not refuse its buyer on it; it asks the wallet's door (the
+    /// storage server's `internalizeAction`, which judges the payment
+    /// whole). Never served, never server-side;
+    /// [`is_not_judged`](Self::is_not_judged) names it, and
+    /// [`node_answer`](Self::node_answer) carries its wire.
+    NotJudged {
+        /// The offset of the input in the payment's bytes, where the reader
+        /// named one; 0 where the settlement after the reading names it.
+        offset: u64,
+        /// The spending transaction (display hex).
+        txid: String,
+        /// The input.
+        input: Option<u32>,
+        /// The cause's word on the wire.
+        cause: &'static str,
+        /// The cause in words.
+        detail: String,
+    },
 }
 
 impl UnverifiableReason {
     /// `true` when the server, not the payment, is why it cannot be
     /// verified: [`HeaderLookupFailed`](Self::HeaderLookupFailed) or missing mining context.
     /// A host answers a server-side reason 5xx with the quote kept (retry
-    /// the same payment) and every other reason 4xx (send another payment).
+    /// the same payment) and every other reason 4xx. No reason but a spend
+    /// refused ([`node_answer`](Self::node_answer) `ERR_SPEND_REFUSED`), of
+    /// the payment itself or of one it rests on, ends the payment: under every
+    /// other the payer presents the same payment again, whole.
     pub fn is_server_side(&self) -> bool {
         matches!(
             self,
@@ -320,6 +364,88 @@ impl UnverifiableReason {
     /// `ERR_PAYMENT_SIZE`), never as a payment the payer must discard.
     pub fn is_size_decline(&self) -> bool {
         matches!(self, Self::SizeNotJudged { .. })
+    }
+
+    /// `true` for [`NotJudged`](Self::NotJudged) alone: this check did not
+    /// settle a spend under the node's word. No verdict on the payment: a
+    /// host asks the wallet's door, and does not refuse its buyer on it.
+    pub fn is_not_judged(&self) -> bool {
+        matches!(self, Self::NotJudged { .. })
+    }
+
+    /// The spend's answer in the wallet server's words, where this reason is
+    /// one: `ERR_SPEND_REFUSED` for a spend the node's word refuses,
+    /// `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, or `ERR_NOT_JUDGED` with
+    /// its cause (this host's memory or work bound, a check only a tip
+    /// settles with no tip, an era not settled), each with the transaction
+    /// and the input; `None` for every reason that is not a spend's.
+    pub fn node_answer(&self) -> Option<crate::node_word::NodeAnswer> {
+        use crate::node_word as w;
+        let answer = |code, cause, txid: &String, input: &Option<u32>| {
+            Some(w::NodeAnswer {
+                code,
+                cause,
+                txid: txid.clone(),
+                input: *input,
+                lock_time: None,
+                coinbase_height: None,
+            })
+        };
+        match self {
+            Self::SpendRefused {
+                txid, input, why, ..
+            } => {
+                // The reader's refusal as this crate words it (`{why:?}`):
+                // the figure after the field's name.
+                let figure = |field: &str| {
+                    why.split_once(field).map(|(_, rest)| {
+                        rest.chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect::<String>()
+                    })
+                };
+                if why.starts_with("NonFinal") {
+                    return Some(w::NodeAnswer {
+                        code: w::NOT_FINAL_CODE,
+                        cause: None,
+                        txid: txid.clone(),
+                        input: None,
+                        lock_time: figure("lock_time: ").and_then(|n| n.parse().ok()),
+                        coinbase_height: None,
+                    });
+                }
+                if why.starts_with("PrematureCoinbase") {
+                    return Some(w::NodeAnswer {
+                        code: w::IMMATURE_COINBASE_CODE,
+                        cause: None,
+                        txid: txid.clone(),
+                        input: *input,
+                        lock_time: None,
+                        coinbase_height: figure("height: ").and_then(|n| n.parse().ok()),
+                    });
+                }
+                answer(w::SPEND_REFUSED_CODE, None, txid, input)
+            }
+            Self::MemoryNotJudged { txid, input, .. } => {
+                answer(w::NOT_JUDGED_CODE, Some(w::MEMORY_BUDGET), txid, input)
+            }
+            Self::WorkNotJudged { txid, input, .. } => {
+                answer(w::NOT_JUDGED_CODE, Some(w::WORK_BUDGET), txid, input)
+            }
+            Self::MiningContextUnavailable {
+                txid, input, check, ..
+            } => {
+                let cause = match check.as_str() {
+                    "Finality" | "CoinbaseMaturity" => w::NEEDS_TIP,
+                    _ => w::OTHER,
+                };
+                answer(w::NOT_JUDGED_CODE, Some(cause), txid, input)
+            }
+            Self::NotJudged {
+                txid, input, cause, ..
+            } => answer(w::NOT_JUDGED_CODE, Some(cause), txid, input),
+            _ => None,
+        }
     }
 }
 
@@ -357,7 +483,7 @@ impl fmt::Display for UnverifiableReason {
                 }
                 write!(
                     f,
-                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
                 )
             }
             Self::WorkNotJudged {
@@ -370,7 +496,7 @@ impl fmt::Display for UnverifiableReason {
                 }
                 write!(
                     f,
-                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors), under this host's work resource bound ({cause}): a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors), under this host's work resource bound ({cause}): a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
                 )
             }
             Self::SizeNotJudged { size, budget } => {
@@ -380,9 +506,13 @@ impl fmt::Display for UnverifiableReason {
                 }
                 write!(
                     f,
-                    ": a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+                    ": a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it."
                 )
             }
+            Self::NotAtomic => write!(
+                f,
+                "the payment is a BEEF that does not name its transaction: send the same payment as Atomic BEEF (BRC-95), the form a BRC-100 wallet's createAction returns"
+            ),
             Self::SubjectNotLast { last, spent_by } => write!(
                 f,
                 "This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before it, spends it."
@@ -400,6 +530,23 @@ impl fmt::Display for UnverifiableReason {
                 write!(
                     f,
                     " Write each transaction once with the payment last, or name the payment with an Atomic prefix."
+                )
+            }
+            Self::NotJudged {
+                txid,
+                input,
+                cause,
+                detail,
+                ..
+            } => {
+                write!(f, "Not judged here ({cause}): ")?;
+                match input {
+                    Some(input) => write!(f, "input {input} of transaction {txid}")?,
+                    None => write!(f, "transaction {txid}")?,
+                }
+                write!(
+                    f,
+                    ": {detail}. No verdict on the payment: do not pay a second time for it."
                 )
             }
             Self::MalformedTransaction(e) => write!(f, "payment transaction unreadable: {e}"),
@@ -437,6 +584,130 @@ pub struct VerifiedPayment {
     pub satoshis: u64,
     /// The subject transaction's txid (display hex).
     pub txid: String,
+}
+
+/// A refusal of the full check, as
+/// [`verify_brc29_script_payment_stream_with_limits`](crate::verify_brc29_script_payment_stream_with_limits)
+/// answers it: the word, exactly as the doors that take the server's key
+/// answer it, and beside it the value bsv-rs's reader answered with, typed,
+/// where the word carries that value as text.
+///
+/// The text in `verdict` is rendered from `typed` in one place
+/// ([`ReaderRefusal::reason`]): where `typed` is `Some(t)`, `verdict` is
+/// `Unverifiable { reason: t.reason() }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PaymentRefusal {
+    /// The word: never [`PaymentVerdict::Verified`].
+    pub verdict: PaymentVerdict,
+    /// The reader's own value behind the word; `None` where the word
+    /// carries none of the reader's values as text (a wrong script, an
+    /// underpayment, a root the headers do not carry, a lookup that failed,
+    /// a size decline, an era not settled, ...).
+    pub typed: Option<ReaderRefusal>,
+}
+
+/// The reader's refusal of a payment in bsv-rs's own types: what
+/// [`UnverifiableReason`] carries as text. Each value renders to the reason
+/// the word carries with [`reason`](Self::reason). Transaction ids are the
+/// reader's 32 bytes in wire order (their display hex is the word's).
+///
+/// Non-exhaustive: a value may be added in a minor release, so a match on
+/// it carries a catch-all arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReaderRefusal {
+    /// The bytes are invalid: [`UnverifiableReason::InvalidBeef`].
+    Invalid(bsv_sdk::transaction::Refusal),
+    /// The reader judged a spend and refused it:
+    /// [`UnverifiableReason::SpendRefused`].
+    Spend {
+        /// The offset of the input (or of the transaction).
+        offset: u64,
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// Why, as the reader answered.
+        why: bsv_sdk::transaction::beef_stream::SpendRefusal,
+    },
+    /// The reader stopped at a spend it did not judge, valid or invalid: a
+    /// parent the payment gives by its id alone
+    /// (`SpendRefusal::ParentIsTxidOnly`) or a refusal a later release of the
+    /// reader adds, [`UnverifiableReason::NotJudged`] with the cause `other`;
+    /// or a decline under the host's work bound,
+    /// [`UnverifiableReason::WorkNotJudged`]. Never a refusal of the payment.
+    Declined {
+        /// The offset of the input (or of the transaction).
+        offset: u64,
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// What the reader answered.
+        why: bsv_sdk::transaction::beef_stream::SpendRefusal,
+    },
+    /// A check that only a mining tip settles, with no tip in hand:
+    /// [`UnverifiableReason::MiningContextUnavailable`].
+    Context {
+        /// The offset of the check.
+        offset: u64,
+        /// The spending transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// The check.
+        check: bsv_sdk::transaction::beef_stream::MiningCheck,
+        /// What the header source answered when the check asked it for the
+        /// tip. The check's answer is the same either way.
+        tip: TipAnswer,
+    },
+    /// The interpreter declined memory under this host's per-stack budget:
+    /// [`UnverifiableReason::MemoryNotJudged`].
+    Memory {
+        /// The offset of the input.
+        offset: u64,
+        /// The transaction whose script was running.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input, when one is named.
+        input: Option<u32>,
+        /// The interpreter's limit as it reported it.
+        limit: bsv_sdk::script::ScriptResourceLimit,
+        /// The budget in force at the door, in bytes (the word's `budget`).
+        budget: u64,
+    },
+    /// The reader did not judge an input:
+    /// [`UnverifiableReason::WorkNotJudged`] under the host's work bound,
+    /// else [`UnverifiableReason::NotJudged`].
+    NotJudged {
+        /// The offset of the input.
+        offset: u64,
+        /// The transaction.
+        txid: bsv_sdk::primitives::Hash32,
+        /// The input.
+        input: u32,
+        /// The reader's cause.
+        cause: bsv_sdk::script::NotJudgedCause,
+    },
+}
+
+/// What the header source answered when the check asked it for the mining
+/// tip ([`HeaderService::mining_tip`](crate::HeaderService::mining_tip), or
+/// [`HeaderService::tip_height`](crate::HeaderService::tip_height) where only
+/// the spend's era needed the tip). Both "named no tip" and "could not
+/// answer" leave the check with no tip, and the check answers alike; the
+/// difference is the host's to report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TipAnswer {
+    /// The check did not ask for the tip.
+    NotAsked,
+    /// The source named a tip.
+    Named,
+    /// The source answered that it names no tip (`Ok(None)`).
+    NotNamed,
+    /// The source could not answer (`Err`).
+    Unanswered,
 }
 
 impl PaymentVerdict {
@@ -551,6 +822,11 @@ pub enum PaymentFault {
     /// host that streams a body will meet. Says nothing about the payment
     /// and is never an acceptance.
     Source(String),
+    /// The expected locking script the host passed
+    /// ([`verify_brc29_script_payment_stream_with_limits`](crate::verify_brc29_script_payment_stream_with_limits))
+    /// is empty, not hexadecimal or of odd length: found before a byte of the
+    /// payment is read. Fix the call.
+    ExpectedScript(String),
 }
 
 impl fmt::Display for PaymentFault {
@@ -561,6 +837,13 @@ impl fmt::Display for PaymentFault {
             }
             PaymentFault::Source(msg) => {
                 write!(f, "The payment's byte source failed: {}", msg)
+            }
+            PaymentFault::ExpectedScript(msg) => {
+                write!(
+                    f,
+                    "The expected locking script this host passed is unusable: {}",
+                    msg
+                )
             }
         }
     }
@@ -719,6 +1002,105 @@ mod tests {
         );
     }
 
+    /// Words that ask a payer for a new payment. A text may deny one ("do not
+    /// pay again"); none asks for it.
+    fn asks_for_a_new_payment(text: &str) -> bool {
+        let text = text.to_lowercase().replace("do not pay again", "");
+        [
+            "other coins",
+            "another payment",
+            "ask for a new",
+            "fresh challenge",
+            "fresh quote",
+            "new transaction",
+            "pay again",
+        ]
+        .iter()
+        .any(|words| text.contains(words))
+    }
+
+    /// A refusal and a decline that do not end the payment tell the payer
+    /// nothing that asks for a new one: every reason's text, by the reason.
+    #[test]
+    fn no_reasons_text_asks_for_a_new_payment() {
+        let txid = || "ab".repeat(32);
+        let reasons = [
+            lookup_failed(),
+            UnverifiableReason::MiningContextUnavailable {
+                offset: 1,
+                txid: txid(),
+                input: Some(0),
+                check: "Finality".into(),
+            },
+            UnverifiableReason::InvalidBeef {
+                offset: 1,
+                kind: "Truncated".into(),
+                reason: "cut".into(),
+            },
+            UnverifiableReason::SpendRefused {
+                offset: 1,
+                txid: txid(),
+                input: None,
+                why: "NonFinal { lock_time: 9 }".into(),
+            },
+            UnverifiableReason::MemoryNotJudged {
+                offset: 1,
+                txid: txid(),
+                input: Some(0),
+                resource: "Stack".into(),
+                budget: 1,
+                attempted: 2,
+            },
+            UnverifiableReason::WorkNotJudged {
+                offset: 1,
+                txid: txid(),
+                input: Some(0),
+                cause: "work".into(),
+            },
+            UnverifiableReason::SizeNotJudged {
+                size: Some(2),
+                budget: 1,
+            },
+            UnverifiableReason::SizeNotJudged {
+                size: None,
+                budget: 1,
+            },
+            UnverifiableReason::NotJudged {
+                offset: 0,
+                txid: txid(),
+                input: Some(0),
+                cause: "coinEraUnsettled",
+                detail: "the eras differ".into(),
+            },
+            UnverifiableReason::MalformedTransaction("cut".into()),
+            UnverifiableReason::NoTransaction,
+            UnverifiableReason::OutputMissing {
+                output_index: 1,
+                output_count: 1,
+            },
+            UnverifiableReason::KeyDerivation("bad".into()),
+            UnverifiableReason::NoProof { txid: txid() },
+            UnverifiableReason::RootsUnchecked {
+                satoshis: 1,
+                roots: 1,
+            },
+            UnverifiableReason::SubjectNotLast {
+                last: txid(),
+                spent_by: txid(),
+            },
+            UnverifiableReason::SubjectNotDetermined {
+                last: txid(),
+                reason: "RepeatedLastEntry".into(),
+            },
+        ];
+        let asking: Vec<String> = reasons
+            .iter()
+            .map(ToString::to_string)
+            .filter(|text| asks_for_a_new_payment(text))
+            .collect();
+        assert!(asking.is_empty(), "{asking:#?}");
+    }
+
     #[test]
     fn display_names_the_fact() {
         let s = PaymentVerdict::Underpaid {
@@ -781,7 +1163,7 @@ mod tests {
         assert!(!decline.is_server_side_unverifiable());
         assert_eq!(
             decline.to_string(),
-            "Payment not verified: Not judged: this host declined memory for the script of input 2 of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof, or pay with other coins."
+            "Payment not verified: Not judged: this host declined memory for the script of input 2 of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
         );
         // The input not known: "a script of transaction", nothing else moves.
         assert_eq!(
@@ -794,7 +1176,7 @@ mod tests {
                 attempted: 1_000_002,
             }
             .to_string(),
-            "Not judged: this host declined memory for a script of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof, or pay with other coins."
+            "Not judged: this host declined memory for a script of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
         );
         assert!(!PaymentVerdict::Unverifiable {
             reason: lookup_failed()
@@ -811,7 +1193,7 @@ mod tests {
         assert!(!decline.is_size_decline());
         assert_eq!(
             size.to_string(),
-            "Payment not verified: Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            "Payment not verified: Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it."
         );
         assert_eq!(
             UnverifiableReason::SizeNotJudged {
@@ -819,7 +1201,7 @@ mod tests {
                 budget: 614_400,
             }
             .to_string(),
-            "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it."
         );
         let s = UnverifiableReason::NoProof { txid: "cd".into() }.to_string();
         assert!(s.contains("cd") && s.contains("no merkle proof"), "{s}");

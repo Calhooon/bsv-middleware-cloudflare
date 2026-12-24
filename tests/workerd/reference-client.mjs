@@ -40,7 +40,7 @@ const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
 const here = dirname(fileURLToPath(import.meta.url))
 const DOOR = 'http://door.test'
 const PRICE = 100
-const WALLET_ERROR = 'The payment could not be accepted. Nothing was served. Present this same payment again; if it is refused again, ask for a new challenge and pay with a new transaction. The payment already sent is the host\'s to settle or return.'
+const WALLET_ERROR = 'The payment could not be accepted. Nothing was served. Present this same payment again, and do not pay a second time for it: the payment already sent is the host\'s to settle or return.'
 
 /** An OP_RETURN output of `n` bytes: room to make a payment large. */
 function padding (n) {

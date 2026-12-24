@@ -18,6 +18,16 @@
 //!   token-less claim, the release with no token, and the claim again: a
 //!   label ending in `#` and 32 lowercase hex characters, and one holding
 //!   `#` elsewhere.
+//! - `GET /node-word` runs, in this isolate, the core's payment kit
+//!   (`bsv_middleware_core::conformance::payment::run`): every rule of the
+//!   node's word that decides a spend by the era or the forks, the two
+//!   locks the eras read differently on an unproven coin, the stack's
+//!   coin-era rows (each row's verdict, the eras its coin is read under and
+//!   the spend height judged at), a proof's root not carried, carried and
+//!   not answered, and properties (i) and (ii); through the door that takes
+//!   the server's key and through the door that takes the expected script;
+//!   and answers each verdict beside the one wanted, and how many cases the
+//!   two doors answered alike.
 
 use std::cell::Cell;
 
@@ -25,7 +35,12 @@ use bsv_middleware_cloudflare::payment_claims::{
     claim_payment_nonce, claim_payment_prefix, take_payment_prefix, D1ClaimStore, D1PrefixStore,
     PAYMENT_CLAIMS_SCHEMA,
 };
+use bsv_middleware_core::conformance::payment::{self, class_of, Case};
 use bsv_middleware_core::store::conformance::{self, LegacySeeder, Report, Violation};
+use bsv_middleware_core::{
+    verify_brc29_payment_stream_with_limits, verify_brc29_script_payment_stream_with_limits,
+    SliceSource,
+};
 use bsv_middleware_core::{
     ClaimStore, HoldRelease, PaymentPrefixStore, PrefixClaim, PrefixHold, PrefixTake, StoreError,
 };
@@ -53,7 +68,11 @@ impl<T: PaymentPrefixStore> PaymentPrefixStore for Switched<T> {
         }
     }
 
-    async fn release_prefix(&self, prefix: &str, txid: &str) -> std::result::Result<(), StoreError> {
+    async fn release_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+    ) -> std::result::Result<(), StoreError> {
         #[allow(deprecated)]
         if self.on.get() {
             self.bad.release_prefix(prefix, txid).await
@@ -125,7 +144,10 @@ impl PaymentPrefixStore for ReadThenWrite<'_> {
             .first::<Value>(None)
             .await
             .map_err(d1)?;
-        match row.as_ref().map(|r| r.get("txid").cloned().unwrap_or(Value::Null)) {
+        match row
+            .as_ref()
+            .map(|r| r.get("txid").cloned().unwrap_or(Value::Null))
+        {
             Some(Value::String(bound)) if bound == txid => Ok(PrefixClaim::SameTransaction),
             Some(Value::String(_)) => Ok(PrefixClaim::OtherTransaction),
             Some(_) => Ok(PrefixClaim::Unknown),
@@ -145,7 +167,11 @@ impl PaymentPrefixStore for ReadThenWrite<'_> {
         }
     }
 
-    async fn release_prefix(&self, _prefix: &str, _txid: &str) -> std::result::Result<(), StoreError> {
+    async fn release_prefix(
+        &self,
+        _prefix: &str,
+        _txid: &str,
+    ) -> std::result::Result<(), StoreError> {
         Ok(())
     }
 }
@@ -223,7 +249,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 .fault(&claim_switch)
                 .run()
                 .await;
-            Response::from_json(&json!({ "prefix": report_json(prefix), "claim": report_json(claim) }))
+            Response::from_json(
+                &json!({ "prefix": report_json(prefix), "claim": report_json(claim) }),
+            )
         }
         "/kit-wrong" => {
             let ns = param(&req, "ns")?;
@@ -346,6 +374,67 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 words.push(said);
             }
             Response::from_json(&json!({ "words": words }))
+        }
+        "/node-word" => {
+            // The core's payment kit, run in this isolate through the door
+            // that takes the server's key and through the door that takes
+            // the expected script, each over the case's own header source.
+            let by_key = payment::run(|case: Case| async move {
+                let headers = case.headers();
+                let answer = verify_brc29_payment_stream_with_limits(
+                    payment::SERVER_KEY,
+                    &payment::sender(),
+                    payment::PREFIX,
+                    payment::SUFFIX,
+                    &mut SliceSource::new(&case.bytes),
+                    case.output_index,
+                    case.price,
+                    Some(&headers),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                match answer {
+                    Ok(answer) => class_of(&answer),
+                    Err(fault) => payment::Class::Other(format!("fault: {fault:?}")),
+                }
+            })
+            .await;
+            let by_script = payment::run(|case: Case| async move {
+                let headers = case.headers();
+                let answer = verify_brc29_script_payment_stream_with_limits(
+                    &case.expected_script,
+                    &mut SliceSource::new(&case.bytes),
+                    case.output_index,
+                    case.price,
+                    Some(&headers),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                match answer {
+                    Ok(answer) => class_of(&answer.map_err(|r| r.verdict)),
+                    Err(fault) => payment::Class::Other(format!("fault: {fault:?}")),
+                }
+            })
+            .await;
+            let mut out = Vec::new();
+            let mut doors = 0;
+            for (k, s) in by_key.outcomes.iter().zip(&by_script.outcomes) {
+                if k.got == s.got {
+                    doors += 1;
+                }
+                out.push(json!({
+                    "group": k.group,
+                    "name": k.name,
+                    "got": k.got.to_string(),
+                    "want": k.want,
+                    "holds": k.holds && s.holds,
+                }));
+            }
+            Response::from_json(&json!({ "cases": out, "doors": doors }))
         }
         _ => Response::error("not found", 404),
     }

@@ -98,7 +98,7 @@ fn vector_payment(case: &Value) -> Payment {
         sender: s(case, "sender_identity_key").into(),
         prefix: s(case, "derivation_prefix").into(),
         suffix: s(case, "derivation_suffix").into(),
-        beef: hex::decode(s(&case["transaction"], "beef_hex")).unwrap(),
+        beef: vectors::presented(case),
         output_index: case["output_index"].as_u64().unwrap() as usize,
         required: case["required_satoshis"].as_u64().unwrap(),
         roots,
@@ -266,9 +266,13 @@ fn honest_with_lock(k: usize, hops: usize, locktime: u32) -> Payment {
     }
 }
 
+/// Atomic BEEF: the proven parent, then `unproven`, the last its subject.
 fn beef(parent: &[u8], unproven: &[Vec<u8>], height: u64, root: &[u8; 32]) -> Vec<u8> {
+    let subject = unproven.last().map_or(parent, Vec::as_slice);
     let mut w = Writer::new();
-    w.write_u32_le(0xefbe_0002)
+    w.write_u32_le(0x0101_0101)
+        .write_bytes(&sha256d(subject))
+        .write_u32_le(0xefbe_0002)
         .write_var_int(1)
         .write_var_int(height)
         .write_bytes(&[1, 1, 0, 2])
@@ -387,54 +391,19 @@ async fn vectors_keep_their_words_with_default_and_fleet_budget() {
 
 // The work figures below are the LIBRARY's (bsv-rs's accounting of a
 // script's work), not this crate's: a test pins them so a change of that
-// accounting is read here, not missed. bsv-rs 0.9.15 (Calhooon/bsv-rs#1793)
-// also charges the scriptCode a signature check builds, which moves both
-// figures. This crate's requirement admits both lines, so each figure is
-// pinned per line. The earlier line's figures are removed when this
-// repository's bsv-rs requirement moves to 0.9.15 or later.
+// accounting is read here, not missed.
 
-/// The honest one-input P2PKH payment's smallest work limit on bsv-rs up to
-/// 0.9.14 (the scriptCode a signature check builds is not charged).
-const HONEST_SMALLEST_LIMIT_TO_0_9_14: u64 = 490;
-/// The same payment's smallest work limit from bsv-rs 0.9.15: the 25-byte
-/// P2PKH scriptCode its one signature check builds is charged too.
-const HONEST_SMALLEST_LIMIT_FROM_0_9_15: u64 = 515;
-/// The hostile body's decline text on bsv-rs up to 0.9.14: the four
-/// opcodes before its opening signature check (measured, the same in each run).
-const HOSTILE_WORK_DONE_TO_0_9_14: &str = "work_done: 4 }";
-/// The hostile body's decline text from bsv-rs 0.9.15: the same four plus
-/// the 360,002-byte scriptCode its opening signature check builds (measured,
-/// the same in each run).
-const HOSTILE_WORK_DONE_FROM_0_9_15: &str = "work_done: 360006 }";
-
-/// Whether the bsv-rs this test is built against is 0.9.15 or later, read
-/// from the library itself: its ProtoWallet's BRC-100 version,
-/// `bsv-rs-<its CARGO_PKG_VERSION>`.
-async fn charges_script_code() -> bool {
-    use bsv_sdk::wallet::{ProtoWallet, WalletInterface};
-    let version = ProtoWallet::new(None)
-        .get_version(None)
-        .await
-        .unwrap()
-        .version;
-    let numbers: Vec<u64> = version
-        .strip_prefix("bsv-rs-")
-        .unwrap_or_else(|| panic!("not a bsv-rs version: {version}"))
-        .split(['.', '-', '+'])
-        .take(3)
-        .map(|n| n.parse().unwrap_or_else(|_| panic!("{version}")))
-        .collect();
-    assert_eq!(numbers.len(), 3, "{version}");
-    (numbers[0], numbers[1], numbers[2]) >= (0, 9, 15)
-}
+/// The honest one-input P2PKH payment's smallest work limit: the 25-byte
+/// scriptCode its one signature check builds is part of it.
+const HONEST_SMALLEST_LIMIT: u64 = 515;
+/// The hostile body's decline text: the four opcodes before its opening
+/// signature check and the 360,002-byte scriptCode that check builds
+/// (measured, the same in each run).
+const HOSTILE_WORK_DONE: &str = "work_done: 360006 }";
 
 #[tokio::test]
 async fn honest_p2pkh_verifies_at_its_smallest_limit_and_declines_one_under() {
-    let n = if charges_script_code().await {
-        HONEST_SMALLEST_LIMIT_FROM_0_9_15
-    } else {
-        HONEST_SMALLEST_LIMIT_TO_0_9_14
-    };
+    let n = HONEST_SMALLEST_LIMIT;
     let p = honest(1, 1);
     assert_eq!(smallest_limit(&p).await, n);
     assert!(verifies(&p, Some(n)).await);
@@ -481,11 +450,6 @@ async fn hostile_body_declines_at_one_million() {
         .unwrap()
         .unwrap_err()
         .is_size_decline());
-    let work_done = if charges_script_code().await {
-        HOSTILE_WORK_DONE_FROM_0_9_15
-    } else {
-        HOSTILE_WORK_DONE_TO_0_9_14
-    };
     let figure = Some(2 * 1024 * 1024);
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
@@ -500,7 +464,7 @@ async fn hostile_body_declines_at_one_million() {
         assert!(
             reason.contains("work resource bound")
                 && reason.contains("budget: 1000000, ")
-                && reason.contains(work_done),
+                && reason.contains(HOSTILE_WORK_DONE),
             "{reason}"
         );
         // Under the budget named the decline is the host's work decline.
@@ -670,10 +634,13 @@ async fn mining_refusals_reach_the_correct_class() {
     refusal(
         &shaped(
             std::slice::from_ref(&spending),
-            &[TxOutput {
-                satoshis: 1000,
-                script: p2sh,
-            }],
+            &[
+                output.clone(),
+                TxOutput {
+                    satoshis: 0,
+                    script: p2sh,
+                },
+            ],
             0,
         ),
         tip,
@@ -775,14 +742,25 @@ async fn mining_refusals_reach_the_correct_class() {
         &[output],
         0,
     );
-    // Two one-leaf BUMPs, two proven parents, one subject.
+    // Two one-leaf BUMPs, two proven parents, one subject; the headers
+    // carry both roots.
     let mut w = Writer::new();
-    w.write_u32_le(0xefbe_0002).write_var_int(2);
-    for r in [root, second_root] {
-        w.write_var_int(800_000)
+    w.write_u32_le(0x0101_0101)
+        .write_bytes(&sha256d(&subject))
+        .write_u32_le(0xefbe_0002)
+        .write_var_int(2);
+    for (height, r) in [(800_000, root), (800_001, second_root)] {
+        w.write_var_int(height)
             .write_bytes(&[1, 1, 0, 2])
             .write_bytes(&r);
     }
+    p.roots = [(800_000, root), (800_001, second_root)]
+        .into_iter()
+        .map(|(height, mut shown)| {
+            shown.reverse();
+            (height, to_hex(&shown))
+        })
+        .collect();
     w.write_var_int(3)
         .write_bytes(&[1, 0])
         .write_bytes(&parent)
@@ -843,7 +821,10 @@ async fn twelve_ancestors_tip_call_counts() {
         .is_ok());
         let calls = service.calls.load(Ordering::SeqCst);
         println!("12 unproven ancestors, locktime={locktime}: tip fetches={calls}");
-        assert_eq!(calls, usize::from(locktime != 0));
+        // One fetch either way: the parent is proven before Chronicle, so
+        // the tip is asked once for the spend's era (and serves the lock
+        // time's check too).
+        assert_eq!(calls, 1);
     }
 }
 
@@ -908,8 +889,9 @@ fn duplicating(element: u32) -> Payment {
     }
 }
 
-/// Peak `2 * 500_001 = 1_000_002` bytes: past the default by two.
-const OVER_THE_DEFAULT: u32 = 500_001;
+/// Peak `2 * (499_969 + 32) = 1_000_002` bytes on the node's count (each
+/// element's bytes and 32 bytes of its own): past the default by two.
+const OVER_THE_DEFAULT: u32 = 499_969;
 
 async fn run_with_memory(
     p: &Payment,
@@ -963,7 +945,7 @@ fn assert_memory_decline(word: &PaymentVerdict) {
 /// The decline's one description, word for word, with this door's values.
 fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
     format!(
-        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
     )
 }
 
@@ -1052,8 +1034,8 @@ async fn a_spend_past_the_default_memory_budget_is_declined_by_every_door() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies() {
-    // Peak 1,000,000 bytes: at the budget, not past it.
-    let p = duplicating(500_000);
+    // Peak 1,000,000 bytes on the node's count: at the budget, not past it.
+    let p = duplicating(499_968);
     assert!(verifies(&p, None).await);
 }
 
@@ -1112,7 +1094,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
     let attempted = match resource {
         "Stack" => {
             lock.write_opcode(0x00)
-                .write_number(500_001)
+                .write_number(499_969)
                 .write_opcode(0x80)
                 .write_opcode(0x76)
                 .write_opcode(0x6d);
@@ -1121,7 +1103,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
         "AltStack" => {
             for _ in 0..2 {
                 lock.write_opcode(0x00)
-                    .write_number(500_001)
+                    .write_number(499_969)
                     .write_opcode(0x80)
                     .write_opcode(0x6b);
             }
@@ -1132,7 +1114,8 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
                 .write_number(1_000_001)
                 .write_opcode(0x80)
                 .write_opcode(0x75);
-            1_000_001
+            // The node's count: the element's bytes and 32 of its own.
+            1_000_033
         }
         "false" => {
             lock.write_opcode(0x00);
@@ -1236,7 +1219,10 @@ fn memory_declines() -> Vec<(String, Payment, String, u64)> {
         for ancestor in [false, true] {
             let (lock, attempted) = memory_lock(resource);
             let (p, txid) = declining(lock, ancestor);
-            cases.push((resource.to_string(), p, txid, attempted));
+            // The node's count is one budget over both stacks and every
+            // element: each decline is reported as the stack's.
+            let reported = "Stack";
+            cases.push((reported.to_string(), p, txid, attempted));
         }
     }
     cases
@@ -1277,10 +1263,10 @@ async fn each_memory_resource_is_not_judged_and_names_its_transaction_at_every_d
             .unwrap_err();
         assert_not_judged(&word, &txid, &resource, 999_999, attempted);
         // A budget that admits it runs the same spend to its proof.
-        assert!(
-            run_with_memory(&p, Some(1_000_002)).await.unwrap().is_ok(),
-            "{resource}"
-        );
+        // (On the node's count the alt stack's two elements and the final
+        // OP_1 are one budget: 1,000,035 bytes.)
+        let admitted = run_with_memory(&p, Some(1_000_100)).await.unwrap();
+        assert!(admitted.is_ok(), "{resource}: {admitted:?}");
     }
 }
 
@@ -1573,7 +1559,7 @@ fn size_description(size: Option<u64>, budget: u64) -> String {
             "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment"
         ),
     };
-    format!("{head}: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.")
+    format!("{head}: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.")
 }
 
 fn assert_size_decline(door: &str, word: &PaymentVerdict, size: Option<u64>) {

@@ -9,7 +9,7 @@ Port of [`auth-express-middleware`](https://github.com/bitcoin-sv/auth-express-m
 - **`process_auth`** / **`process_auth_with_storage`** - BRC-103/104 mutual identity handshake, session verification, certificate exchange, and per-request replay protection (each `x-bsv-auth-nonce` is single-use per session). Returns the authenticated identity key, a reusable session handle, and the raw request body. Every authentication refusal is a 401 response from the middleware itself (0.4.1), with CORS, unsigned; an `Err` is a fault (storage, the server's key, the transport).
 - **`process_payment_with_storage`** - BRC-29 payment verification. Emits `402 Payment Required` with derivation prefix, accepts `x-bsv-payment` header, reads output 0 of the payment and refuses it (`400 ERR_INVALID_PAYMENT`, the quote kept) unless it pays this server's BRC-29 derived key at least the price (0.3.8; 400 since 0.4.0), internalizes via a remote wallet storage endpoint, gates on the wallet's `accepted` flag, and enforces single-use derivation prefixes. `satoshis_paid` is the amount read from the output. The prefix binds its first txid permanently (M14). A host that keeps the header-only entry point (`process_payment_with_storage` or `process_payment_with_storage_signed`) on this release advertises the header alone on its 402 (that entry point reads no body): to keep offering multipart, call the `_and_body` entry point (`process_payment_with_storage_and_body` or `process_payment_with_storage_signed_and_body`).
 - **`sign_json_response`** - signs outbound JSON responses so BRC-103/104 clients (e.g. `AuthFetch`) can verify server identity and message integrity. Equivalent to Express's `res.json` hijacking, but explicit.
-- **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows. Its `*_typed` calls answer a `StorageCallError`: `Answered` (its `code`, `message` and `data` as sent) only for the storage server's verified answer to this call (HTTP 200, a JSON-RPC 2.0 response with this call's `id`, its BRC-104 signature verified under the session's server key and nonces), `NoAnswer` for everything else (the call may have been carried out). A host decides by the variant, never by an error's text: `NoAnswer`'s text may carry bytes of a reply that was not verified. The untyped calls are unchanged and verify nothing.
+- **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows. Its `*_typed` calls answer a `StorageCallError`: `Answered` (its `code`, `message` and `data` as sent) only for the storage server's verified answer to this call (HTTP 200, a JSON-RPC 2.0 response with this call's `id`, its BRC-104 signature verified under the session's server key and nonces), `NoAnswer` for everything else (the call may have been carried out). A host decides by the variant, never by an error's text: `NoAnswer`'s text may carry bytes of a reply that was not verified. `Answered` is the storage server's verified word for this call. A host ends a payment's record only on a credit; a refusal's code chooses what it tells its buyer, never the record's end. At the wallet storage server (`bsv-wallet-infra-cloudflare` v0.8.5), from `internalizeAction`: `ERR_SPEND_REFUSED`, nothing stored: the server's relay rules refuse the transaction `data.txid` names, as presented; where it is the payment or one the payment rests on, a new payment may be asked for, and the refused one's record is kept; where it is another transaction of the bundle, present the same payment again without it, never a new one. `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`, nothing stored: the same payment again, never a new one. `ERR_NOT_JUDGED`, nothing stored: no verdict, `data.cause` says why; never replaced by a new payment on this answer alone, the same payment again once its cause can change. A refused argument (`-32602`, no `data.code`), nothing stored: the same payment again once it is whole, or with the argument corrected, never a new one. `ERR_TX_REFUSED` and an internal error (`-32603`), the payment may be stored: handle it as `NoAnswer`, the same payment again, never a second one. A code not named here is handled as `NoAnswer` until its meaning at the server is read. The untyped calls are unchanged and verify nothing.
 - **Optional `refund` feature** - BRC-41 refund transaction builder for partial-refund scenarios (e.g. AI agents that pre-charge and refund on failure). Not present in the Express reference.
 - **`verify_brc29_payment`** / **`verify_brc29_payment_output`** (0.3.6) - checks, before anything is internalized, that a BRC-29 payment output pays *this* server's derived key at least the quoted amount inside a structurally complete BEEF, with merkle roots checked against a header service you run (required: no service, no verdict; `verify_brc29_payment_structural_only` is the named opt-out without SPV). For callers with their own payment flow; the stock middleware runs `verify_brc29_payment_output` itself (0.3.8).
 - **Optional `d1-claims` feature** - `D1PrefixStore` is the exact payment prefix backend. `payment_prefix_gate_hold` / `release_payment_hold` support custom doors (a release frees only the attempt that took the claim); the separate nonce-named helpers are for idempotency keys only.
@@ -22,8 +22,8 @@ Since 0.4.0 the rules live in a runtime-free crate, [`bsv-middleware-core`](core
 | the core (`bsv-middleware-core`, no runtime) | this crate (`bsv-middleware-cloudflare`, Workers) |
 |---|---|
 | BRC-103 message build and verify over a `SessionBinding` (sign, verify against the SESSION's identity, the handshake replies, response signing) | reading a `worker::Request` into those messages, the session records, the replay guard, the HTTP answers, CORS |
-| BRC-29 derivation, the output check, the streaming reader's validity and spends (bsv-rs 0.4.0, the scripts run), the proof's presence and the SPV decision, answered in six words (`PaymentVerdict`: `Verified`, `Underpaid`, `WrongScript`, `NoHeaderService`, `RootMismatch`, `Unverifiable { reason }`) | `verify_brc29_payment` and friends with their 0.3 signatures, `PaymentVerifyError`, and `accept_verdict`, the one visible match from the words to it |
-| the `HeaderService` trait (no URL type in the core; `None` fails closed) | `UrlHeaderService`: Workers `fetch` to a ChainTracks-compatible base URL behind the 0.3.6 configuration gate |
+| BRC-29 derivation, the output check, the streaming reader's validity and spends (bsv-rs, the scripts run; since core 0.5.2 under the node's standard word of the spend's era, an unproven coin's era settled by the stack's interval rule, `NotJudged` meaning ask the wallet's door), the proof's presence and the SPV decision, answered in six words (`PaymentVerdict`: `Verified`, `Underpaid`, `WrongScript`, `NoHeaderService`, `RootMismatch`, `Unverifiable { reason }`) | `verify_brc29_payment` and friends with their 0.3 signatures, `PaymentVerifyError`, and `accept_verdict`, the one visible match from the words to it |
+| the `HeaderService` trait (no URL type in the core; `None` fails closed) | `UrlHeaderService`: Workers `fetch` to a ChainTracks-compatible base URL behind the 0.3.6 configuration gate; `HostHeaderService`: the same requests through a service binding where the host declares one |
 | the `PaymentNonceStore` and `ClaimStore` traits | KV, Durable Object and D1 implementations (`SessionNonceStore`, `D1ClaimStore`) |
 | the session lane's rules, the refund key derivation and the template signer, the context types | the lane's door and store, `issue_refund` over the storage client |
 
@@ -54,8 +54,7 @@ bsv-middleware-cloudflare = "0.8.1"
 bsv-middleware-core = "0.5.0"
 ```
 
-The adapter requires bsv-rs 0.9.6 or a later 0.9 patch (caret); the core 0.5.0 requires bsv-rs 0.9.5 or a later 0.9
-patch (caret). Work limits are optional, default `None`. Every script a
+Both crates require bsv-rs 0.9.15 or a later 0.9 patch (caret). Work limits are optional, default `None`. Every script a
 payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
 GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
 and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
@@ -70,11 +69,11 @@ scripts of a transaction only when it carries no merkle path of its own, so a tr
 `PaymentVerifyError::memory_decline_body()`:
 
 ```json
-{"code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof, or pay with other coins.","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
+{"code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
 ```
 
-The two ways out for the payer, the free one first: present the same payment again once that transaction has its proof
-(when it is the payment itself, once the payment is mined), or pay with other coins. It is never a 5xx and never served.
+The way out for the payer: present the same payment again once that transaction has its proof
+(when it is the payment itself, once the payment is mined). It is never a 5xx and never served.
 The adapter's doors return the decline as `PaymentVerifyError::Unverifiable`; `response_class()` gives
 (422, `ERR_PAYMENT_MEMORY`) and `memory_decline_body()` the body, so a host that answers with those two answers 422 with
 the body by itself. A host that maps `PaymentVerifyError` to a response with its own match answers this decline with
@@ -92,8 +91,8 @@ match &err {
 Each door logs one line per such decline, for a host
 to count them: `payment.not_judged code=ERR_PAYMENT_MEMORY resource=<resource> txid=<txid> input=<input>
 payer=<the sender's public identity key>`. The reference verifier runs under no such ceiling and names no budget here.
-A decline under a work limit names the resource and input as payer-side `Unverifiable` (`SpendRefused`),
-400 `ERR_PAYMENT_INVALID` in the adapter, as a script that judges false is. A lone hashed leaf at a nonzero offset is refused by the
+A decline under a work limit is not judged as well: `WorkNotJudged`, naming the transaction and the input,
+422 `ERR_PAYMENT_WORK` in the adapter. A lone hashed leaf at a nonzero offset is refused by the
 SDK's `MerklePath`, with a payer-side refusal naming the offset. See [the migration](CHANGELOG.md).
 
 ### A payment longer than this host reads: 413, not judged
@@ -122,34 +121,19 @@ wallet the transaction the prefix names and its own dependency closure alone, as
 writes it, not what else the bundle carried.
 
 The verifier a host calls itself (`verify_brc29_payment` and its stream and source forms, `verify_brc29_payment_output`,
-the core's `verify_payment_output` and `payment_subject_txid`) also reads a BEEF with no Atomic prefix. There a payment
-BEEF with no Atomic prefix is judged by the transaction written last, which no unproven entry of the BEEF
-may spend (no input of such an entry names it). The door reads bsv-rs's own answer on it (`last_entry_spend`, one
-answer at the end of the stream with no state that grows with the BEEF, and the same question of the one parse at the
-output check); an entry proven by a BUMP is a mined transaction whose root the door holds to a header and is not
-counted. When an unproven entry spends it, the door's own answer is the core's
-`UnverifiableReason::SubjectNotLast { last, spent_by }`: `response_class()` answers it
-(400, `ERR_SUBJECT_NOT_LAST`) with the body of `PaymentVerifyError::subject_not_last_body()`:
-
-```json
-{"status":"error","code":"ERR_SUBJECT_NOT_LAST","description":"This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spentBy}, written before it, spends it.","last":"{last}","spentBy":"{spentBy}"}
-```
-
-Where the reader cannot tell whether an entry spends the transaction written last (at these doors, a transaction
-written last whose txid is also written earlier in the BEEF), the door never accepts: its answer is the core's
-`UnverifiableReason::SubjectNotDetermined { last, reason }`, 400 `ERR_SUBJECT_NOT_DETERMINED` in
-`response_class()`, the quote kept; its description is the reason's text: "This door judges the transaction written last
-and cannot tell whether another entry of this BEEF spends it: {last}, written last, is also written before it. Write
-each transaction once with the payment last, or name the payment with an Atomic prefix."
-
-A BEEF with an Atomic prefix is judged by the transaction the prefix names.
+the core's `verify_payment_output` and `payment_subject_txid`) holds a payment to the same form since 0.8.3: a V1 or V2
+BEEF with no Atomic prefix is the core's `UnverifiableReason::NotAtomic`, 400 `ERR_PAYMENT_INVALID` in
+`response_class()`, before any of the bundle is read or a header is asked, the quote kept; its description is the
+reason's text: "the payment is a BEEF that does not name its transaction: send the same payment as Atomic BEEF (BRC-95),
+the form a BRC-100 wallet's createAction returns". The check never rewrites a payer's bytes. A payment is judged by the
+transaction its prefix names.
 
 The core's reason is `UnverifiableReason::SizeNotJudged { size, budget }` (`size` where the door knows it: a slice's
 length; absent at a source door). `response_class()` answers it 413 `ERR_PAYMENT_SIZE`
 (`PaymentVerifyError::is_size_decline()`), with the JSON body of `PaymentVerifyError::size_decline_body()`:
 
 ```json
-{"code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.","budget":614400,"size":614401}
+{"code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.","budget":614400,"size":614401}
 ```
 
 Where the size is not known the body has no `size` and the description reads "Not judged: this payment is more than
@@ -655,18 +639,20 @@ proves, before any wallet call, that the payment *pays this server correctly* an
 `verify_brc29_payment_verified(..)` (0.5.0) answers the same with the subject's txid beside the amount
 (`VerifiedPayment { satoshis, txid }`), so a host records the payment without parsing the BEEF a second time.
 
-**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read once through the streaming
-reader of bsv-rs 0.5 (0.5.0 at least), one element in hand, and a refusal of the bytes names the offset and the
-reader's kind; a longer one is not judged, 413 `ERR_PAYMENT_SIZE` (above). This crate carries no count bound.
+**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read through the streaming
+reader of bsv-rs twice, for its structure alone and then with its scripts run, one element in hand (and since 0.8.3
+read whole once more by the library's in-memory reader under the proportional parse budget, at most 96 times its
+bytes, for its proofs' roots and the settlement of each unproven coin's era), and a refusal of the bytes names the
+offset and the reader's kind; a longer one is not judged, 413 `ERR_PAYMENT_SIZE` (above). This crate carries no count
+bound.
 
 The check runs, in order:
 
 1. **Configuration**: `header_url` must name a header service (below), else `NoHeaderService` before the bytes are read.
-2. **The bytes** (the core's reader, `bsv_middleware_core`): the BEEF is valid (V1, V2 or Atomic) and the scripts
-   run: every unproven transaction's inputs name earlier transactions and spend them (each unlocking script is
-   executed against the parent output the BEEF carries; no transaction creates value); an Atomic subject is the tip of
-   its ancestry. Invalid bytes are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, a refused spend
-   `SpendRefused { txid, input, .. }`, at the soonest fault in stream order. 0.4.x checked the structure alone.
+2. **The bytes** (the core's reader, `bsv_middleware_core`, its structure alone): the payment is Atomic BEEF (else
+   `NotAtomic`: send the same payment as Atomic BEEF) and valid: every unproven transaction's inputs name earlier transactions; an Atomic subject is the tip of its
+   ancestry. Invalid bytes are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, at the soonest fault in stream
+   order.
 3. **Script + amount** (`verify_brc29_payment_output` runs this alone, offline): the subject's output's locking script
    equals the P2PKH script of the BRC-29 key derived from (server identity, sender identity, prefix, suffix) via
    `expected_brc29_locking_script`, and carries at least `required_satoshis`. One byte-compare rejects underpayment,
@@ -678,11 +664,16 @@ The check runs, in order:
    valid with no root and this check refused it). The payer's side either way (ruled 2026-10-09): the server never
    fetches a missing proof; the payer sends a proven BEEF.
 5. **SPV**: each distinct merkle root, lowest height first, is checked against block headers from a
-   ChainTracks-compatible service (`GET {header_url}/findHeaderHexForHeight?height=N`). Fail-closed both ways: a root
+   ChainTracks-compatible service (`GET {header_url}/findHeaderHexForHeight?height=N`), before any script is run and
+   before any height of a proof is used. Fail-closed both ways: a root
    the service cannot answer for (outage, timeout, HTTP error, height not yet indexed) is `Unverifiable` with
    `HeaderLookupFailed { height, .. }` (the server's own condition: 503-class, the quote kept, the client retries the
    same payment), and a root that differs from the header is `RootMismatch` (a fraud signal). 0.3.x accepted the first
    case with a logged warning; 0.4.0 fails closed: an unchecked root is not evidence.
+6. **The scripts**: every unproven transaction's inputs spend the outputs they name (each unlocking script is executed
+   against the parent output the BEEF carries, under the node's word of the spend's era; no transaction creates
+   value). A refused spend is `SpendRefused { txid, input, .. }`; a script past this host's memory or work bound is
+   not judged (422); a coin's era not settled, or a parent the payment gives by its id alone, is `NotJudged` (422).
 
 > **Warning: a header service URL is required.** The crate ships no header service and never skips SPV silently.
 > Pass the base URL of your own ChainTracks-compatible service as `header_url` (for example a ChainTracks deployment
@@ -695,6 +686,62 @@ The check runs, in order:
 > out of SPV *by name* with `verify_brc29_payment_structural_only(..)` (the reader's structure with no script run,
 > the output, the proof's presence; no root check).
 
+### A header service bound as a Worker
+
+A host whose header service is a Worker can bind it by name; a call through a service binding stays on the platform.
+The host adds the binding, under a name of its choice:
+
+```toml
+[[services]]
+binding = "HEADERS"
+service = "<your-header-service>"
+```
+
+and builds its door with the one constructor:
+
+```rust
+let headers = HostHeaderService::resolve(&env, "HEADERS", header_url)?;
+let verdict = verify_brc29_payment_verdict(server_key, sender, prefix, suffix, &tx_bytes, 0, price, Some(&headers)).await?;
+let satoshis = accept_verdict(verdict)?;
+```
+
+For a byte source (the multipart transport's `part.transaction()` among them) the lines are:
+
+```rust
+let headers = HostHeaderService::resolve(&env, "HEADERS", header_url)?;
+let mut source = part.transaction();
+let verified = verify_brc29_payment_source_with_header_service(server_key, sender, part.prefix(), part.suffix(), &mut source, 0, price, Some(&headers), None, None, None).await?;
+```
+
+The last three arguments are the work limit (`None`: no bound) and the memory and payment byte limits (`None`: the
+defaults), and `verified` is the amount and the payment's txid (`VerifiedPayment { satoshis, txid }`). The answer and the refusals are those of
+`verify_brc29_payment_source_with_limits`, which takes a `header_url`:
+
+```rust
+pub async fn verify_brc29_payment_source_with_header_service<S: AsyncByteSource, H: HeaderService + ?Sized>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    source: &mut S,
+    output_index: usize,
+    required_satoshis: u64,
+    service: Option<&H>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+    payment_bytes_limit: Option<usize>,
+) -> Result<VerifiedPayment, PaymentVerifyError>
+```
+
+`resolve` takes the binding where the configuration declares it, and then no request goes to `header_url`; the URL
+remains the fallback where there is no service binding of that name; with neither, the answer is `NoHeaderService`. The
+bound Worker is asked the paths and queries a URL is, from its root (`GET /findHeaderHexForHeight?height=N`,
+`/findChainTipHeaderHex`, `/getChain`, `/findHeaderHexForBlockHash?hash=...`), on the placeholder host
+`header-service.invalid`, and its answers are read by the same code, a failure as the same `HeaderLookupFailed`. A door
+of the core that takes a `HeaderService` (`verify_brc29_payment_stream_with_limits` among them, for a host that names
+its own limits) takes `Some(&headers)` too. `HostHeaderService::from(fetcher)` takes a bound service the host already
+holds, and `with_chain_params` names another chain than mainnet.
+
 ### What a host answers
 
 Every `PaymentVerifyError` means reject without internalizing, no refund owed. `PaymentVerifyError::is_server_side()`
@@ -704,12 +751,18 @@ is the one predicate the table needs.
 |---|---|---|---|
 | `NoHeaderService` | 500 | `ERR_SERVER_MISCONFIGURED` | fix the deployment |
 | `KeyDerivation` (the server's key) | 500 | the host's own | fix the deployment |
-| `Unverifiable { reason }`, `is_server_side()` (`HeaderLookupFailed`) | 503 | `ERR_HEADER_SERVICE_UNAVAILABLE` | kept: retry the SAME payment once the service answers |
-| `Unverifiable { reason }`, `is_size_decline()` (`SizeNotJudged`: longer than this host reads of a payment, not judged) | 413 | `ERR_PAYMENT_SIZE`, body `size_decline_body()` | kept: pay with other coins |
-| `Unverifiable { reason }`, `is_memory_decline()` (`MemoryNotJudged`: this host declined memory for a script, not judged) | 422 | `ERR_PAYMENT_MEMORY`, body `memory_decline_body()` | kept: present it again once that transaction has its proof, or pay with other coins |
-| `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused` including work declines naming the input, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`) | 400 | `ERR_PAYMENT_INVALID` | kept: send another payment |
+| `Unverifiable { reason }`, `is_server_side()` (`HeaderLookupFailed`, `MiningContextUnavailable`) | 503 | `ERR_HEADER_SERVICE_UNAVAILABLE` | kept: retry the SAME payment once the service answers |
+| `Unverifiable { reason }`, `is_size_decline()` (`SizeNotJudged`: longer than this host reads of a payment, not judged) | 413 | `ERR_PAYMENT_SIZE`, body `size_decline_body()` | kept: present the same payment again after the next block |
+| `Unverifiable { reason }`, `is_memory_decline()` (`MemoryNotJudged`: this host declined memory for a script, not judged) | 422 | `ERR_PAYMENT_MEMORY`, body `memory_decline_body()` | kept: present it again once that transaction has its proof |
+| `Unverifiable { reason }`, `is_work_decline()` (`WorkNotJudged`: this host declined work for a script, not judged) | 422 | `ERR_PAYMENT_WORK` | kept: present it again once that transaction has its proof |
+| `Unverifiable { reason }`, `is_not_judged()` (`NotJudged`: a spend this check did not settle; its cause in `node_answer()`) | 422 | `ERR_NOT_JUDGED`, body `node_answer_body()` | kept: ask the wallet's door (`internalizeAction`); never replaced by a new payment on this answer alone |
+| `Unverifiable { reason }`, `SpendRefused` | 400 | `ERR_PAYMENT_INVALID`, body `node_answer_body()` | kept: by `data.code`. `ERR_SPEND_REFUSED` of the payment itself or of one it rests on: a new payment may be asked for, the refused one's record kept. `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE`: present the SAME payment again once it is final, or once the coinbase is mature |
+| `Unverifiable { reason }`, the payer's bytes (`NotAtomic`, `InvalidBeef`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`) | 400 | `ERR_PAYMENT_INVALID` | kept: present the same payment again once it is whole, in the form the reason names |
 | `Underpaid`, `WrongScript`, `RootMismatch` | 400 | `ERR_PAYMENT_INVALID` | kept |
 | `Ok(satoshis)` | serve | | |
+
+"The node's word" and "the node" in this file's tables stand for what bsv-rs's verifier answers under the node's
+standard rules; no node is asked.
 
 | `header_url` | result |
 |---|---|

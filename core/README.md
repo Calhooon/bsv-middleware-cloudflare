@@ -10,7 +10,7 @@ rules to its runtime; `bsv-middleware-cloudflare` 0.8.0 is the Cloudflare Worker
 bsv-middleware-core = "0.5.0"
 ```
 
-The SDK requirement is bsv-rs 0.9.5 (caret: 0.9.5 or a later 0.9 patch, since core 0.5.0); core 0.4.0 provides a source API and an optional work limit.
+The SDK requirement is bsv-rs 0.9.15 (caret: 0.9.15 or a later 0.9 patch, since core 0.5.2); core 0.4.0 provides a source API and an optional work limit.
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
@@ -28,14 +28,13 @@ payment itself or one of its ancestors (bsv-rs runs the scripts of a transaction
 only when it carries no merkle path of its own), and its input (from the payer's own
 bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the budget in force at the door;
 `PaymentVerdict::is_memory_decline()` names it. Its text (`reason.to_string()`) is
-the description to give the payer, one sentence with the two ways out, the free one
-first:
+the description to give the payer, with the way out:
 
 > Not judged: this host declined memory for the script of input 1 of transaction
 > \<txid\>, an unproven transaction in this payment's BEEF (the payment itself or one
 > of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of
 > this host, not a rule of the chain, and no verdict on the payment. Present this
-> payment again once transaction \<txid\> has its proof, or pay with other coins.
+> payment again once transaction \<txid\> has its proof; do not pay a second time for it.
 
 The adapter answers it 422 `ERR_PAYMENT_MEMORY`. The reference verifier runs under no
 such ceiling and names no budget here. A host on the core answers and counts these
@@ -82,8 +81,8 @@ sentence:
 
 > Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of
 > a payment: a bound of this host, not a rule of the chain, and no verdict on the payment.
-> Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller
-> after the next block.
+> Present this payment again after the next block: if its size is unconfirmed ancestry, it
+> will be smaller. Do not pay a second time for it.
 
 (With the size not known: "this payment is more than 614400 bytes, the most this host
 reads of a payment", the rest the same.) The adapter answers it 413 `ERR_PAYMENT_SIZE`.
@@ -223,33 +222,48 @@ pub enum PaymentVerdict {
 }
 ```
 
-**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read once through the
-streaming reader of bsv-rs 0.5 (0.5.0 at least; `transaction::verify_stream`), one element in hand, the scripts run; a
+**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read through the streaming
+reader of bsv-rs (`transaction::verify_stream`) twice, for its structure alone and then with its scripts run, one
+element in hand (and since 0.5.2 read whole once more by the library's in-memory reader, under the proportional parse
+budget the output check uses, at most `PAYMENT_PARSE_OVERHEAD_MULTIPLE` times its bytes, for its proofs' roots, every
+one asked of the header service before any script runs, and the settlement of each unproven coin's era), the scripts run
+under the node's standard word of the spend's era (since 0.5.2: the chain's parameters from
+`HeaderService::chain_params`, mainnet unless the host says otherwise, the tip and each proven coin's height; an
+unproven coin's era settled by the stack's interval rule, `coin_era`, an era not settled being `NotJudged`: ask the
+wallet's door); a
 refusal of the bytes names the offset and the reader's kind. A longer one is `SizeNotJudged` (above). No count bound
 lives here; the caller may bound work per input.
 
-`verify_brc29_payment` runs, in order: the service gate (`None` is `NoHeaderService`, fail closed, before the bytes
-are read); the reader (a valid BEEF whose unproven transactions spend the parent outputs it carries; invalid bytes
-are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, a refused spend `SpendRefused { txid, input, .. }`, at
-the soonest fault in stream order); with no Atomic prefix, a transaction written last that no unproven entry of the
-BEEF spends, by the reader's own answer (`last_entry_spend`; an entry proven by a BUMP is a mined transaction and is
-not counted) (else `Unverifiable` with `SubjectNotLast { last, spent_by }`, the door's own answer: "This door judges
-the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written
-before it, spends it."; the adapter's 400 `ERR_SUBJECT_NOT_LAST`; and where the reader cannot tell, a transaction
-written last whose txid is also written earlier in the BEEF, `SubjectNotDetermined { last, reason }`, never an
-accept: "This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it:
-{last}, written last, is also written before it. Write each transaction once with the payment last, or name the
-payment with an Atomic prefix."; the adapter's 400 `ERR_SUBJECT_NOT_DETERMINED`); the subject's output (`WrongScript`, then `Underpaid`); a proof's presence (none
-is `Unverifiable` with `NoProof { txid }`, the transaction whose proof is absent); then SPV through the header
-service, each distinct root lowest height first: a root that differs from its header is `RootMismatch`; a root the
-service could not answer makes the verdict `Unverifiable` with `HeaderLookupFailed { height, .. }`, a refusal (fail
-closed, by the rule adopted 2026-10-08: an unchecked root is not evidence); every root matched is `Verified`.
+**A payment is Atomic BEEF (BRC-95).** Its prefix names the transaction that pays. A BEEF with no prefix (V1 or V2
+written alone) is the payer's to send again: `Unverifiable` with `NotAtomic`, whose text says what to send (the same
+payment as Atomic BEEF, the form a BRC-100 wallet's `createAction` returns), before any of the bundle is read or a
+header is asked. The check never rewrites a payer's bytes. The same holds at `verify_payment_output`,
+`payment_subject_txid` and the structural opt-out.
+
+`verify_brc29_payment` runs, in order:
+
+1. the service gate: `None` is `NoHeaderService`, fail closed, before the bytes are read;
+2. the bytes' own words, no header asked and no script run: the size, the Atomic prefix (`NotAtomic`), the structure
+   (`InvalidBeef { offset, kind, .. }` at the soonest fault in stream order), the named transaction's output
+   (`OutputMissing`, `WrongScript`, then `Underpaid`), a proof's presence (`NoProof { txid }`, the transaction whose
+   proof is absent) and the parse budget (`NotJudged`, `memoryBudget`);
+3. every root: each distinct root of the bundle's proofs, lowest height first, asked of the header service. A root
+   that differs from its header is `RootMismatch`; one the service could not answer is `Unverifiable` with
+   `HeaderLookupFailed { height, .. }`, a refusal (fail closed, by the rule adopted 2026-10-08: an unchecked root is
+   not evidence);
+4. the tip, only where it can move the spend's era or where a lock time or a coinbase's depth needs it;
+5. the scripts, under the node's standard word: a spend judged and refused is `SpendRefused { txid, input, .. }`; one
+   not judged (this host's memory or work bound, a coin's era not settled, a parent the payment gives by its id
+   alone) is `MemoryNotJudged`, `WorkNotJudged` or `NotJudged`, never a refusal; all taken is `Verified`.
+
 `verify_brc29_payment_verified` answers the same with the subject's txid (`VerifiedPayment { satoshis, txid }`).
 
 `UnverifiableReason` splits the class: `is_server_side()` is true for
 `HeaderLookupFailed` and `MiningContextUnavailable` (the host's 5xx with the quote kept; the same payment retried later) and false for every
-other reason (the payer's: the host's 4xx, no fields, another payment). `PaymentFault` (an `Err`) is the host's own
-fault alone: the server's key does not derive. A payer's bytes never produce an `Err`.
+other reason (the host's 4xx). Of those, only a spend refused (`node_answer()`'s `ERR_SPEND_REFUSED`) of the payment
+itself or of a transaction it rests on ends the payment; under every other the payer presents the same payment again.
+`PaymentFault` (an `Err`) is the host's own fault alone: the server's key does not derive, or the expected script a
+host passed the script door is not one (`ExpectedScript`). A payer's bytes never produce an `Err`.
 
 Only `Verified` serves (`is_verified`; every other word `is_refused`). `verify_brc29_payment_structural_only` is
 the named opt-out: the reader's structure with no script run, the output, the proof's presence, and the roots NOT
@@ -325,9 +339,8 @@ and single-process hosts. `PAYMENT_NONCE_SCOPE` is deprecated and retained as a 
 
 - `brc29`: BRC-29 derivation (`expected_locking_script`, the sender's side, the derivation-prefix HMAC nonce)
   and the pays-us-correctly check (`verify_payment_output`). `payment_subject_txid` uses the same
-  subject selection, from one parse of the bytes: the Atomic BEEF's named transaction, otherwise the last
-  transaction, which no unproven entry may spend (else `SubjectNotLast`; `SubjectNotDetermined` where the reader
-  cannot tell).
+  subject selection, from one parse of the bytes: the transaction the Atomic BEEF names (a BEEF with no prefix is
+  `NotAtomic` at both).
 - `spv`: the per-root decision (`decide_root`, pinned by a table) and the loop over a proof's roots
   (`check_roots`: the first mismatch decides, the lowest unanswered height is the `HeaderLookupFailed` height).
 - `brc104`: BRC-104 header names, the signed request and response payloads, the header pairs a message is sent as.

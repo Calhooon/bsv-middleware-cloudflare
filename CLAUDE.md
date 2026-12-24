@@ -7,7 +7,7 @@ adapted for the Workers runtime (KV for state, async everywhere, explicit respon
 **Detailed module-level docs are in `src/CLAUDE.md`.** This file is a quick orientation.
 
 Since 0.4.0 this is a two-crate workspace: `core/` is `bsv-middleware-core` (the runtime-free rules: no worker,
-no fetch, no KV/DO/D1, no clock; 0.5.1), and the root crate is the Workers adapter over it (0.8.2). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
+no fetch, no KV/DO/D1, no clock; 0.5.2), and the root crate is the Workers adapter over it (0.8.3). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
 Since 0.5.0 the payment is read through bsv-rs 0.4's streaming reader with the scripts run, and nothing is refused
 for its counts. Since 0.7.7 (core 0.4.6) every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400) bytes of a
 payment, measured on the decoded transaction (the BEEF or transaction bytes, not the header's value or the multipart
@@ -17,7 +17,7 @@ Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no in
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.8.2 on `bsv-rs = "0.9.6"` / core 0.5.1 on `bsv-rs = "0.9.5"` (caret, so a later 0.9 patch resolves), Rust 1.88.
+Current release: adapter 0.8.3 and core 0.5.2, both on `bsv-rs = "0.9.15"` (caret, so a later 0.9 patch resolves), Rust 1.88.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build
@@ -46,11 +46,15 @@ core/src/                — bsv-middleware-core (no runtime dependency)
 ├── verdict.rs          — PaymentVerdict (the six words), UnverifiableReason (is_server_side), VerifiedPayment,
 │                         PaymentFault (the host's own fault alone)
 ├── header_service.rs   — HeaderService trait, MerkleRoot, ServiceError, LookupFn, NoService
+├── coin_era.rs         — the stack's coin-era rule (the creator, the interval, the readings, the verdict, the floor),
+│                         the wallet server's file carried whole
+├── node_word.rs        — the node's word at the exported check: the wire words (`NodeAnswer`), and the settlement of
+│                         each unproven coin's era over the bundle read whole, after every root is checked
 ├── brc29.rs            — derivation (expected / sender locking script, prefix HMAC nonce), verify_payment_output
-├── spv.rs              — decide_root, check_roots (the roots come from the reader; the lowest unanswered height)
-├── payment_verify.rs   — verify_brc29_payment / verify_brc29_payment_verified (ONE pass through bsv-rs 0.4's
-│                         verify_stream with every root granted, a Tap judging the subject's output as the bytes
-│                         pass, then the roots asked of the service), verify_brc29_payment_structural_only
+├── spv.rs              — decide_root, check_roots (the roots come from the bundle; the lowest unanswered height)
+├── payment_verify.rs   — verify_brc29_payment / verify_brc29_payment_verified (bsv-rs's verify_stream for the
+│                         structure and a Tap judging the subject's output, every root asked of the service, then the
+│                         scripts, a proof granted only where its root was checked), verify_brc29_payment_structural_only
 ├── store.rs            : PaymentPrefixStore + PrefixClaim, auth PaymentNonceStore, idempotency ClaimStore, MemoryStore;
 │                         what a backend must offer (compare-and-set, unique key, single-threaded actor)
 ├── store/conformance.rs: feature `conformance`: the kit a host runs against its own stores (N = 2..=33 claims
@@ -92,7 +96,8 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
 │                         header names are the core's brc104, re-exported)
 ├── payment_verify.rs   — the 0.3 verify_brc29_payment* functions over the core, plus
 │                         verify_brc29_payment_verified (VerifiedPayment { satoshis, txid }); UrlHeaderService
-│                         (the 0.3.6 URL gate + Workers fetch), PaymentVerifyError (is_server_side),
+│                         (the 0.3.6 URL gate + Workers fetch), HostHeaderService (the same requests through a
+│                         service binding, the URL otherwise), PaymentVerifyError (is_server_side),
 │                         accept_verdict (the one match from the six words; only Verified is Ok)
 ├── payment_claims.rs   : feature `d1-claims`: exact D1PrefixStore, fleet prefix gate, idempotency D1ClaimStore
 ├── refund/             — feature-gated BRC-41 refunds: issue_refund_from_payment under refund_derivation (the stated rule) and recover_refund; issue_refund_with_derivation and recover_refund_by_derivation; issue_refund (superseded); signer re-exported from the core
@@ -107,23 +112,28 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
   core's six words (`PaymentVerdict`); `payment_verify::accept_verdict` is the ONE match from them to the 0.3
   `Result<u64, PaymentVerifyError>`; `Verified` is its only `Ok`. `Unverifiable { reason: UnverifiableReason }`
   is `Err(PaymentVerifyError::Unverifiable { reason })` there, and the reason splits the class:
-  `is_server_side()` is true for `HeaderLookupFailed { height }` alone (a header service that could not answer:
+  `is_server_side()` is true for `HeaderLookupFailed { height }` and `MiningContextUnavailable` alone (a header
+  service that could not answer for a root, or gave no tip where a lock time or a coinbase's depth needs one:
   fail-closed since 0.4.0 by the ruling of 2026-10-08, 503 at the host with the quote kept, the same payment retried);
-  every other reason is the payer's (`InvalidBeef { offset, kind }`, `SpendRefused { txid, input }`,
+  `SizeNotJudged` (413), `MemoryNotJudged`, `WorkNotJudged` and `NotJudged` (422) are no verdict on the payment;
+  every other reason is the payer's (`NotAtomic`, `InvalidBeef { offset, kind }`, `SpendRefused { txid, input }`,
   `NoProof { txid }`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`:
-  400 with the quote kept, another payment; the no-root ruling of 2026-10-09: the server never fetches a missing
+  400 with the quote kept, the same payment again once it is whole, but where a spend of it or of one it rests on is
+  refused, `ERR_SPEND_REFUSED`; the no-root ruling of 2026-10-09: the server never fetches a missing
   proof). `PaymentFault` (an `Err`) is the host's own fault alone (the server's key, a byte source that failed):
   500; a payer's bytes never produce one. The named structural-only opt-out is the one function that serves with
   roots unchecked, by name (`RootsUnchecked { satoshis, roots }`), outside `accept_verdict`. `NoHeaderService` is a
   server fault (500 at the host, never a 503). Hosts: `NoHeaderService` 500 `ERR_SERVER_MISCONFIGURED`;
-  `Unverifiable` server-side 503 `ERR_HEADER_SERVICE_UNAVAILABLE`; every other refusal 400 `ERR_PAYMENT_INVALID`.
+  `Unverifiable` server-side 503 `ERR_HEADER_SERVICE_UNAVAILABLE`; not judged 413 or 422 under its own code; every
+  refusal of the payment 400 `ERR_PAYMENT_INVALID`.
   Code that wants the words uses `verify_brc29_payment_verdict` or `bsv_middleware_cloudflare::core` directly;
   `verify_brc29_payment_verified` hands back `VerifiedPayment { satoshis, txid }` so a host never re-parses the BEEF.
-  The core's full check reads the bytes ONCE through bsv-rs 0.4's `verify_stream` (scripts run: every unproven
-  transaction's inputs executed against the parent outputs the BEEF carries; an Atomic subject the tip of its
-  ancestry), the roots granted to a `RootsAskedAfter` and asked of the async `HeaderService` afterwards, lowest
-  height first; order: no service → the bytes (soonest fault) → the output (`WrongScript`, `Underpaid`) → a proof →
-  the roots → `Verified`. The stack review repository's question of 2026-10-09 (are the inputs executed? is a
+  The core's full check reads the bytes through bsv-rs's `verify_stream` for their structure alone, reads the
+  bundle whole and asks every proof's root of the async `HeaderService`, lowest height first, then runs the scripts
+  (under the node's standard word of the spend's era since core 0.5.2: every unproven transaction's inputs executed
+  against the parent outputs the BEEF carries, a proof granted only where its root was checked); order: no service →
+  the bytes (soonest fault) → the output (`WrongScript`, `Underpaid`) → a proof → the bundle read whole → the roots →
+  the scripts → each unproven coin's era settled (`node_word`; `NotJudged` means ask the wallet's door) → `Verified`. The stack review repository's question of 2026-10-09 (are the inputs executed? is a
   no-input ancestry refused?) is answered yes since 0.2.0 (0.1.0 was `Beef::verify_valid`, structure alone).
   The middleware's own payment path (`middleware/payment.rs`, `judge_paying_output`) matches the words once more,
   into its decisions: `Verified` serves (`satoshis_paid` is the amount read); `Underpaid` / `WrongScript` 400
@@ -221,7 +231,7 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 |---|---|
 | Express auth middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/auth-express-middleware/` |
 | Express payment middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/payment-express-middleware/` |
-| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.9.6"` (adapter), `"0.9.5"` (core 0.5.0) |
+| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.9.15"` (both crates) |
 
 ## The Durable Object session backend (0.3.3)
 
