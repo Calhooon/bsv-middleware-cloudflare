@@ -57,7 +57,7 @@ lib.rs                    # Crate entry point, re-exports, init_panic_hook()
 | `refund/derivation.rs` | `refund_derivation` (the stated rule: base64 of SHA-256 over `bsv-middleware refund v1 prefix `/`suffix ` and the outpoint) and the older path's derivation label |
 | `refund/recover.rs` | `recover_with` over the private `RecoverStorage` trait (`listActions` with outputs in rounds of four listings, the label alone, beside the reference's failed-actions label, the label alone again, beside it again, counted only when the first and third agree and the second and fourth agree on each action's (txid, status) as multisets, at most three rounds, else `ListActions`; each listing read page by page (100 a page, by offset, until `totalActions` or a short page), more than 1,000 actions `ListActions` (`list`, also `refund_status`'s); an action a failed listing lists at another status than `failed` is `ListActions` (the server does not serve that label); an action in both listings counts in both; `getBeefForTxid` for the refunds and the answered one's unproven ancestors). THE ANSWERS HOLD UNDER THE DOOR'S CONTRACT (README, Refunds): a storage server that serves the failed-actions label as `bsv-wallet-infra-cloudflare` 0.7.11 or later does, and a caller that serializes issue and recovery per refund (issue again only when no earlier issue can still be running; one claim per refund); by derivation a door MAY issue again on `None` only under both, and is advised to refund from the payment instead. Each action is taken (`sending`/`unproven`/`completed` with a txid and output 0 listed paying the key), may come back (`failed` with a txid), undecided (any other status, no txid, or output 0 or its locking script not listed), or never handed over (`failed`, no txid, whatever its outputs). `completed` first (by derivation, of two the smaller txid as lowercase hex text; from a payment two stand); else a receipt only when exactly one is taken and nothing else live stands, anything live beside a taken one is `RefundStands` with every txid known; with none taken, undecided stands; by derivation a may-come-back one stands too, from a payment it answers `None` (a retry spends the same output). A refund answered whose receipt cannot be assembled now, or whose served bytes do not match its listing, is `PaymentRefundError::RefundStands`, never `BeefConstruction` |
 | `storage/mod.rs` | Re-exports for storage trait + KV implementations |
-| `storage/session_storage.rs` | `SessionStorage` trait: pluggable session persistence + single-use nonce consumption (`try_consume_nonce` / `release_nonce`; the door asks the provided `consume_request_nonce`, a `NonceUse`); `SessionNonceStore(&storage)` adapts any of them to the core's `PaymentNonceStore`; `MemorySessionStorage` (`cfg(test)`, `pub(crate)`) is an atomic in-memory test double with consume/release fault injection, used by auth tests |
+| `storage/session_storage.rs` | `SessionStorage` trait: pluggable session persistence + single-use nonce consumption (`try_consume_nonce` / `release_nonce`; the door asks the provided `use_request_nonce` alone, a `RequestUse`); `SessionNonceStore(&storage)` adapts any of them to the core's `PaymentNonceStore`; `MemorySessionStorage` (`cfg(test)`, `pub(crate)`) is an atomic in-memory test double with consume/release fault injection, used by auth tests |
 | `storage/kv_session.rs` | `KvSessionStorage` for BRC-103/104 session persistence with identity index and nonce-consumption records (read-then-write; see residual window note) |
 | `storage/kv_payment.rs` | `KvPaymentStorage` for payment records with unspent/derivation tracking |
 | `transport/mod.rs` | Re-exports for transport layer |
@@ -332,16 +332,15 @@ Payment headers (in `middleware::payment::payment_headers`):
 
 ### Replay Protection (Hardening Divergence from the TS Reference)
 
-The TS reference stack has **no** replay protection: `@bsv/sdk`
-`Peer.processGeneralMessage` (checked at 1.10.3 and 2.0.13) verifies `yourNonce`
-via stateless HMAC and binds `message.nonce` into the signature keyID, but never
-records consumed nonces; `@bsv/payment-express-middleware` 1.2.3 likewise only
-HMAC-checks the derivation prefix and even calls `next()` when
+The TS reference claims a general message's nonce in its session manager after
+the signature (`Peer.ts:1424-1435` at ts-stack 57c5f130);
+`@bsv/payment-express-middleware` 1.2.3 only HMAC-checks the derivation prefix and even calls `next()` when
 `internalizeAction` returns `accepted: false`. Per security audit findings
 #30/#44, this crate diverges deliberately:
 
 - **Auth:** after signature verification, `(session_nonce, x-bsv-auth-nonce)` is
-  consumed via `SessionStorage::consume_request_nonce` (by default `try_consume_nonce`) with `ttl = session_ttl_seconds`;
+  used via `SessionStorage::use_request_nonce` (by default `get_session`, then `get_session_and_consume` where the
+  store has it, else `try_consume_nonce`; one object call in `DoSessionStorage`) with `ttl = session_ttl_seconds`;
   reuse → `401 ERR_REPLAYED_REQUEST`. General messages without a per-request
   nonce → `401 ERR_INVALID_AUTH`. Storage faults fail **closed** (an `Err`,
   never a refusal). Every authentication refusal is the middleware's own

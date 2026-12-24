@@ -213,7 +213,7 @@ pub use payment_verify::{
 };
 pub use storage::do_session::{AuthSessionStore, DoSessionStorage};
 pub use storage::{
-    KvPaymentStorage, KvPrefixStore, KvSessionStorage, LaneVerdict, LaneVerifyAsk, NonceUse,
+    KvPaymentStorage, KvPrefixStore, KvSessionStorage, LaneVerdict, LaneVerifyAsk, RequestUse,
     SessionNonceStore, SessionStorage,
 };
 pub use transport::{auth_headers, CloudflareTransport, HttpRequestData, HttpResponseData};

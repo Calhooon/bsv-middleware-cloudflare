@@ -36,7 +36,8 @@ wallet's payments: one per request, whatever the door answers.
 
 The door runs twice there, its sessions in KV and in the Durable Object store:
 the shape of a request's and a handshake's nonces, the order of the signature
-and the nonce, and the byte bound of a session's cell are asked of each door
+the nonce, one request sent many times at once (served once over the Durable
+Object store), and the byte bound of a session's cell are asked of each door
 that holds them.
 
 ## A header service bound as a Worker

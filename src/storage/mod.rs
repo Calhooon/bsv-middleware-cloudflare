@@ -10,5 +10,5 @@ pub use do_session::{AuthSessionStore, DoSessionStorage};
 pub use kv_payment::KvPaymentStorage;
 pub use kv_session::{KvPrefixStore, KvSessionStorage};
 pub use session_storage::{
-    LaneVerdict, LaneVerifyAsk, NonceUse, SessionNonceStore, SessionStorage,
+    LaneVerdict, LaneVerifyAsk, RequestUse, SessionNonceStore, SessionStorage,
 };

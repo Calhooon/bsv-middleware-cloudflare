@@ -161,11 +161,10 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
   `AuthResult::Authenticated { body }`. Workers consume the body stream during auth
   payload construction, so downstream handlers must use this `body` instead of
   re-reading the request.
-- **Replay protection is a deliberate hardening divergence from the TS reference**
-  (security audit findings #30/#44). The TS stack (`@bsv/sdk` `Peer.processGeneralMessage`,
-  checked through v2.0.13) never records consumed per-request nonces; this crate
-  consumes `(session_nonce, x-bsv-auth-nonce)` via `SessionStorage::try_consume_nonce`
-  (at the door, `SessionStorage::consume_request_nonce`) after signature verification and 401s reuse with `ERR_REPLAYED_REQUEST`. Payment
+- **Replay protection** (security audit findings #30/#44). The door verifies the signature under what
+  the request claims, then asks its store ONE thing, `SessionStorage::use_request_nonce` (session live,
+  the identity its own, `(session_nonce, x-bsv-auth-nonce)` unused), and 401s reuse with
+  `ERR_REPLAYED_REQUEST`; one atomic step in the Durable Object store, read-then-write in KV. Payment
   derivation prefixes bind their first subject txid permanently through `PaymentPrefixStore`
   before any wallet call (M14, BRC-105). Another transaction gets 400
   `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund.
@@ -239,4 +238,4 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 
 ## The Durable Object session backend (0.3.3)
 
-`storage/do_session.rs`: one `AuthSessionStore` object per session nonce holds the session record and the consumed per-request nonces (an atomic put-if-absent after the signature verifies, no KV write per request), its stored text at most `CELL_BYTES_LIMIT`; KV stays the cold path (the identity index, a KV-minted session migrated on first sight, never payment prefixes). Adopt with `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`, a DO binding + migration in the worker's wrangler, and `pub use bsv_middleware_cloudflare::AuthSessionStore;` in the worker crate. The pure `SessionCell` and `route_scope` are unit-pinned.
+`storage/do_session.rs`: one `AuthSessionStore` object per session nonce holds the session record and the consumed per-request nonces (one call a request, after the signature verifies: the session, its identity and the nonce in one atomic step; no KV write per request), its stored text at most `CELL_BYTES_LIMIT`; KV stays the cold path (the identity index, a KV-minted session migrated on first sight, never payment prefixes). Adopt with `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`, a DO binding + migration in the worker's wrangler, and `pub use bsv_middleware_cloudflare::AuthSessionStore;` in the worker crate. The pure `SessionCell` and `route_scope` are unit-pinned.

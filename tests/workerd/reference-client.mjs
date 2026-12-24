@@ -589,6 +589,33 @@ try {
     }
   })
 
+  // One request many times at once, over the store whose session and nonces
+  // are one object's: the door serves it once. Then the object itself, asked
+  // by many calls together at each route that uses a nonce.
+  await check('one request sent many times at once, the Durable Object store: served once', async () => {
+    const TOGETHER = 16
+    const request = await generalRequest('door-do')
+    const answers = await Promise.all(Array.from({ length: TOGETHER }, async () => {
+      const response = await askDoor(...request())
+      return `${response.status} ${JSON.parse(await response.text()).code}`
+    }))
+    const count = answer => answers.filter(given => given === answer).length
+    assert.equal(count('402 ERR_PAYMENT_REQUIRED'), 1, answers.join(', '))
+    assert.equal(count('401 ERR_REPLAYED_REQUEST'), TOGETHER - 1, answers.join(', '))
+    const { headers } = request()[2]
+    const objects = await mf.getDurableObjectNamespace('AUTH_SESSION_STORE', 'door-do')
+    const cell = objects.get(objects.idFromName(headers['x-bsv-auth-your-nonce']))
+    for (const path of ['/session-consume', '/consume']) {
+      for (let round = 0; round < 8; round++) {
+        const body = JSON.stringify({ nonce: nonceOf(32), ttl_seconds: 3600, identity: headers['x-bsv-auth-identity-key'] })
+        const used = await Promise.all(Array.from({ length: TOGETHER }, async () =>
+          (await (await cell.fetch(`https://auth-session-store${path}`, { method: 'POST', body })).json()).fresh))
+        assert.equal(used.filter(fresh => fresh === true).length, 1, path)
+        assert.equal(used.filter(fresh => fresh === false).length, TOGETHER - 1, path)
+      }
+    }
+  })
+
   // The Durable Object's cell is bounded in bytes, inside the platform's
   // 128 KiB for one value: a nonce it has no room for is the caller's 400,
   // and the session is served on.

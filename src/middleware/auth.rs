@@ -8,15 +8,21 @@
 //! - Instead, we provide `sign_response()` which users call before returning a response.
 //! - Express uses in-memory SessionManager. Workers use KV for persistence.
 //! - Express delegates all protocol logic to `Peer`. We implement it directly (same logic).
-//! - **Replay protection (hardening divergence):** the TS reference
-//!   (`@bsv/sdk` `Peer.processGeneralMessage`, verified through v2.0.13)
-//!   never records consumed per-request nonces, so a byte-identical signed
-//!   request replays successfully there for the whole session lifetime. This
-//!   crate consumes `(session_nonce, x-bsv-auth-nonce)` through
-//!   [`SessionStorage::try_consume_nonce`] after signature verification and
-//!   rejects duplicates with `401 ERR_REPLAYED_REQUEST`.
+//! - **Replay protection:** `(session_nonce, x-bsv-auth-nonce)` is used once,
+//!   through [`SessionStorage::use_request_nonce`] after signature
+//!   verification, and a second use is `401 ERR_REPLAYED_REQUEST`. The TS
+//!   reference claims a nonce in its session manager after verification too
+//!   (`Peer.ts:1424-1435` at ts-stack 57c5f130).
 //!
-//! ## Residual replay window (precise statement)
+//! ## What each store holds of a used nonce
+//!
+//! With the Durable Object store
+//! ([`DoSessionStorage`](crate::DoSessionStorage)) the session and the nonce
+//! are one object's, asked in one call: of two uses of one nonce that arrive
+//! together one is taken, and a nonce is remembered to its session's end,
+//! whenever that comes, up to the last
+//! [`CONSUMED_CAP`](crate::storage::do_session::CONSUMED_CAP) nonces of the
+//! session.
 //!
 //! With the default Cloudflare-KV-backed storage ([`KvSessionStorage`]):
 //! 1. A replay arriving at the **same Cloudflare location** after the
@@ -33,9 +39,9 @@
 //!    and forever unless the victim's session is still alive when the record
 //!    lapses.
 //!
-//! A strongly consistent `SessionStorage` implementation (Durable Object
-//! SQLite put-if-absent) eliminates windows 1 and 2 entirely; retaining
-//! nonce records for the whole session lifetime eliminates window 3.
+//! A host's own `SessionStorage` holds what its calls hold: one that answers
+//! [`SessionStorage::use_request_nonce`] in one atomic step, and remembers a
+//! nonce for its session's whole life, has none of the three.
 //!
 //! ## A malformed request is the caller's 400 (0.8.5)
 //!
@@ -80,7 +86,7 @@
 //! ```
 
 use crate::error::{AuthCloudflareError, Result};
-use crate::storage::{KvSessionStorage, NonceUse, SessionStorage};
+use crate::storage::{KvSessionStorage, RequestUse, SessionStorage};
 use crate::transport::cloudflare::body_text;
 use crate::transport::{auth_headers, CloudflareTransport, HttpResponseData};
 use crate::types::{current_time_ms, AuthContext, ErrorResponse, StoredSession};
@@ -254,11 +260,9 @@ use crate::middleware::session_lane as lane;
 use crate::storage::session_storage::LaneVerifyAsk;
 
 /// Why the door refused a request: rendered by [`refusal_response`] as the
-/// middleware's own answer, a 401 (0.4.1) but for a malformed request's 400. Before, three of these were an `Err` every
-/// host rendered as a generic 500, and the clients that re-handshake on 401
-/// only (`AuthFetch` among them) never recovered a stale session. A fault
-/// (storage, the server's own key, the transport, the SDK) is never one of
-/// these: it stays `Err`.
+/// middleware's own answer, a 401 (0.4.1) but for a malformed request's 400.
+/// A fault (storage, the server's own key, the transport, the SDK) is never
+/// one of these: it stays `Err`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AuthRefusal {
     /// A nonce that is not base64 of at most [`NONCE_BYTES_LIMIT`] bytes, or
@@ -689,9 +693,11 @@ async fn authenticate<S: SessionStorage + ?Sized>(
     })
 }
 
-/// Judge a general message over the store: its nonces' shape, the session it names, its
-/// identity binding (NEW-1), its signature under the SESSION's identity, its
-/// per-request nonce (single-use), then the liveness touch. Every
+/// Judge a general message: its nonces' shape, its signature under the
+/// identity and the session nonce it claims, then ONE question to the store
+/// ([`SessionStorage::use_request_nonce`]): is that session live, is it that
+/// identity's (NEW-1), and is this the nonce's first use. A message refused
+/// before that question costs the store nothing. Then the liveness touch. Every
 /// refusal is a value ([`AuthRefusal`], rendered 401 by the door); `Err` is a
 /// storage or SDK fault only. Free of `Request`, `Response` and the clock
 /// (`now_ms` is the caller's), so the whole path executes under native
@@ -711,51 +717,36 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
         return Ok(Refused(refusal));
     }
 
-    // Get session by peer's identity key or nonce
-    let identity_key_hex = message.identity_key.to_hex();
-    let session_nonce = message.your_nonce.as_ref().or(message.nonce.as_ref());
-
-    let session = match session_nonce {
-        Some(nonce) => session_storage.get_session(nonce).await?,
-        None => {
-            session_storage
-                .get_session_by_identity(&identity_key_hex)
-                .await?
-        }
+    // Honest BRC-104 clients always send x-bsv-auth-nonce on General messages
+    // (SimplifiedFetchTransport sets it unconditionally). Without it replay
+    // protection is impossible: refused.
+    let request_nonce = match message.nonce.as_deref() {
+        Some(n) if !n.is_empty() => n,
+        _ => return Ok(Refused(AuthRefusal::MissingNonce)),
     };
 
-    let Some(session) = session else {
-        return Ok(Refused(AuthRefusal::SessionNotFound));
-    };
-
-    if !session.is_authenticated {
-        return Ok(Refused(AuthRefusal::SessionNotAuthenticated));
-    }
-
-    // The signed identity IS the session's: a general message naming another
-    // identity over this session is refused by name before its signature is
-    // judged (the reference verifies with `peerSession.peerIdentityKey`; the
-    // header is a claim — the 2026-09-14 delta-verify NEW-1).
-    if !core_auth::message_identity_is_sessions(message, &SessionBinding::from(&session)) {
-        return Ok(Refused(AuthRefusal::IdentityNotSessions));
-    }
+    // The session and the identity as the message claims them. The signature
+    // is verified under the claim, and the store then holds the claim to the
+    // session's own identity: both or no service (the reference verifies with
+    // `peerSession.peerIdentityKey`; the 2026-09-14 delta-verify NEW-1).
+    let claimed = SessionBinding::new(
+        message.your_nonce.as_deref().unwrap_or(request_nonce),
+        message.identity_key.to_hex(),
+        None,
+    );
 
     // Verify signature: `false` and the core's "not a message for this
     // session" (unsigned) are refusals; a fault below stays an `Err`.
     // With digests, each form the request's own headers give is tried in
     // turn: the first that verifies is the request's; none, a refusal.
     let signature_valid = if digests.is_empty() {
-        verify_message_signature(wallet, message, &session)
+        core_auth::verify_message_signature(wallet, message, &claimed)
+            .map_err(AuthCloudflareError::from)
     } else {
         let mut valid = Ok(false);
         for digest in digests {
-            valid = core_auth::verify_message_digest(
-                wallet,
-                message,
-                &SessionBinding::from(&session),
-                *digest,
-            )
-            .map_err(AuthCloudflareError::from);
+            valid = core_auth::verify_message_digest(wallet, message, &claimed, *digest)
+                .map_err(AuthCloudflareError::from);
             if !matches!(valid, Ok(false)) {
                 break;
             }
@@ -775,58 +766,43 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
         Err(fault) => return Err(fault),
     }
 
-    // Replay protection: consume the per-request
-    // nonce so a byte-identical replay of a signed request is rejected.
-    //
-    // Reference behavior: the TS stack (@bsv/auth-express-middleware 1.2.3 →
-    // @bsv/sdk Peer.processGeneralMessage, verified through v2.0.13) checks
-    // only that yourNonce is a server-created HMAC nonce (verifyNonce) and
-    // binds message.nonce into the signature keyID
-    // (`${message.nonce} ${peerSession.sessionNonce}`) — it never RECORDS a
-    // consumed nonce, so replays re-execute there too. This check is a
-    // deliberate hardening divergence from the reference.
-    //
-    // The per-request nonce (x-bsv-auth-nonce) is the right dedup key: it is
-    // key-derivation input for the signature, so an attacker cannot alter it
-    // without invalidating the signature. Scope = the server session nonce
-    // (unique per session), so identical client nonces across sessions don't
-    // collide.
+    // Replay protection: the per-request nonce (x-bsv-auth-nonce) is used once
+    // within its session. It is key-derivation input for the signature, so it
+    // cannot be altered without invalidating the signature; its scope is the
+    // server session nonce (unique per session), so identical client nonces
+    // across sessions don't collide.
     //
     // Placement: after signature verification, whatever the store (the
     // reference's order too: `Peer.ts:1424-1435` at ts-stack 57c5f130), and
     // before ANY side effect (liveness touch, handler execution).
     //
-    // TTL: the nonce record lives `session_ttl_seconds`. See the module docs
-    // for the exact residual-replay window this leaves under KV and under
-    // sliding session renewal.
-    let request_nonce = match message.nonce.as_deref() {
-        Some(n) if !n.is_empty() => n,
-        // Honest BRC-104 clients always send x-bsv-auth-nonce on General
-        // messages (SimplifiedFetchTransport sets it unconditionally).
-        // Without it replay protection is impossible — reject.
-        _ => return Ok(Refused(AuthRefusal::MissingNonce)),
-    };
-
+    // TTL: the nonce record lives `session_ttl_seconds` or longer. See the
+    // module docs for what each store holds.
+    //
     // Fail closed on storage errors (`?`): a nonce-store outage must not
     // silently disable replay protection. Each nonce key is unique, so this
     // write cannot hit Cloudflare KV's ~1-write/sec/key limit the way the
     // (shared-key) liveness touch could.
-    match session_storage
-        .consume_request_nonce(
-            &session.session_nonce,
+    let session = match session_storage
+        .use_request_nonce(
+            &claimed.session_nonce,
+            &claimed.peer_identity_key,
             request_nonce,
             Some(options.session_ttl_seconds),
         )
         .await?
     {
-        NonceUse::Fresh => {}
-        NonceUse::Used => return Ok(Refused(AuthRefusal::Replayed)),
-        NonceUse::PastBound => {
+        RequestUse::Fresh(session) => session,
+        RequestUse::Used => return Ok(Refused(AuthRefusal::Replayed)),
+        RequestUse::NoSession => return Ok(Refused(AuthRefusal::SessionNotFound)),
+        RequestUse::NotAuthenticated => return Ok(Refused(AuthRefusal::SessionNotAuthenticated)),
+        RequestUse::AnotherIdentity => return Ok(Refused(AuthRefusal::IdentityNotSessions)),
+        RequestUse::PastBound => {
             return Ok(Refused(AuthRefusal::Malformed(
                 "x-bsv-auth-nonce is longer than the session has room for".into(),
             )))
         }
-    }
+    };
 
     // Update session last activity (but NOT peer_nonce).
     // In the TS SDK, peerSession.peerNonce is set ONCE during handshake and
@@ -848,6 +824,8 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
     //   (b) BEST-EFFORT — a write failure (KV 429, transient KV error) is logged
     //       and ignored; the session's existing TTL is still valid, so the
     //       request proceeds authenticated.
+    // The Durable Object store slides the session in the step that used the
+    // nonce and answers it so: no second call is made for it.
     let refresh_after_ms = options.session_ttl_seconds.saturating_mul(1000) / 2;
     if now_ms.saturating_sub(session.last_update) >= refresh_after_ms {
         let mut updated_session = session.clone();
@@ -2456,9 +2434,9 @@ mod tests {
         assert!(!verify_message_signature(&server_wallet, &msg, &junk).unwrap());
     }
 
-    /// Structural: the general path refuses a header identity that is not the
-    /// session's BEFORE the signature is judged, and the verify's counterparty
-    /// is the session's identity (NEW-1); the lane offer header is EXPOSED by
+    /// Structural: the general path verifies a message under the identity it
+    /// claims and asks the store for a session of that identity; a certificate
+    /// message's counterparty is the session's identity (NEW-1); the lane offer header is EXPOSED by
     /// both CORS emitters (NEW-2: a cross-origin fetch sees exposed headers
     /// only, and the SDK rebuilds the signed payload from what it sees).
     #[test]
@@ -2466,13 +2444,18 @@ mod tests {
         let whole = include_str!("auth.rs");
         let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
         let general = &src[src.find("pub async fn process_auth_with_storage").unwrap()..];
-        let bind = general
-            .find("core_auth::message_identity_is_sessions(")
-            .expect("the identity binding");
+        // The claim is what the signature is verified under and what the
+        // store holds to the session's own identity.
         let verify = general
-            .find("verify_message_signature(wallet, message, &session)")
+            .find("core_auth::verify_message_signature(wallet, message, &claimed)")
             .expect("the verify call");
-        assert!(bind < verify, "the binding precedes the signature check");
+        let bind = general
+            .find("&claimed.peer_identity_key,")
+            .expect("the identity the store is asked for");
+        assert!(
+            verify < bind,
+            "the store is asked once the signature verifies"
+        );
         // The verify is the core's, over the SESSION's binding (the core pins
         // its own counterparty: `bsv_middleware_core::auth` tests).
         let verify_fn = &src[src.find("fn verify_message_signature(").unwrap()..];
@@ -2821,13 +2804,14 @@ mod tests {
     }
 
     /// The Durable Object's cell behind the door: one session's
-    /// [`SessionCell`], asked as `DoSessionStorage` asks its object.
-    struct CellStore(std::cell::RefCell<SessionCell>);
+    /// [`SessionCell`], asked as `DoSessionStorage` asks its object, and how
+    /// many times the door asked it.
+    struct CellStore(std::cell::RefCell<SessionCell>, std::cell::Cell<usize>);
 
     #[async_trait::async_trait(?Send)]
     impl SessionStorage for CellStore {
         async fn get_session(&self, _: &str) -> Result<Option<StoredSession>> {
-            Ok(self.0.borrow().get(NOW_MS).cloned())
+            panic!("the door asks its one call")
         }
         async fn get_session_by_identity(&self, _: &str) -> Result<Option<StoredSession>> {
             Ok(None)
@@ -2836,35 +2820,29 @@ mod tests {
             self.0.borrow_mut().save(session.clone(), 3_600, NOW_MS);
             Ok(())
         }
-        async fn update_session(&self, session: &StoredSession) -> Result<()> {
-            self.save_session(session).await
+        async fn update_session(&self, _: &StoredSession) -> Result<()> {
+            panic!("the session slides in the door's one call")
         }
-        async fn try_consume_nonce(&self, _: &str, n: &str, ttl: Option<u64>) -> Result<bool> {
-            Ok(self.0.borrow_mut().consume(n, ttl, NOW_MS))
+        async fn try_consume_nonce(&self, _: &str, _: &str, _: Option<u64>) -> Result<bool> {
+            panic!("the door asks its one call")
         }
-        async fn consume_request_nonce(
+        async fn use_request_nonce(
             &self,
             _: &str,
+            identity: &str,
             n: &str,
             ttl: Option<u64>,
-        ) -> Result<NonceUse> {
-            Ok(self.0.borrow_mut().consume_bounded(n, ttl, NOW_MS))
+        ) -> Result<RequestUse> {
+            self.1.set(self.1.get() + 1);
+            Ok(self.0.borrow_mut().use_request(identity, n, ttl, NOW_MS))
         }
         async fn release_nonce(&self, _: &str, _: &str) -> Result<()> {
             Ok(())
         }
-        async fn get_session_and_consume(
-            &self,
-            _: &str,
-            _: &str,
-            _: Option<u64>,
-        ) -> Result<Option<(Option<StoredSession>, bool)>> {
-            panic!("the door asks the session, then the signature, then the nonce")
-        }
     }
 
     async fn cell_store() -> CellStore {
-        let store = CellStore(Default::default());
+        let store = CellStore(Default::default(), Default::default());
         let mut session = session_for(CLIENT_KEY_HEX, true);
         session.last_update = NOW_MS;
         store.save_session(&session).await.unwrap();
@@ -2887,6 +2865,7 @@ mod tests {
         let refusal = refused(judge_cell(&store, &forged).await);
         assert!(matches!(refusal, AuthRefusal::InvalidSignature(_)));
         assert_eq!(*store.0.borrow(), before);
+        assert_eq!(store.1.get(), 0, "the store is not asked");
         let honest = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, &nonce);
         assert!(matches!(
             judge_cell(&store, &honest).await.unwrap(),
@@ -2918,18 +2897,46 @@ mod tests {
         ));
     }
 
-    /// Whatever the store, the door asks the session, then the signature,
-    /// then the nonce: the one order the general path is written in.
+    /// The door asks its store one thing a request, and a request served once
+    /// is not served again when its session has slid or ended.
+    #[tokio::test]
+    async fn a_request_is_one_call_to_the_store_and_is_never_served_twice() {
+        let store = cell_store().await;
+        // Past half its life: the session slides in the one call.
+        store.0.borrow_mut().session.as_mut().unwrap().last_update = 0;
+        let msg = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, &nonce_of(32));
+        match judge_cell(&store, &msg).await.unwrap() {
+            GeneralJudgement::Accepted(session) => assert_eq!(session.last_update, NOW_MS),
+            GeneralJudgement::Refused(r) => panic!("refused: {r:?}"),
+        }
+        assert_eq!(store.1.get(), 1);
+        let again = refused(judge_cell(&store, &msg).await);
+        assert_eq!(again, AuthRefusal::Replayed);
+        store.0.borrow_mut().expires_at_ms = NOW_MS;
+        let ended = refused(judge_cell(&store, &msg).await);
+        assert_eq!(ended, AuthRefusal::SessionNotFound);
+        *store.0.borrow_mut() = SessionCell::default();
+        let gone = refused(judge_cell(&store, &msg).await);
+        assert_eq!(gone, AuthRefusal::SessionNotFound);
+        assert_eq!(store.1.get(), 4);
+        assert_eq!(*store.0.borrow(), SessionCell::default());
+    }
+
+    /// Whatever the store, the door judges the nonces' shape, then the
+    /// signature, then asks the store its one question: the one order the
+    /// general path is written in.
     #[test]
     fn the_nonce_is_consumed_after_the_signature_verifies_in_every_store() {
         let whole = include_str!("auth.rs");
         let src = &whole[..whole.find("#[cfg(test)]").unwrap()];
         let judge = fn_body(src, "async fn judge_general_message_digest<");
         let at = |step: &str| judge.find(step).unwrap_or_else(|| panic!("{step}"));
-        assert!(at("malformed_nonce(message)") < at("session_storage.get_session(nonce)"));
-        assert!(at("session_storage.get_session(nonce)") < at("match signature_valid {"));
-        assert!(at("match signature_valid {") < at(".consume_request_nonce("));
-        assert!(!judge.contains("get_session_and_consume"));
+        assert!(at("malformed_nonce(message)") < at("match signature_valid {"));
+        assert!(at("match signature_valid {") < at(".use_request_nonce("));
+        let asked = judge.matches("session_storage").count();
+        // The parameter, the one question, and the touch of a store that
+        // does not slide its sessions itself.
+        assert_eq!(asked, 3);
     }
 
     /// The compatibility proof: a storage fault is still an `Err` (the host's

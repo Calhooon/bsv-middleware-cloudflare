@@ -50,11 +50,25 @@ this release by its locks alone.
   `x-bsv-auth-your-nonce` or handshake `initialNonce` is not base64 of at most 64 bytes (`NONCE_BYTES_LIMIT`), and to a
   handshake whose body is over 1 MiB (`HANDSHAKE_BODY_BYTES_LIMIT`). The reference's client sends nonces of 48 bytes and
   less.
-- A request's nonce is used once its signature verifies, at every session store: a request refused at its signature
-  leaves the session as it was. `SessionStorage::consume_request_nonce`, additive, is a provided method that answers a
-  `NonceUse`; a host's own store compiles unchanged and is asked by `try_consume_nonce`.
+- A request's signature is judged first, under the identity and the session the request names, and the session store is
+  asked only for one that verifies. A request whose signature does not verify is 401 `ERR_INVALID_AUTH` whatever session
+  it names, costs no storage call and leaves the session as it was; `ERR_SESSION_NOT_FOUND` is the answer to a request
+  whose signature verifies.
+- The store is asked one thing a request: is the session live, is it that identity's, and is this its nonce's first use.
+  `SessionStorage::use_request_nonce`, additive, is a provided method that answers a `RequestUse`; a host's own store
+  compiles unchanged and is asked by `get_session`, then by `get_session_and_consume` where it has it, else by
+  `try_consume_nonce`.
+- Over the Durable Object store (`process_auth_do`) that is one object call a request, answered in one atomic step: of
+  two uses of one nonce that arrive together one is served, and a request served is not served again when its session
+  slides or ends. A session past half its life slides in the same call. A session remembers its last 1,024 nonces, as
+  before.
+- In the Durable Object store a session that has ended stays ended: `update_session` of one is an `Err`,
+  `AuthCloudflareError::SessionNotFound`, and a session opened in KV is taken into its object once, for the rest of its
+  own life. An object that cannot read its cell, or take such a session, is a storage fault (`Err`, the host's 500). An
+  object is let go one minute after its session ends.
 - A session's cell in the Durable Object store holds at most 120 KiB (`storage::do_session::CELL_BYTES_LIMIT`). A request
-  whose nonce would pass it is 400 `ERR_AUTH_MALFORMED`, and the session goes on serving.
+  whose nonce would pass it is 400 `ERR_AUTH_MALFORMED`, and the session goes on serving. `SessionCell::consume` answers
+  `false` for such a nonce, `DoSessionStorage::try_consume_nonce` an `Err`, and nothing is recorded.
 - A call to the header service, by URL or by service binding, ends within 10 seconds (`HEADER_SERVICE_TIMEOUT`), and its
   answer is read up to 16 KiB for one header (`HEADER_ANSWER_BYTES_LIMIT`) and 256 KiB for many
   (`HEADERS_ANSWER_BYTES_LIMIT`). Past either, the root is unanswered: 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the payment
