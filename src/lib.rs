@@ -23,8 +23,7 @@
 //! - **BRC-29 Payment Verification**: Accept BSV payments for API access
 //! - **Replay Protection**: per-request auth nonces and payment derivation
 //!   prefixes bind their first txid through [`PaymentPrefixStore`]
-//!   (a hardening divergence from the TS reference middleware — see
-//!   [`middleware::auth`] for the precise residual window under Cloudflare KV)
+//!   (see [`middleware::auth`] for what each session store holds)
 //! - **Payment verification before internalize**: [`verify_brc29_payment`]
 //!   checks that a BRC-29 payment output pays this server's derived key the
 //!   quoted amount inside a complete BEEF proof, merkle roots against your own

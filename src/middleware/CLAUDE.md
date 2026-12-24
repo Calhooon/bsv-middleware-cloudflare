@@ -364,7 +364,7 @@ All error responses are JSON with this structure:
 | `ERR_SESSION_NOT_FOUND` | 401 | auth | The signature verifies and the session it names is not held, or has ended |
 | `ERR_INVALID_AUTH` | 401 | auth | The header's identity is not the session's; the signature is missing or wrong; the session never completed its handshake; no per-request nonce; headers that do not form a message; a refused handshake message (0.4.1: a response, never an `Err`) |
 | `ERR_AUTH_MALFORMED` | 400 | auth | A nonce that is not base64 of at most 64 bytes or a handshake's body over 1 MiB, before any storage call; a nonce past the session cell's byte bound |
-| `ERR_REPLAYED_REQUEST` | 401 | auth | The per-request nonce was already used (hardening, not in the reference) |
+| `ERR_REPLAYED_REQUEST` | 401 | auth | The per-request nonce was already used (the reference claims the nonce too, in its session manager, and sends no answer) |
 | `ERR_SERVER_MISCONFIGURED` | 500 | payment | Payment middleware called without prior auth |
 | `ERR_PAYMENT_REQUIRED` | 402 | payment | Payment needed for this resource |
 | `ERR_MALFORMED_PAYMENT` | 400 | payment | The payment cannot be read, or a multipart body is not the payment form (each multipart fault its own sentence) |

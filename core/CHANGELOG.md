@@ -3,7 +3,7 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## 0.5.4 (adapter 0.8.5) (unreleased)
+## 0.5.4 (adapter 0.8.5) - 2026-12-24
 
 The wait a header service asks reaches the payment check's answer, and two of its answers are cured by a transaction's
 own proof. No public signature moves.

@@ -256,13 +256,10 @@ impl SessionCell {
     /// life — `save` (the sliding touch) extends every remembered nonce with
     /// the session, so a captured signed request never outlives the memory of
     /// its nonce while its session still answers (the 2026-09-14 delta-verify
-    /// NEW-3; the KV backend keeps a plain TTL per nonce — a stated divergence
-    /// between the two backends, the KV one's residual is the reference's).
-    /// Bounded: past `CONSUMED_CAP` nonces the earliest-expiring generation is
-    /// evicted (a replay of a request older than that many requests within one
-    /// live session is the residual, and the cell stays under the Durable
-    /// Object's 128 KiB value cap). Expired ones are pruned first, so a nonce
-    /// whose memory lapsed is fresh again.
+    /// NEW-3; the KV backend keeps a plain TTL per nonce).
+    /// Bounded: the cell remembers `CONSUMED_CAP` nonces, those that expire
+    /// last, and stays under the Durable Object's 128 KiB value cap. Expired
+    /// ones are pruned first.
     ///
     /// `false` too, with nothing recorded, for a nonce that would take the
     /// cell past [`CELL_BYTES_LIMIT`].

@@ -109,16 +109,14 @@ pub trait SessionStorage {
     /// backend supports it (e.g. `INSERT OR IGNORE` + row-count in a Durable
     /// Object SQLite database) — that yields exact at-most-once semantics.
     ///
-    /// The reference TS middleware stack (`@bsv/auth-express-middleware`
-    /// 1.2.3 / `@bsv/sdk` `Peer.processGeneralMessage`, and
-    /// `@bsv/payment-express-middleware` 1.2.3 `verifyNonce`) performs **no**
-    /// consumption tracking at all — this method is a deliberate hardening
-    /// divergence.
+    /// The reference claims a general message's nonce too, in its session
+    /// manager, once the signature verifies (`Peer.ts:1424-1435` at ts-stack
+    /// 57c5f130).
     ///
     /// Backends without an atomic primitive (Cloudflare KV) may implement
     /// this as read-then-write; see
-    /// [`KvSessionStorage`](crate::storage::KvSessionStorage) for the precise
-    /// residual replay window that leaves.
+    /// [`KvSessionStorage`](crate::storage::KvSessionStorage) for what that
+    /// holds.
     ///
     /// `ttl_seconds`: `Some(t)` = the record may expire after `t` seconds;
     /// `None` = retain indefinitely. Implementations may retain records

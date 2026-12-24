@@ -533,8 +533,11 @@ keeps both:
 
 BY DERIVATION, a door MAY issue again under a NEW derivation on `recover_refund_by_derivation`'s `Ok(None)` ONLY UNDER
 BOTH CONDITIONS. It is advised not to: it holds the claim, and refunds from the payment (`issue_refund_from_payment`
-with `recover_refund`), where a second issue spends the same output and cannot pay twice. The recovery by derivation
-is for recovering a receipt.
+with `recover_refund`), ALSO ONLY UNDER BOTH CONDITIONS (the storage server lists every `failed` action and any refund
+it may still send, and no earlier issue of this refund can still be running), since a refund under the derivation
+may spend other coins than the payment's output; from the payment, a second issue spends the same output and cannot pay
+twice. A door that does not keep both holds its claim and issues nothing. The recovery by derivation is for recovering a
+receipt.
 
 **How a recovery reads an action.** Each action under the label is TAKEN (`sending`, `unproven`, `completed`, with a
 txid, its output 0 paying the client's key), `failed` WITH A TXID (handed to the server, which may still send it,
@@ -600,8 +603,8 @@ nothing more by itself.
   another key (with its txid when it has one). `Ok(None)` ONLY
   WHEN NO ACTION THE LISTINGS RETURN UNDER THE LABEL WAS EVER HANDED TO THE SERVER (none listed, or `failed` with no
   txid): the door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS of the door's contract, and is
-  advised to hold the claim and refund from the payment (above). A refund the server answered `failed` after it was
-  handed over STANDS on this path for as long as the server lists it so: the recovery answers `RefundStands` each time,
+  advised to hold the claim and refund from the payment, under both too (above). A refund the server answered `failed`
+  after it was handed over STANDS on this path for as long as the server lists it so: the recovery answers `RefundStands` each time,
   and the door holds its claim, an unpaid refund, and issues no other for it, from its coins or from the payment. It
   ends when the server lists the refund as taken. A refund made from the payment from the start
   (`issue_refund_from_payment`) has an end of its own: after a `failed` one, `recover_refund` answers `Ok(None)` and a
@@ -661,7 +664,7 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
 | `PaymentRefundError::RefundStands` | `recover_refund`, `recover_refund_by_derivation` | STANDS: issue no other, call again later |
 | `Ok(Some(receipt))` | `recover_refund`, `recover_refund_by_derivation` | TAKEN: hand the receipt |
 | `Ok(None)` | `recover_refund` | UNDER THE DOOR'S CONTRACT (both conditions): none taken and none undecided; perhaps failed ones, however many up to the listing's bound (199 actions of one txid; from 200 at one status, `ListActions`): issue again from the payment (it spends the same output and cannot pay twice), a handful of times at most, far below 200, then hold the claim and issue nothing more by itself; call `recover_refund` again later, and hand over the receipt it then answers when its txid differs. `InputUnavailable` on that issue: "When issuing again ends" (below) |
-| `Ok(None)` | `recover_refund_by_derivation`, called with the client key the issue used | no refund under the derivation was ever handed to the server. A door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS OF THE DOOR'S CONTRACT; it is advised to hold the claim and refund from the payment (`issue_refund_from_payment` with `recover_refund`), where a second issue cannot pay twice |
+| `Ok(None)` | `recover_refund_by_derivation`, called with the client key the issue used | no refund under the derivation was ever handed to the server. A door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS OF THE DOOR'S CONTRACT; it is advised to hold the claim and refund from the payment (`issue_refund_from_payment` with `recover_refund`), under both conditions too, where a second issue cannot pay twice |
 | any variant a later version adds (the enum is `non_exhaustive`) | any | a wildcard arm: MAY HAVE BEEN SENT; issue no other |
 
 **When issuing again ends.** From a payment, a door that issues again on `recover_refund`'s `Ok(None)` may be answered
@@ -1031,8 +1034,8 @@ bsv-middleware-cloudflare = { version = "0.8.0", features = ["d1-claims"] }
 
 ## Session storage backends
 
-- **KV (default)** - `process_auth(req, &env, &options)`: sessions and the per-request nonce replay guard in the `AUTH_SESSIONS` KV namespace (a read, and a read + write, per authenticated request). KV has no atomic write: the nonce is read, then written, so two uses of one nonce that arrive together, or at two places within KV's propagation time (about 60 seconds), can both be served. A route that must serve a request once takes the Durable Object store, or holds its own key for the action.
-- **Durable Objects (0.3.3, opt-in)** - `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`: one `AuthSessionStore` object per session nonce holds the session record and the consumed nonces, so a request costs one same-colo object round trip, once its signature verifies, and no KV write. In that one call the object finds the session, holds it to the request's identity and uses the nonce, with nothing between: of two uses of one nonce that arrive together one is served, and a request served is not served again when its session slides or ends. A session remembers its last 1,024 nonces, and its cell is bounded at 120 KiB; KV stays the cold path (the identity → session index written at the handshake, a KV-minted session migrated on first sight, the BRC-29 payment nonce scope). Bind the class and add a migration:
+- **KV (default)** - `process_auth(req, &env, &options)`: sessions and the per-request nonce replay guard in the `AUTH_SESSIONS` KV namespace (a read, and a read + write, per authenticated request). The KV store takes one of uses of one nonce that arrive apart: it holds a nonce by the record its first use writes, which every location reads within about 60 seconds and which lasts `session_ttl_seconds`. A route that must serve a request once takes the Durable Object store, or holds its own key for the action.
+- **Durable Objects (0.3.3, opt-in)** - `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`: one `AuthSessionStore` object per session nonce holds the session record and the consumed nonces, so a request costs one same-colo object round trip, once its signature verifies, and no KV write. In that one call the object finds the session, holds it to the request's identity and uses the nonce, with nothing between: the Durable Object store takes exactly one of any uses of one nonce, however they arrive, over the 1,024 nonces a session's object remembers. The object's cell is bounded at 120 KiB; KV stays the cold path (the identity → session index written at the handshake, a KV-minted session taken into its object on first sight, for the rest of its own life). Payment prefixes have their own store. Bind the class and add a migration:
 
 ```toml
 [[durable_objects.bindings]]

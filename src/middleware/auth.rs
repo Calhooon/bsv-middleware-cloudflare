@@ -16,32 +16,22 @@
 //!
 //! ## What each store holds of a used nonce
 //!
-//! With the Durable Object store
-//! ([`DoSessionStorage`](crate::DoSessionStorage)) the session and the nonce
-//! are one object's, asked in one call: of two uses of one nonce that arrive
-//! together one is taken, and a nonce is remembered to its session's end,
-//! whenever that comes, up to the last
-//! [`CONSUMED_CAP`](crate::storage::do_session::CONSUMED_CAP) nonces of the
-//! session.
+//! The Durable Object store takes exactly one of any uses of one nonce,
+//! however they arrive; the KV store takes one of uses that arrive apart. A
+//! host chooses its store by that.
 //!
-//! With the default Cloudflare-KV-backed storage ([`KvSessionStorage`]):
-//! 1. A replay arriving at the **same Cloudflare location** after the
-//!    original nonce write completed is always rejected; concurrent
-//!    in-flight duplicates at that location can race the KV read-then-write
-//!    (sub-second window, no atomic put-if-absent in KV).
-//! 2. A replay arriving at a **different location** may succeed at most once
-//!    per location until the KV write propagates (≤ ~60 seconds after the
-//!    original request).
-//! 3. Nonce records expire after `session_ttl_seconds`. A session kept alive
-//!    past that by the sliding liveness refresh can therefore accept a
-//!    replay of a request **older than `session_ttl_seconds`** — i.e. replay
-//!    of a captured request is rejected for at least the full session TTL,
-//!    and forever unless the victim's session is still alive when the record
-//!    lapses.
+//! - The Durable Object store ([`DoSessionStorage`](crate::DoSessionStorage))
+//!   holds it by one object for the session and its nonces, asked in one call
+//!   and answered in one atomic step. The object remembers
+//!   [`CONSUMED_CAP`](crate::storage::do_session::CONSUMED_CAP) nonces of its
+//!   session, each to the session's end, whenever that comes.
+//! - The default store, Cloudflare KV ([`KvSessionStorage`]), holds it by the
+//!   record a nonce's first use writes, which every location reads within
+//!   about 60 seconds and which lasts `session_ttl_seconds`.
 //!
 //! A host's own `SessionStorage` holds what its calls hold: one that answers
 //! [`SessionStorage::use_request_nonce`] in one atomic step, and remembers a
-//! nonce for its session's whole life, has none of the three.
+//! nonce for its session's whole life, takes exactly one of any uses.
 //!
 //! ## A malformed request is the caller's 400 (0.8.5)
 //!

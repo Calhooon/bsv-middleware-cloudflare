@@ -260,26 +260,17 @@ impl KvSessionStorage {
     /// Records a single-use nonce as consumed (see
     /// [`SessionStorage::try_consume_nonce`] for the contract).
     ///
-    /// # Residual replay window (Cloudflare KV)
+    /// # What it holds
     ///
-    /// Cloudflare KV has **no atomic put-if-absent / compare-and-swap**, and
-    /// writes propagate to other edge locations eventually (up to ~60
-    /// seconds). This read-then-write implementation therefore gives:
+    /// The KV store takes one of uses of one nonce that arrive apart: a read
+    /// of the nonce's record, then its write. Every location reads the record
+    /// within about 60 seconds, and it lasts `ttl_seconds` (60 at least).
     ///
-    /// - **Deterministic rejection** of a replay that reaches the *same*
-    ///   Cloudflare location after the original write completed, and of any
-    ///   replay anywhere after KV propagation (≤ ~60 s).
-    /// - **Residual window**: a replay may be accepted at most once per
-    ///   *other* edge location within the KV propagation window (~60 s of
-    ///   the original request), and concurrent in-flight duplicates at the
-    ///   same location can race the read-then-write (sub-second).
-    ///
-    /// This is the strongest guarantee KV can express. For exact
-    /// at-most-once semantics, back the middleware with a strongly
-    /// consistent [`SessionStorage`] (e.g. Durable Object SQLite with
-    /// `INSERT OR IGNORE`) via
-    /// [`process_auth_with_storage`](crate::process_auth_with_storage). Payments
-    /// require a separate `PaymentPrefixStore`.
+    /// The Durable Object store
+    /// ([`DoSessionStorage`](crate::DoSessionStorage), through
+    /// [`process_auth_do`](crate::process_auth_do)) takes exactly one of any
+    /// uses, however they arrive. Payments require a separate
+    /// `PaymentPrefixStore`.
     pub async fn try_consume_nonce(
         &self,
         scope: &str,

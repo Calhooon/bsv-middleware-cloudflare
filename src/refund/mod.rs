@@ -288,9 +288,12 @@ pub async fn issue_refund_with_spend(
 /// nothing more by itself). On [`recover_refund_by_derivation`]'s `Ok(None)` a door MAY
 /// issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS. It is
 /// advised to hold the claim and refund from the payment
-/// ([`issue_refund_from_payment`] with [`recover_refund`]), where a second
-/// issue spends the same output and cannot pay twice: the recovery by
-/// derivation is for recovering a receipt.
+/// ([`issue_refund_from_payment`] with [`recover_refund`]), ALSO ONLY UNDER
+/// BOTH, since a refund under the derivation may spend other coins than the
+/// payment's output; from the payment, a second issue spends the same
+/// output and cannot pay twice. A door that does not keep both holds its
+/// claim and issues nothing. The recovery by derivation is for recovering
+/// a receipt.
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_refund_with_derivation(
     server_key: &str,
@@ -461,9 +464,12 @@ pub async fn issue_refund_with_options(
 /// nothing more by itself). On [`recover_refund_by_derivation`]'s `Ok(None)` a door MAY
 /// issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS. It is
 /// advised to hold the claim and refund from the payment
-/// ([`issue_refund_from_payment`] with [`recover_refund`]), where a second
-/// issue spends the same output and cannot pay twice: the recovery by
-/// derivation is for recovering a receipt.
+/// ([`issue_refund_from_payment`] with [`recover_refund`]), ALSO ONLY UNDER
+/// BOTH, since a refund under the derivation may spend other coins than the
+/// payment's output; from the payment, a second issue spends the same
+/// output and cannot pay twice. A door that does not keep both holds its
+/// claim and issues nothing. The recovery by derivation is for recovering
+/// a receipt.
 ///
 /// Each action under the label is taken (`sending`, `unproven`,
 /// `completed`, with a txid, its output 0 paying the client's key),
