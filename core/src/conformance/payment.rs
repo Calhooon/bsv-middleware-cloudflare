@@ -59,6 +59,7 @@ use crate::node_word::SPEND_REFUSED_CODE;
 use crate::verdict::{PaymentVerdict, UnverifiableReason, VerifiedPayment};
 
 mod forms;
+mod own_proof;
 pub use forms::{every_form, Difference, FormReport, EVERY_FORM_SEED};
 
 /// Genesis's activation height on mainnet.
@@ -823,7 +824,7 @@ pub fn row_spend_height(row: &serde_json::Value) -> u32 {
 /// One case's answer beside the one wanted.
 #[derive(Clone, Debug)]
 pub struct Outcome {
-    /// `rule`, `lock`, `row`, `root`, `form`, `settled` (property (i)),
+    /// `rule`, `lock`, `row`, `root`, `form`, `own proof`, `settled` (property (i)),
     /// `unsettled` (property (ii)) or `found`.
     pub group: &'static str,
     /// The case.
@@ -912,6 +913,11 @@ impl Report {
 ///   Atomic prefix (V1 and V2): `NotAtomic`, the payer's to send again, never
 ///   judged; and a payment whose proven parent is given by its id alone:
 ///   not judged (`other`), never refused and never taken;
+/// - `own proof`: a refusal of a transaction the payment's own proofs show is
+///   mined, itself or by one that rests on it: not judged (`other`); one of
+///   an output that pays a script hash: refused where every height the
+///   transaction can have is at or past Genesis, else not judged
+///   (`beforeGenesis`); and the neighbours of each;
 /// - `settled`, property (i): where the coin's era is settled (a proven
 ///   coin on both sides of each activation, the tip on both sides of
 ///   Chronicle), the door's answer is the node's word;
@@ -960,6 +966,7 @@ where
     let got = door(unanswered).await;
     report.push("root", name, got, "header lookup failed".into());
     written_forms(&mut door, &mut report).await;
+    own_proof::own_proofs(&mut door, &mut report).await;
     settled_eras(&mut door, &mut report).await;
     unsettled_eras(&mut door, &mut report).await;
     forms::found(&mut door, &mut report).await;

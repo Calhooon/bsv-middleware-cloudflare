@@ -3976,7 +3976,7 @@ mod tests {
         ));
 
         // Signed by the media type alone: the second candidate verifies.
-        let message = signed_by_media_type_alone(&request_id, "media-type-candidates", body);
+        let message = signed_by_media_type_alone(&request_id, "bWVkaWEtdHlwZS1jYW5kaWRhdGVz", body);
         assert!(matches!(
             judged_by(
                 &message,

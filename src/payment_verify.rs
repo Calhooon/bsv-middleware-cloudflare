@@ -3718,11 +3718,13 @@ mod host_header_service_tests {
         let one = serde_json::json!({"status": "success", "value": {
             "version": most, "previousHash": hash, "merkleRoot": hash, "time": most,
             "bits": most, "nonce": most, "height": most, "hash": hash}});
-        assert_eq!(one.to_string().len(), 362);
+        let one = one.to_string().len();
+        assert_eq!(one, 362);
         let header = serde_json::json!({"height": most, "hex": "0".repeat(160)});
         let many = serde_json::json!({"status": "success", "value": vec![header; 1000]});
-        assert_eq!(many.to_string().len(), 191_030);
-        assert!(362 < HEADER_ANSWER_BYTES_LIMIT && 191_030 < HEADERS_ANSWER_BYTES_LIMIT);
+        let many = many.to_string().len();
+        assert_eq!(many, 191_030);
+        assert!(one < HEADER_ANSWER_BYTES_LIMIT && many < HEADERS_ANSWER_BYTES_LIMIT);
     }
 
     /// What `send` answers for a call that takes no time but `takes`, against

@@ -877,6 +877,37 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
             })));
         }
     }
+    // A refusal of a transaction the payment shows is mined, or of an output
+    // to a script hash whose transaction can lie before Genesis, is no
+    // refusal: not judged, and never a taking.
+    if let Verdict::SpendRefused {
+        offset,
+        txid,
+        why:
+            why @ (SpendRefusal::Script(_)
+            | SpendRefusal::OutputNotAvailable { .. }
+            | SpendRefusal::CreatesValue
+            | SpendRefusal::InputValueOutOfRange
+            | SpendRefusal::P2shOutput { .. }
+            | SpendRefusal::NonFinal { .. }
+            | SpendRefusal::PrematureCoinbase { .. }),
+        ..
+    } = &verdict
+    {
+        let script_hash = matches!(why, SpendRefusal::P2shOutput { .. });
+        let genesis = judgment.chain.genesis_height;
+        if let Some((cause, detail)) = bundle.holds_back(*txid, script_hash, genesis) {
+            return Ok(Err(refuse(PaymentVerdict::Unverifiable {
+                reason: UnverifiableReason::NotJudged {
+                    offset: *offset,
+                    txid: display_hex(txid),
+                    input: None,
+                    cause,
+                    detail: detail.to_string(),
+                },
+            })));
+        }
+    }
     let last_entry = reader.last_entry_spend();
     let Settled { satoshis, txid, .. } = match tap.settle_typed(verdict, last_entry, tip_answer) {
         Ok(settled) => settled,

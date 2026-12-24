@@ -39,6 +39,15 @@
 //! fail: refused; they differ, or the interval reaches before Genesis: NOT
 //! JUDGED.
 //!
+//! A refusal is of a transaction not yet mined. Two are held back, each as
+//! NOT JUDGED naming the transaction and no input: one of a transaction the
+//! payment's own bytes show is mined, because a proof carries it or one that
+//! rests on it (`other`); and one of an output that pays a script hash, where
+//! the transaction's height can lie before Genesis (`beforeGenesis`): no
+//! transaction its inputs reach, each line ended at the first a proof
+//! carries, is proven at Genesis or later. Neither is ever a taking, and the
+//! cure of both is that transaction with its own proof.
+//!
 //! NOT JUDGED here is no verdict on the payment: a host asks the wallet's
 //! door (the storage server's `internalizeAction`, which judges the payment
 //! whole), and does not refuse its buyer on it. The answers carry the
@@ -84,6 +93,12 @@ pub const OTHER: &str = "other";
 /// What this check says of an input whose coin's era is not settled
 /// ([`coin_era::COIN_ERA_UNSETTLED`]): the cure.
 pub(crate) const ERA_UNSETTLED_TEXT: &str = "the coin's creator is not proven, and the eras its height can lie in read the coin differently: present the same payment again with the creator's proof, or once the creator is mined";
+/// What this check says of a refused transaction the payment shows is mined
+/// ([`OTHER`]): the cure.
+pub(crate) const MINED_TEXT: &str = "the payment shows this transaction mined, by a proof of it or of one that rests on it, and a rule for a transaction not yet mined does not refuse it: present the same payment again with this transaction's own proof";
+/// What this check says of a transaction not proven that pays a script hash
+/// and whose height can lie before Genesis ([`BEFORE_GENESIS`]): the cure.
+pub(crate) const SCRIPT_HASH_BEFORE_GENESIS_TEXT: &str = "this transaction pays a script hash, an output refused from Genesis on, and its height can lie before Genesis: present the same payment again with this transaction's own proof";
 /// What this check says of an input whose parent the payment gives by its id
 /// alone ([`OTHER`]): no output of the parent was read and no script was run.
 pub(crate) const PARENT_BY_ID_ALONE_TEXT: &str = "the input's parent is given by its id alone: present the same payment again with that transaction's bytes, ahead of the transaction that spends it";
@@ -252,11 +267,15 @@ pub(crate) struct Held {
 /// The bundle read whole by the library's reader: one entry per txid (the
 /// first written in full, as the stream verifier keeps it), the subject
 /// ([`subject_of`]), and each proof's height and root, lowest height first,
-/// each distinct pair once (`None` where a proof's root does not compute).
+/// each distinct pair once (`None` where a proof's root does not compute);
+/// and each transaction a proof carries, whether its entry names the proof,
+/// another, or none, with the first such proof's height. One of 64 bytes is
+/// carried by none: its path proves no transaction.
 pub(crate) struct Bundle(
     HashMap<Txid, Held>,
     Option<Txid>,
     Option<Vec<(u32, String)>>,
+    HashMap<Txid, u32>,
 );
 
 /// The payment's subject in a bundle the library's reader holds: the Atomic
@@ -316,6 +335,20 @@ impl Bundle {
                 .map(|b| b.block_height);
             held.insert(entry.txid(), Held { proven, tx, raw });
         }
+        let mut carried = HashMap::new();
+        for bump in beef.bumps() {
+            for txid in bump
+                .path
+                .iter()
+                .take(1)
+                .flatten()
+                .filter_map(|leaf| leaf.txid())
+            {
+                if held.get(&txid).is_none_or(|h| h.raw.len() != 64) {
+                    carried.entry(txid).or_insert(bump.block_height);
+                }
+            }
+        }
         let roots: Option<Vec<(u32, String)>> = beef
             .bumps()
             .iter()
@@ -330,7 +363,65 @@ impl Bundle {
             roots.dedup();
             roots
         });
-        Ok(Self(held, subject_of(&beef), roots))
+        Ok(Self(held, subject_of(&beef), roots, carried))
+    }
+
+    /// Every transaction met from `starts` through their inputs, `starts`
+    /// among them; a line goes no further than a transaction `ends` holds of
+    /// or one not held in full.
+    fn reached(
+        &self,
+        starts: impl IntoIterator<Item = Txid>,
+        ends: impl Fn(&Txid) -> bool,
+    ) -> HashSet<Txid> {
+        let mut met: HashSet<Txid> = HashSet::new();
+        let mut open: Vec<Txid> = starts.into_iter().collect();
+        while let Some(txid) = open.pop() {
+            if !met.insert(txid) || ends(&txid) {
+                continue;
+            }
+            if let Some(held) = self.0.get(&txid) {
+                open.extend(held.tx.inputs().iter().filter_map(|i| i.source_txid));
+            }
+        }
+        met
+    }
+
+    /// Whether the payment shows `txid` mined: a proof carries it, or one
+    /// held in full that rests on it.
+    fn is_mined(&self, txid: &Txid) -> bool {
+        let proven = self.3.keys().copied().filter(|t| self.0.contains_key(t));
+        self.reached(proven, |_| false).contains(txid)
+    }
+
+    /// Whether `txid`, carried by no proof, can be of a block below `height`:
+    /// no transaction it rests on, each line ended at the first a proof
+    /// carries, is of a block at or above it.
+    fn can_be_below(&self, height: u32, txid: &Txid) -> bool {
+        self.reached([*txid], |t| t != txid && self.3.contains_key(t))
+            .iter()
+            .filter(|t| *t != txid)
+            .filter_map(|t| self.3.get(t))
+            .all(|proven| *proven < height)
+    }
+
+    /// Why a refusal of `txid` (wire order) is no refusal of the payment: the
+    /// cause and its text. `None`: the refusal stands. `script_hash`: it is
+    /// of an output that pays a script hash, refused from `genesis` on.
+    pub(crate) fn holds_back(
+        &self,
+        txid: [u8; 32],
+        script_hash: bool,
+        genesis: u32,
+    ) -> Option<(&'static str, &'static str)> {
+        let txid = Txid::from_wire_bytes(txid);
+        if self.is_mined(&txid) {
+            Some((OTHER, MINED_TEXT))
+        } else if script_hash && self.can_be_below(genesis, &txid) {
+            Some((BEFORE_GENESIS, SCRIPT_HASH_BEFORE_GENESIS_TEXT))
+        } else {
+            None
+        }
     }
 
     /// Each proof's height and root, lowest height first, to hold to the
