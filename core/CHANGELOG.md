@@ -18,7 +18,7 @@ own proof. No public signature moves.
   `NotJudged` (`beforeGenesis`), with the same remedy, where its height can lie before Genesis.
 - The conformance kit's payments (`conformance::payment`) gain the group `own proof`: both answers and their neighbours.
 
-## 0.5.3 (adapter 0.8.4) (unreleased)
+## 0.5.3 (adapter 0.8.4) - 2026-12-24
 
 The payment check asks the header service one question for a payment's heights. No public signature moves.
 
@@ -31,7 +31,7 @@ The payment check asks the header service one question for a payment's heights. 
   root not answered by then is unanswered (`HeaderLookupFailed`, the lowest such height). `Ok(None)` for a height is an
   answer, and the other heights are still judged; the first mismatch decides.
 
-## 0.5.2 (adapter 0.8.3) (unreleased)
+## 0.5.2 (adapter 0.8.3) - 2026-12-24
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era, and settles an
 unproven coin's era by the stack's interval rule. No public signature moves.

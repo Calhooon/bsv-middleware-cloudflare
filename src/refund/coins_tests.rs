@@ -1,8 +1,7 @@
 //! A refund from the server's own coins, over a stand-in storage server that
 //! answers `createAction` with the action a test gives it: what the client
-//! signs, and what it aborts. These tests name no item newer than the refund
-//! calls themselves; those of the host's cap and fee rate are
-//! `coins_options_tests`.
+//! signs, and what it aborts. The host's options, the bounds and what the
+//! answer names are `coins_options_tests`.
 
 use super::payment::{RefundStorage, Refusal};
 use super::{refund_from_coins, RefundError};

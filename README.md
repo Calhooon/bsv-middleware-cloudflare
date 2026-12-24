@@ -466,7 +466,7 @@ What a reply that does not verify comes to is by its call:
 | `getBeefForTxid` | the transaction is not served: a refund that stands is `RefundStands`, its receipt read later |
 | `makeAvailable`, `findOrInsertUser` | the call that opened the session fails, before any refund is asked |
 
-A reply with an HTTP status outside 200 to 299 is the call's failure, signed or not, its text the server's words.
+A reply with an HTTP status outside 200 to 299 is the call's failure, its text the server's words.
 `relinquishOutput`'s answer is not read: the call is best effort. The other calls of `WorkerStorageClient` read a reply
 as they did; its `*_typed` calls answer from the server's verified answer alone.
 

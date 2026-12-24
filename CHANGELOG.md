@@ -5,8 +5,8 @@ patch versions are additive unless a line below says otherwise.
 
 ## Core 0.5.4 and adapter 0.8.5 (unreleased)
 
-What the client signs of a refund a storage server builds, what the auth door and the session store read of a request,
-how long a header service is waited on, and two answers of the payment check. No public signature moves: a host takes
+What the client signs of a refund a storage server builds and which of its answers it reads, what the auth door and the
+session store read of a request, how long a header service is waited on, and two answers of the payment check. No public signature moves: a host takes
 this release by its locks alone.
 
 - A refund from the server's own coins (`issue_refund`, `issue_refund_with_derivation`) is signed when every output of
@@ -45,7 +45,8 @@ this release by its locks alone.
   `PaymentRefundError::ListActions` for `listActions`. A storage server whose answers are not signed refunds nothing
   through this release. `relinquishOutput` is best effort and its answer is not read.
 - `issue_refund_from_payment` tells an abort that fails in the text of `UnexpectedTemplate`, `Signing` and `NotSent`.
-- Every error a door answers has one body: `"status": "error"`, `code` and its text. The bodies of `ERR_PAYMENT_MEMORY`,
+- Every error a door answers with a code has one body: `"status": "error"`, `code` and its text. (A certificate response
+  that brings no certificates keeps the reference's own 400, `{"status":"No certificates provided"}`.) The bodies of `ERR_PAYMENT_MEMORY`,
   `ERR_PAYMENT_SIZE`, `ERR_AUTH_BODY_TOO_LARGE`, `ERR_AUTH_BODIES_FULL` and `ERR_AUTH_BODY_TIMEOUT` gain the `status`
   member; their other members do not move.
 - `PaymentVerifyError::retry_after_seconds()`, additive: the wait a header service asked with its refusal (its
@@ -56,8 +57,9 @@ this release by its locks alone.
 - The rules of `issue_refund_from_payment` (the output it spends, its fee, the template it signs) are unchanged.
 - The auth door answers 400 `ERR_AUTH_MALFORMED`, before any storage call, to a request whose `x-bsv-auth-nonce`,
   `x-bsv-auth-your-nonce` or handshake `initialNonce` is not base64 of at most 64 bytes (`NONCE_BYTES_LIMIT`), and to a
-  handshake whose body is over 1 MiB (`HANDSHAKE_BODY_BYTES_LIMIT`). The reference's client sends nonces of 48 bytes and
-  less.
+  handshake whose body is over 1 MiB (`HANDSHAKE_BODY_BYTES_LIMIT`). Both hold for every message of
+  `/.well-known/auth`: the `nonce` and `yourNonce` of a certificate request or response, and a certificate response's
+  body, whose certificates are to fit in 1 MiB. The reference's client sends nonces of 48 bytes and less.
 - A request's signature is judged first, under the identity and the session the request names, and the session store is
   asked only for one that verifies. A request whose signature does not verify is 401 `ERR_INVALID_AUTH` whatever session
   it names, costs no storage call and leaves the session as it was; `ERR_SESSION_NOT_FOUND` is the answer to a request
@@ -80,7 +82,7 @@ this release by its locks alone.
 - A call to the header service, by URL or by service binding, ends within 10 seconds (`HEADER_SERVICE_TIMEOUT`), and its
   answer is read up to 16 KiB for one header (`HEADER_ANSWER_BYTES_LIMIT`) and 256 KiB for many
   (`HEADERS_ANSWER_BYTES_LIMIT`). Past either, the root is unanswered: 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the payment
-  not judged, the quote kept.
+  not judged, the quote kept. An answer whose body is not UTF-8 is one that cannot be read, answered the same.
 - The payment check answers not judged, 422 `ERR_NOT_JUDGED`, naming the transaction, to a refused transaction that the
   payment's own proofs show is mined (cause `other`), and to one that pays a script hash and whose height can lie before
   Genesis (cause `beforeGenesis`): present the same payment again with that transaction's own proof (core 0.5.4).
@@ -104,7 +106,7 @@ this release by its locks alone.
 - `HeaderService::merkle_roots`, additive (core 0.5.3): a provided method. A host's own header service compiles
   unchanged and is read by `merkle_root`, each height once, up to its first `Err`.
 
-## Core 0.5.2 and adapter 0.8.3 (unreleased)
+## Core 0.5.2 and adapter 0.8.3 - 2026-12-24
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era and settles an
 unproven coin's era (core 0.5.2, its changelog). No public signature moves. The adapter's own paying route,

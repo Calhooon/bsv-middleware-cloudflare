@@ -1471,7 +1471,7 @@ mod tests {
             assert!(failure.unverified);
         }
 
-        // Another status is the untyped call's error, signed or not.
+        // Another status is the untyped call's error.
         for signed in [Signed::AsSent, Signed::Not] {
             let reply = stub.reply(502, &serde_json::json!({"m": 1}), signed);
             assert_eq!(
@@ -1561,7 +1561,7 @@ mod tests {
     }
 
     /// The untyped calls read a reply as they always have: the same error
-    /// for every reply above, and the result of a success, signed or not.
+    /// for every reply above, and the result of a success.
     #[test]
     fn the_untyped_calls_read_as_they_always_have() {
         assert_eq!(

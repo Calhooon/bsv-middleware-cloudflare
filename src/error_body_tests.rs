@@ -1,4 +1,5 @@
-//! Every error a door of this crate answers has one body: a JSON object with
+//! Every error a door of this crate answers with a code has one body: a JSON
+//! object with
 //! `"status": "error"`, the answer's `code`, and its text, `description`
 //! (`message` for `UNAUTHORIZED` alone, the reference's own). What else a
 //! body carries is that answer's own. Each door lists its own errors, with a
