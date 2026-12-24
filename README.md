@@ -664,7 +664,8 @@ The check runs, in order:
    valid with no root and this check refused it). The payer's side either way (ruled 2026-10-09): the server never
    fetches a missing proof; the payer sends a proven BEEF.
 5. **SPV**: each distinct merkle root, lowest height first, is checked against block headers from a
-   ChainTracks-compatible service (`GET {header_url}/findHeaderHexForHeight?height=N`), before any script is run and
+   ChainTracks-compatible service, asked for each height the payment's proofs give, once ([the routes it is
+   asked](#the-routes-a-header-service-is-asked)), before any script is run and
    before any height of a proof is used. Fail-closed both ways: a root
    the service cannot answer for (outage, timeout, HTTP error, height not yet indexed) is `Unverifiable` with
    `HeaderLookupFailed { height, .. }` (the server's own condition: 503-class, the quote kept, the client retries the
@@ -685,6 +686,34 @@ The check runs, in order:
 > DNS and surfaces as a lookup error instead of as the misconfiguration it is. Adopters with no header service opt
 > out of SPV *by name* with `verify_brc29_payment_structural_only(..)` (the reader's structure with no script run,
 > the output, the proof's presence; no root check).
+
+### The routes a header service is asked
+
+The check asks a payment's heights in one call, each height once, at most 1,000 heights a call:
+
+```
+POST {header_url}/findHeaderHexForHeights      {"heights":[900000,900001]}
+200  {"status":"success","value":[{"height":900000,"hex":"<the 80-byte header, 160 hex characters>"}]}
+```
+
+One element answers each height the service holds a header at; a height with no element is one it does not hold, and
+its root is unanswered, never denied. A header service may have this route or not: where it answers 404 or 405 the check
+reads `GET {header_url}/findHeaderHexForHeight?height=N` instead, one height at a time, each height once. A header
+service without the route must answer the `POST` with 404 or 405 to be read this way: any other answer from it is no
+answer, and the payment is not judged.
+
+An answer of the route that carries a header at a height not asked, two headers at one height, or a header that is not
+80 bytes is not read at all: no root is taken from it, the payment is not judged, and the payer sends the same payment
+again.
+
+The check stops asking at the first call the header service does not answer (a 429, any other error status, a failed
+fetch, an answer that cannot be read; at the single read, a height it does not hold too). Every root not answered by
+then is unanswered, and the payment is not judged: `Unverifiable` with `HeaderLookupFailed { height, .. }` for the lowest
+such height, 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept, the same payment sent again later. A root already
+answered with another root than the proof's is `RootMismatch`.
+
+A host with a `HeaderService` of its own changes nothing: `merkle_root` is read once a height, up to its first `Err`. One
+that can answer many heights in one call implements `HeaderService::merkle_roots`.
 
 ### A header service bound as a Worker
 
@@ -735,7 +764,7 @@ pub async fn verify_brc29_payment_source_with_header_service<S: AsyncByteSource,
 
 `resolve` takes the binding where the configuration declares it, and then no request goes to `header_url`; the URL
 remains the fallback where there is no service binding of that name; with neither, the answer is `NoHeaderService`. The
-bound Worker is asked the paths and queries a URL is, from its root (`GET /findHeaderHexForHeight?height=N`,
+bound Worker is asked the paths and queries a URL is, from its root (`POST /findHeaderHexForHeights`, `GET /findHeaderHexForHeight?height=N`,
 `/findChainTipHeaderHex`, `/getChain`, `/findHeaderHexForBlockHash?hash=...`), on the placeholder host
 `header-service.invalid`, and its answers are read by the same code, a failure as the same `HeaderLookupFailed`. A door
 of the core that takes a `HeaderService` (`verify_brc29_payment_stream_with_limits` among them, for a host that names

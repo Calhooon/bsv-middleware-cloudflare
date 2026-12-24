@@ -3,6 +3,19 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## 0.5.3 (adapter 0.8.4) (unreleased)
+
+The payment check asks the header service one question for a payment's heights. No public signature moves.
+
+- `HeaderService::merkle_roots`, a provided method: the merkle roots at many heights in one call. The check asks it for
+  the heights a payment's proofs give, each once, lowest first, a thousand a call. A height absent from the answer is
+  one the service holds no header at: unanswered, never denied.
+- By default it answers `Ok(None)`, no such call: the check reads `merkle_root` at each height, each once. A host's own
+  `HeaderService` compiles unchanged.
+- `check_roots`, and so the payment check, stops asking at the first call or read the service answers with `Err`: every
+  root not answered by then is unanswered (`HeaderLookupFailed`, the lowest such height). `Ok(None)` for a height is an
+  answer, and the other heights are still judged; the first mismatch decides.
+
 ## 0.5.2 (adapter 0.8.3) (unreleased)
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era, and settles an

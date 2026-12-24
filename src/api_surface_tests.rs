@@ -305,6 +305,6 @@ fn the_adapter_names_its_core_exactly() {
         .collect();
     assert_eq!(core_lines.len(), 2, "{core_lines:?}");
     for line in core_lines {
-        assert!(line.contains("version = \"=0.5.2\""), "{line}");
+        assert!(line.contains("version = \"=0.5.3\""), "{line}");
     }
 }

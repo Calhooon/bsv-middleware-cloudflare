@@ -8,6 +8,8 @@
 //   - the bound door asks the bound Worker alone, never the URL;
 //   - the unbound door asks the URL alone;
 //   - the two doors ask the same paths and queries and answer alike.
+// A payment proven at many heights is asked in one call a thousand heights,
+// or one height at a time where the header service has no such route.
 // Nothing leaves this process; Miniflare is disposed on every exit path.
 //
 //   (cd door && worker-build --release)   (worker-build 0.8.4; writes door/build/)
@@ -21,20 +23,43 @@ const { Miniflare } = await import(process.env.MINIFLARE_MODULE ?? 'miniflare')
 const here = dirname(fileURLToPath(import.meta.url))
 const URL_BASE = 'https://headers.test'
 
-/** The stub: `POST /stub` sets its answer, `GET /stub` gives what it was asked since. */
+/**
+ * The stub: `POST /stub` sets its answer, `GET /stub` gives what it was asked since.
+ *
+ * `held` (height to root) are the headers it holds beside `header`. `many` is
+ * its answer at the route for many heights: `held`, one element for each
+ * height held; a status; `malformed` or `error`; with none it has no such
+ * route. `reads` is how many single reads it answers before it answers 429.
+ */
 const STUB = `
-let mode = 'none', header = {}, asked = []
+let mode = 'none', header = {}, asked = [], bodies = [], held = {}, many = null, reads = null
+/** An 80-byte header carrying \`root\` (display hex), as hex. */
+const headerHex = root => '01000000' + '00'.repeat(32) + root.match(/../g).reverse().join('') + '00'.repeat(12)
 export default {
   async fetch (request) {
     const url = new URL(request.url)
     if (url.pathname === '/stub') {
-      if (request.method === 'GET') return Response.json(asked)
-      ;({ mode, header } = await request.json())
+      if (request.method === 'GET') return Response.json(url.search === '?bodies' ? bodies : asked)
+      ;({ mode, header, held = {}, many = null, reads = null } = await request.json())
       asked = []
+      bodies = []
       return new Response('set')
     }
     asked.push(request.method + ' ' + url.origin + ' ' + url.pathname + url.search)
     const success = value => Response.json({ status: 'success', value })
+    if (url.pathname === '/findHeaderHexForHeights') {
+      const body = await request.text()
+      bodies.push(request.headers.get('content-type') + ' ' + body)
+      if (many === null) return new Response('no such route', { status: 404 })
+      if (/^[0-9]+$/.test(many)) return new Response('no', { status: Number(many) })
+      if (many === 'malformed') return new Response('<html>')
+      if (many === 'error') return Response.json({ status: 'error', value: null })
+      return success(JSON.parse(body).heights.filter(height => height in held)
+        .map(height => ({ height, hex: headerHex(held[height]) })))
+    }
+    if (reads !== null && url.pathname === '/findHeaderHexForHeight' && reads-- <= 0) {
+      return new Response('no', { status: 429 })
+    }
     if (/^[0-9]+$/.test(mode)) return new Response('no', { status: Number(mode) })
     if (mode === 'throws') throw new Error('the stub throws')
     if (mode === 'malformed') return new Response('<html>')
@@ -45,6 +70,9 @@ export default {
     }
     if (url.pathname === '/findHeaderHexForHeight' && url.searchParams.get('height') === String(header.height)) {
       return success({ merkleRoot: mode === 'other-root' ? '00'.repeat(32) : header.root })
+    }
+    if (url.pathname === '/findHeaderHexForHeight' && url.searchParams.get('height') in held) {
+      return success({ merkleRoot: held[url.searchParams.get('height')] })
     }
     return new Response('no such route', { status: 404 })
   }
@@ -108,7 +136,8 @@ try {
       byUrl: await (await call('by-url', '/stub')).json()
     }
   }
-  const lines = (origin, paths) => paths.map(path => `GET ${origin} ${path}`)
+  // The stub has no route for many heights here: it is asked once, then the height is read alone.
+  const lines = (origin, paths) => [`POST ${origin} /findHeaderHexForHeights`, ...paths.map(path => `GET ${origin} ${path}`)]
   const held = (answer, want) => {
     const { text, ...rest } = answer
     assert.deepEqual(rest, want, JSON.stringify(answer))
@@ -145,6 +174,71 @@ try {
     held(answer, { status: 500, code: 'ERR_SERVER_MISCONFIGURED' })
     assert.deepEqual([byName, byUrl], [[], []])
   })
+
+  // A payment proven at many heights: what each door asks, counted by route.
+  const MANY = 'POST /findHeaderHexForHeights'
+  const ONE = 'GET /findHeaderHexForHeight'
+  const TIP_HEIGHT = 'GET /findChainTipHeaderHex'
+  const TAKEN = { status: 200, satoshis: 100 }
+  const UNANSWERED = { status: 503, code: 'ERR_HEADER_SERVICE_UNAVAILABLE' }
+  const MISMATCH = { status: 400, code: 'ERR_PAYMENT_INVALID' }
+  const byRoute = asked => {
+    const counts = {}
+    for (const line of asked) {
+      const [method, , path] = line.split(' ')
+      const route = `${method} ${path.split('?')[0]}`
+      counts[route] = (counts[route] ?? 0) + 1
+    }
+    return counts
+  }
+  const paymentRoots = async heights =>
+    Object.fromEntries((await (await call('bound', `/header-service/payment?heights=${heights}`)).json()).roots)
+  /** Both doors on a payment at `heights` heights: the answer, the calls by route, the bodies sent to the route for many. */
+  const manyCheck = (name, heights, stubOf, want, counts, then = () => {}) => check(name, async () => {
+    const roots = await paymentRoots(heights)
+    assert.equal(Object.keys(roots).length, heights)
+    const set = JSON.stringify({ mode: 'good', header: {}, held: roots, ...stubOf(roots) })
+    for (const [worker, asks, other] of [['bound', 'by-name', 'by-url'], ['unbound', 'by-url', 'by-name']]) {
+      for (const stub of [asks, other]) await (await call(stub, '/stub', { method: 'POST', body: set })).text()
+      const answer = await (await call(worker, `/header-service?heights=${heights}&url=${encodeURIComponent(URL_BASE)}`)).json()
+      const asked = await (await call(asks, '/stub')).json()
+      const got = JSON.stringify(byRoute(asked))
+      assert.equal(got, JSON.stringify(counts), `${worker}: calls by route ${got}, want ${JSON.stringify(counts)}`)
+      held(answer, want)
+      assert.deepEqual(await (await call(other, '/stub')).json(), [], `${worker}: the other way was asked`)
+      const singles = asked.filter(line => line.startsWith('GET ') && line.includes('/findHeaderHexForHeight?'))
+      assert.equal(new Set(singles).size, singles.length, `${worker}: a height was read twice`)
+      then({ answer, bodies: await (await call(asks, '/stub?bodies')).json() })
+    }
+  })
+  const range = (from, count) => Array.from({ length: count }, (_, k) => from + k)
+
+  await manyCheck('300 heights, the route for many present: one call, and the tip', 300,
+    () => ({ many: 'held' }), TAKEN, { [MANY]: 1, [TIP_HEIGHT]: 1 },
+    ({ bodies }) => assert.deepEqual(bodies, [`application/json ${JSON.stringify({ heights: range(900000, 300) })}`]))
+  await manyCheck('1,001 heights, the route for many present: two calls, at most 1,000 heights each', 1001,
+    () => ({ many: 'held' }), TAKEN, { [MANY]: 2, [TIP_HEIGHT]: 1 },
+    ({ bodies }) => assert.deepEqual(
+      bodies.map(body => JSON.parse(body.slice('application/json '.length)).heights),
+      [range(900000, 1000), [901000]]))
+  for (const status of ['404', '405']) {
+    await manyCheck(`300 heights, the route for many answers ${status}: each height read once`, 300,
+      () => ({ many: status }), TAKEN, { [MANY]: 1, [ONE]: 300, [TIP_HEIGHT]: 1 })
+  }
+  await manyCheck('300 heights read one at a time, the tenth read answers 429: ten reads, not judged', 300,
+    () => ({ many: '404', reads: 9 }), UNANSWERED, { [MANY]: 1, [ONE]: 10 },
+    ({ answer }) => assert.match(answer.text, /height 900009/))
+  for (const many of ['429', '400', '500', '503', 'malformed', 'error']) {
+    await manyCheck(`300 heights, the route for many answers ${many}: no further call, not judged`, 300,
+      () => ({ many }), UNANSWERED, { [MANY]: 1 },
+      ({ answer }) => assert.match(answer.text, /height 900000/))
+  }
+  await manyCheck('a height not held is absent from the answer: its root is unanswered, the payment not judged', 300,
+    ({ 900150: _, ...held }) => ({ many: 'held', held }), UNANSWERED, { [MANY]: 1 },
+    ({ answer }) => assert.match(answer.text, /height 900150/))
+  await manyCheck('a height not held, and another whose header carries another root: the payment is refused', 300,
+    ({ 900150: _, ...held }) => ({ many: 'held', held: { ...held, 900200: '00'.repeat(32) } }), MISMATCH, { [MANY]: 1 },
+    ({ answer }) => assert.match(answer.text, /900200/))
 
   console.log(`header service: ${passed} of ${passed + failed} checks pass`)
   if (failed > 0) process.exitCode = 1

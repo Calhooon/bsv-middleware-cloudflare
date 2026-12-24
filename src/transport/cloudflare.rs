@@ -1274,7 +1274,7 @@ mod body_bound_tests {
         let clock = Cell::new(1_000u64);
         let (fire, at_deadline) = deadline();
         let (send, body) = arriving();
-        let mut reading = Box::pin(read_bounded(
+        let mut reading = std::pin::pin!(read_bounded(
             count,
             Some("500"),
             bounds,
@@ -1324,7 +1324,7 @@ mod body_bound_tests {
         let bounds = BOUNDS.with_body_deadline(std::time::Duration::from_millis(250));
         let (fire, at_deadline) = deadline();
         let (send, body) = arriving();
-        let mut reading = Box::pin(read_bounded(
+        let mut reading = std::pin::pin!(read_bounded(
             count,
             None,
             bounds,

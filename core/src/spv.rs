@@ -7,6 +7,7 @@
 //! this module parses a BEEF.
 
 use crate::header_service::{HeaderService, MerkleRoot, ServiceError};
+use std::collections::HashMap;
 
 /// What one merkle root's header lookup means for the payment: the pure half
 /// of SPV, pinned by table tests.
@@ -45,24 +46,50 @@ pub enum RootsOutcome {
     AllMatched,
     /// A root differs from its header: the first mismatch, lowest height first.
     Mismatch { height: u32, root: String },
-    /// No root mismatched, but at least one went unanswered: the lowest such
-    /// height and what the service said for it.
+    /// No root the service answered for mismatched, but at least one went
+    /// unanswered: the lowest such height and what the service said for it.
     Unanswered { height: u32, reason: String },
 }
 
+/// The most heights one call of [`HeaderService::merkle_roots`] asks.
+const HEIGHTS_PER_CALL: usize = 1_000;
+
 /// SPV over every root, lowest height first, through `service`. `roots` is
 /// `(height, root hex)` pairs sorted by height (two BUMPs that claim one
-/// height with two roots are two questions, and one of them is a mismatch).
-/// The first mismatch decides (a mismatch at a later height is never masked
-/// by an unanswered lookup at an earlier one); otherwise the lowest
-/// unanswered root makes the outcome [`RootsOutcome::Unanswered`].
+/// height with two roots are held to the one header at that height, and one
+/// of them is a mismatch).
+///
+/// The service is asked for each height once, through
+/// [`HeaderService::merkle_roots`], at most 1,000 heights a call; one that
+/// has no such call is read one height at a time. The first mismatch decides
+/// (a height the service has no header at never masks a mismatch at a later
+/// one) and nothing more is asked. The first call or read the service does
+/// not answer ends the asking too: every root not yet answered is
+/// unanswered. The lowest unanswered root makes the outcome
+/// [`RootsOutcome::Unanswered`].
 pub async fn check_roots<H: HeaderService + ?Sized>(
     roots: &[(u32, String)],
     service: &H,
 ) -> RootsOutcome {
+    let mut heights: Vec<u32> = roots.iter().map(|(height, _)| *height).collect();
+    heights.sort_unstable();
+    heights.dedup();
+
     let mut first_unanswered: Option<(u32, String)> = None;
+    let mut answers: HashMap<u32, Option<MerkleRoot>> = HashMap::new();
+    let mut one_call_for_many = true;
     for (height, root) in roots {
-        match decide_root(*height, root, service.merkle_root(*height).await) {
+        if !answers.contains_key(height) {
+            match ask(service, *height, &heights, &mut one_call_for_many).await {
+                Ok(answered) => answers.extend(answered),
+                Err(reason) => {
+                    first_unanswered.get_or_insert((*height, reason.reason().to_string()));
+                    break;
+                }
+            }
+        }
+        let answer = answers.get(height).cloned().flatten();
+        match decide_root(*height, root, Ok(answer)) {
             RootDecision::Match => {}
             RootDecision::Mismatch => {
                 return RootsOutcome::Mismatch {
@@ -81,10 +108,31 @@ pub async fn check_roots<H: HeaderService + ?Sized>(
     }
 }
 
+/// The service's answers from `height` up: the next [`HEIGHTS_PER_CALL`] of
+/// `heights` (sorted, each once) in one call, or `height` alone where the
+/// service has no call for many, which is asked of it once.
+async fn ask<H: HeaderService + ?Sized>(
+    service: &H,
+    height: u32,
+    heights: &[u32],
+    one_call_for_many: &mut bool,
+) -> Result<Vec<(u32, Option<MerkleRoot>)>, ServiceError> {
+    if *one_call_for_many {
+        let from = heights.partition_point(|h| *h < height);
+        let call = &heights[from..heights.len().min(from + HEIGHTS_PER_CALL)];
+        if let Some(mut found) = service.merkle_roots(call).await? {
+            return Ok(call.iter().map(|h| (*h, found.remove(h))).collect());
+        }
+        *one_call_for_many = false;
+    }
+    Ok(vec![(height, service.merkle_root(height).await?)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::header_service::LookupFn;
+    use std::cell::RefCell;
 
     /// The per-root decision, as a table: match (case-insensitive) accepts,
     /// a different root rejects, an unparseable or empty root rejects, no
@@ -113,9 +161,9 @@ mod tests {
 
     /// The SPV loop over several roots: all matching accepts; one mismatch
     /// rejects naming its height and root; unanswered lookups report the
-    /// lowest height and its cause; an unanswered lookup at one height never
-    /// masks a mismatch at another; two roots at one height are two
-    /// questions.
+    /// lowest height and its cause; a height with no header never masks a
+    /// mismatch at another; a read not answered ends the asking; two roots at
+    /// one height are held to its one header.
     #[tokio::test]
     async fn test_check_roots_table() {
         let roots: Vec<(u32, String)> = vec![(100, "aa".to_string()), (200, "bb".to_string())];
@@ -161,11 +209,20 @@ mod tests {
 
         assert_eq!(
             check_roots(&roots, &answer(&[(100, Err("timeout")), (200, Ok("zz"))])).await,
+            RootsOutcome::Unanswered {
+                height: 100,
+                reason: "timeout".into()
+            },
+            "nothing is asked after a read the service does not answer"
+        );
+
+        assert_eq!(
+            check_roots(&roots, &answer(&[(200, Ok("zz"))])).await,
             RootsOutcome::Mismatch {
                 height: 200,
                 root: "bb".into()
             },
-            "an unanswered root never masks a mismatch"
+            "a height the service has no header at never masks a mismatch"
         );
 
         match check_roots(&roots, &answer(&[(100, Ok("aa"))])).await {
@@ -189,7 +246,186 @@ mod tests {
                 height: 100,
                 root: "cc".into()
             },
-            "two roots at one height are two questions; the one the header does not carry is a mismatch"
+            "two roots at one height: the one the header does not carry is a mismatch"
         );
+    }
+
+    /// A service with a call for many heights: the roots it holds, the calls
+    /// it answers before it answers no more, the calls it has the route for
+    /// before it has none, and what it was asked.
+    struct Many {
+        held: HashMap<u32, MerkleRoot>,
+        answers: usize,
+        routed: usize,
+        calls: RefCell<Vec<Vec<u32>>>,
+        reads: RefCell<Vec<u32>>,
+    }
+
+    impl Many {
+        fn holding(roots: &[(u32, String)]) -> Self {
+            Self {
+                held: roots
+                    .iter()
+                    .map(|(h, root)| (*h, MerkleRoot::new(root.clone())))
+                    .collect(),
+                answers: usize::MAX,
+                routed: usize::MAX,
+                calls: RefCell::default(),
+                reads: RefCell::default(),
+            }
+        }
+        fn sizes(&self) -> Vec<usize> {
+            self.calls.borrow().iter().map(Vec::len).collect()
+        }
+    }
+
+    impl HeaderService for Many {
+        async fn merkle_root(&self, height: u32) -> Result<Option<MerkleRoot>, ServiceError> {
+            self.reads.borrow_mut().push(height);
+            Ok(self.held.get(&height).cloned())
+        }
+        async fn merkle_roots(
+            &self,
+            heights: &[u32],
+        ) -> Result<Option<HashMap<u32, MerkleRoot>>, ServiceError> {
+            self.calls.borrow_mut().push(heights.to_vec());
+            let calls = self.calls.borrow().len();
+            if calls > self.answers {
+                return Err(ServiceError::new("HTTP 429"));
+            }
+            if calls > self.routed {
+                return Ok(None);
+            }
+            Ok(Some(
+                heights
+                    .iter()
+                    .filter_map(|h| Some((*h, self.held.get(h)?.clone())))
+                    .collect(),
+            ))
+        }
+    }
+
+    fn line(count: u32) -> Vec<(u32, String)> {
+        (0..count).map(|h| (h, format!("{h:x}"))).collect()
+    }
+
+    /// The heights are asked in calls of at most a thousand, each height
+    /// once, lowest first, and no single read is made; a reference to a
+    /// service asks as the service does.
+    #[tokio::test]
+    async fn many_heights_are_asked_a_thousand_a_call() {
+        for (count, sizes) in [
+            (1, vec![1]),
+            (300, vec![300]),
+            (1_000, vec![1_000]),
+            (1_001, vec![1_000, 1]),
+            (2_500, vec![1_000, 1_000, 500]),
+        ] {
+            let roots = line(count);
+            let service = Many::holding(&roots);
+            assert_eq!(
+                check_roots(&roots, &&service).await,
+                RootsOutcome::AllMatched
+            );
+            assert_eq!(service.sizes(), sizes, "{count}");
+            assert_eq!(
+                service.calls.borrow().concat(),
+                (0..count).collect::<Vec<_>>()
+            );
+            assert!(service.reads.borrow().is_empty());
+        }
+        let service = Many::holding(&[]);
+        assert_eq!(check_roots(&[], &service).await, RootsOutcome::AllMatched);
+        assert!(service.calls.borrow().is_empty(), "no roots, no call");
+    }
+
+    /// One height named by many proofs is one height of the call; the two
+    /// roots at it are held to its one header.
+    #[tokio::test]
+    async fn a_height_many_proofs_name_is_asked_once() {
+        let mut roots = vec![(7, "aa".to_string()); 3];
+        roots.push((9, "bb".into()));
+        let service = Many::holding(&roots);
+        assert_eq!(
+            check_roots(&roots, &service).await,
+            RootsOutcome::AllMatched
+        );
+        assert_eq!(*service.calls.borrow(), [[7, 9]]);
+
+        roots.insert(3, (7, "cc".into()));
+        let service = Many::holding(&[(7, "aa".into()), (9, "bb".into())]);
+        assert_eq!(
+            check_roots(&roots, &service).await,
+            RootsOutcome::Mismatch {
+                height: 7,
+                root: "cc".into()
+            }
+        );
+        assert_eq!(*service.calls.borrow(), [[7, 9]]);
+    }
+
+    /// A height absent from the answer is unanswered, not denied, and the
+    /// others are judged; a mismatch ends the asking.
+    #[tokio::test]
+    async fn an_absent_height_is_unanswered_and_a_mismatch_decides() {
+        let roots = line(1_500);
+        let mut service = Many::holding(&roots);
+        service.held.remove(&40);
+        assert_eq!(
+            check_roots(&roots, &service).await,
+            RootsOutcome::Unanswered {
+                height: 40,
+                reason: "no header at height 40".into()
+            }
+        );
+        assert_eq!(service.sizes(), [1_000, 500]);
+
+        service.calls.borrow_mut().clear();
+        service.held.insert(41, MerkleRoot::new("other"));
+        assert_eq!(
+            check_roots(&roots, &service).await,
+            RootsOutcome::Mismatch {
+                height: 41,
+                root: "29".into()
+            }
+        );
+        assert_eq!(service.sizes(), [1_000]);
+    }
+
+    /// A call not answered ends the asking: no further call and no single
+    /// read; the answers already given are kept. A service that has no call
+    /// for many is asked for one once, then read a height at a time.
+    #[tokio::test]
+    async fn a_call_not_answered_ends_the_asking_and_no_call_for_many_is_read_singly() {
+        let roots = line(2_500);
+        let refusing = Many {
+            answers: 1,
+            ..Many::holding(&roots)
+        };
+        assert_eq!(
+            check_roots(&roots, &refusing).await,
+            RootsOutcome::Unanswered {
+                height: 1_000,
+                reason: "HTTP 429".into()
+            }
+        );
+        assert_eq!(refusing.sizes(), [1_000, 1_000]);
+        assert!(refusing.reads.borrow().is_empty());
+
+        for (routed, sizes, read_from) in [(0, vec![1_000], 0), (1, vec![1_000, 1_000], 1_000)] {
+            let unrouted = Many {
+                routed,
+                ..Many::holding(&roots)
+            };
+            assert_eq!(
+                check_roots(&roots, &unrouted).await,
+                RootsOutcome::AllMatched
+            );
+            assert_eq!(unrouted.sizes(), sizes);
+            assert_eq!(
+                *unrouted.reads.borrow(),
+                (read_from..2_500).collect::<Vec<_>>()
+            );
+        }
     }
 }

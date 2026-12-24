@@ -77,7 +77,9 @@
 //!    answer is `Unverifiable`
 //!    ([`HeaderLookupFailed`](UnverifiableReason::HeaderLookupFailed) at the
 //!    lowest such height: the server's side, fail closed, the quote kept;
-//!    a mismatch at any height still wins over an outage at another);
+//!    a mismatch at a height the service answered wins over a height it
+//!    holds no header at, and the first call or read it does not answer ends
+//!    the asking);
 //! 6. the scripts, by the streaming reader again, each unlocking script run
 //!    against the parent output the BEEF carries under the node's standard
 //!    word of the spend's era ([`crate::node_word`]: the chain's parameters
@@ -3578,8 +3580,8 @@ mod tests {
         roots_first("value").await;
     }
 
-    /// What a payment costs the header service: each distinct root asked
-    /// once, and the tip's height once where it can move the spend's era.
+    /// What the check asks the header service: each distinct height once,
+    /// and the tip's height once where it can move the spend's era.
     /// An ordinary payment (a key-hash-like spend of a coin proven before
     /// Chronicle, unproven itself) and the same payment refused for its
     /// script.

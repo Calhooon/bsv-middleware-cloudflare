@@ -30,7 +30,9 @@
 //!   answers the satoshis taken, or the refusal's status, code and text.
 //!   `/header-service/source?url=<url>` is the same through the byte source's
 //!   check. `/header-service/payment` answers the height and root of the
-//!   payment's proof (`../header-service.mjs` drives the three).
+//!   payment's proof, and of each of its proofs. `heights=<n>` in any of the
+//!   three queries makes it a payment proven at `n` heights, one without it
+//!   (`../header-service.mjs` drives the three).
 //!
 //! Each route keeps its prefixes in KV (`KvPrefixStore`); under `/d1/` the
 //! same routes keep them in D1 (`D1PrefixStore`, the `CLAIMS` binding).
@@ -140,22 +142,36 @@ async fn client_call(label: &str) -> Result<Response> {
     })
 }
 
-/// A good payment by the core's payment kit: its coin proven at 900,000,
-/// so the check asks that height's root and then the tip's height.
-fn payment() -> kit::Built {
-    kit::build(
-        &[kit::Tx::proven(900_000)],
-        0,
-        &kit::Spend::plain(&kit::ANY_ERA),
-    )
+/// A good payment by the core's payment kit: its coin the last of a line of
+/// `heights` transactions, each proven at a height of its own from 900,000
+/// up, so the check asks those heights' roots and then the tip's height.
+fn payment(heights: u32) -> kit::Built {
+    let shape: Vec<kit::Tx> = (0..heights)
+        .map(|k| kit::Tx {
+            inputs: k.checked_sub(1).map(|p| p as usize).into_iter().collect(),
+            proven: Some(900_000 + k),
+        })
+        .collect();
+    kit::build(&shape, shape.len() - 1, &kit::Spend::plain(&kit::ANY_ERA))
+}
+
+/// `name` in the request's query.
+fn query(req: &Request, name: &str) -> Result<Option<String>> {
+    Ok(req
+        .url()?
+        .query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned()))
+}
+
+/// The payment the request's query names: one height without `heights`.
+fn payment_of(req: &Request) -> Result<kit::Built> {
+    let heights = query(req, "heights")?.and_then(|n| n.parse().ok());
+    Ok(payment(heights.unwrap_or(1).max(1)))
 }
 
 async fn header_service_door(req: &Request, env: &Env) -> Result<Response> {
-    let url = req
-        .url()?
-        .query_pairs()
-        .find(|(name, _)| name == "url")
-        .map(|(_, value)| value.into_owned());
+    let url = query(req, "url")?;
     let refused = |error: PaymentVerifyError| {
         let (status, code) = error.response_class();
         Response::from_json(&json!({ "status": status, "code": code, "text": error.to_string() }))
@@ -164,7 +180,7 @@ async fn header_service_door(req: &Request, env: &Env) -> Result<Response> {
         Ok(service) => service,
         Err(error) => return refused(error),
     };
-    let bytes = payment().bytes;
+    let bytes = payment_of(req)?.bytes;
     let answer = if req.path() == "/header-service/source" {
         verify_brc29_payment_source_with_header_service(
             kit::SERVER_KEY,
@@ -207,8 +223,9 @@ async fn door(req: Request, env: &Env) -> Result<Response> {
             return header_service_door(&req, env).await
         }
         "/header-service/payment" => {
-            let (height, root) = payment().roots.remove(0);
-            return Response::from_json(&json!({ "height": height, "root": root }));
+            let roots = payment_of(&req)?.roots;
+            let (height, root) = &roots[0];
+            return Response::from_json(&json!({ "height": height, "root": root, "roots": roots }));
         }
         "/client/refused" => return client_call("tx-refused").await,
         "/client/dropped" => return client_call("drop").await,
