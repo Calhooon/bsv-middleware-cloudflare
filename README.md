@@ -455,8 +455,8 @@ arguments) and `issue_refund_from_payment_with_spend` (`issue_refund_from_paymen
 spent. `spend.change_outputs` names each change output (`ChangeOutput`): its `vout`, its `satoshis` and its
 `derivation_prefix` and `derivation_suffix`. The output pays the wallet's own BRC-29 key (protocol
 `[2, "3241645161d8"]`, key ID `<derivation_prefix> <derivation_suffix>`, counterparty `self`), so a host that saves the
-four can spend it with its server key. On any receipt, `RefundInfo::beside_refund()` reads the fee and what the outputs after the refund hold from the transaction
-itself (`None` where the receipt does not carry the source of every input).
+four can spend it with its server key. On any receipt, `RefundInfo::beside_refund()` reads the fee and what the outputs
+after the refund hold from the transaction itself (`None` where the receipt does not carry the source of every input).
 
 `issue_refund_from_payment` spends the payment's output alone, at a fixed fee of 23 satoshis, and admits no charge.
 

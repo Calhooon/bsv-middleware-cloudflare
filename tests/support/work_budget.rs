@@ -1086,12 +1086,13 @@ fn assert_not_judged_422(
         "{door}"
     );
     let body = error.memory_decline_body().expect(door);
+    assert_eq!(body["status"], "error", "{door}");
     assert_eq!(body["code"], "ERR_PAYMENT_MEMORY", "{door}");
     assert_eq!(body["resource"], resource, "{door}");
     assert_eq!(body["budget"], 1_000_000, "{door}");
     assert_eq!(body["txid"], txid, "{door}");
     assert_eq!(body["input"], 1, "{door}");
-    assert_eq!(body.as_object().unwrap().len(), 6, "{door}: {body}");
+    assert_eq!(body.as_object().unwrap().len(), 7, "{door}: {body}");
     let description = body["description"].as_str().unwrap();
     assert_eq!(
         description,
@@ -1679,6 +1680,7 @@ fn assert_not_judged_413(
     assert_eq!(error.response_class(), (413, "ERR_PAYMENT_SIZE"), "{door}");
     assert_eq!(error.memory_decline_body(), None, "{door}");
     let body = error.size_decline_body().expect(door);
+    assert_eq!(body["status"], "error", "{door}");
     assert_eq!(body["code"], "ERR_PAYMENT_SIZE", "{door}");
     assert_eq!(body["budget"], LIMIT as u64, "{door}");
     assert_eq!(
@@ -1689,11 +1691,11 @@ fn assert_not_judged_413(
     match size {
         Some(size) => {
             assert_eq!(body["size"], size, "{door}");
-            assert_eq!(body.as_object().unwrap().len(), 4, "{door}: {body}");
+            assert_eq!(body.as_object().unwrap().len(), 5, "{door}: {body}");
         }
         None => {
             assert!(body.get("size").is_none(), "{door}: {body}");
-            assert_eq!(body.as_object().unwrap().len(), 3, "{door}: {body}");
+            assert_eq!(body.as_object().unwrap().len(), 4, "{door}: {body}");
         }
     }
     let lower = body["description"].as_str().unwrap().to_lowercase();
