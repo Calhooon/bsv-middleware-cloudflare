@@ -96,12 +96,12 @@ try {
   const header = await (await call('bound', '/header-service/payment')).json()
   assert.equal(header.height, 900000)
   /** `worker`'s answer while both stubs answer `mode`, and what each stub was asked. */
-  const ask = async (worker, mode, url = URL_BASE) => {
+  const ask = async (worker, mode, url = URL_BASE, path = '/header-service') => {
     for (const name of ['by-name', 'by-url']) {
       await (await call(name, '/stub', { method: 'POST', body: JSON.stringify({ mode, header }) })).text()
     }
     const query = url === null ? '' : `?url=${encodeURIComponent(url)}`
-    const answer = await (await call(worker, `/header-service${query}`)).json()
+    const answer = await (await call(worker, `${path}${query}`)).json()
     return {
       answer,
       byName: await (await call('by-name', '/stub')).json(),
@@ -129,6 +129,12 @@ try {
     })
   }
 
+  await check('the byte source\'s check: the bound door asks the binding, no request to the URL; the payment is taken', async () => {
+    const { answer, byName, byUrl } = await ask('bound', 'good', URL_BASE, '/header-service/source')
+    held(answer, { status: 200, satoshis: 100 })
+    assert.deepEqual(byName, lines('https://header-service.invalid', [HEADER, TIP]))
+    assert.deepEqual(byUrl, [])
+  })
   await check('the binding alone, no URL: the payment is taken', async () => {
     const { answer, byUrl } = await ask('bound', 'good', null)
     held(answer, { status: 200, satoshis: 100 })

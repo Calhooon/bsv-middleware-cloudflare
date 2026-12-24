@@ -28,8 +28,9 @@
 //!   check on one good payment, its header service built by
 //!   `HostHeaderService::resolve` from the binding `HEADERS` and `<url>`;
 //!   answers the satoshis taken, or the refusal's status, code and text.
-//!   `/header-service/payment` answers the height and root of the payment's
-//!   proof (`../header-service.mjs` drives both).
+//!   `/header-service/source?url=<url>` is the same through the byte source's
+//!   check. `/header-service/payment` answers the height and root of the
+//!   payment's proof (`../header-service.mjs` drives the three).
 //!
 //! Each route keeps its prefixes in KV (`KvPrefixStore`); under `/d1/` the
 //! same routes keep them in D1 (`D1PrefixStore`, the `CLAIMS` binding).
@@ -44,12 +45,13 @@
 
 use bsv_middleware_cloudflare::{
     accept_verdict, process_auth, process_payment_with_storage_signed_and_body, sign_json_response,
-    verify_brc29_payment_verdict, AuthMiddlewareOptions, AuthResult, D1PrefixStore,
-    HostHeaderService, KvPrefixStore, KvSessionStorage, PaymentMiddlewareOptions, PaymentResult,
-    PaymentVerifyError, StorageCallError, WorkerStorageClient, PAYMENT_CLAIMS_SCHEMA,
+    verify_brc29_payment_source_with_header_service, verify_brc29_payment_verdict,
+    AuthMiddlewareOptions, AuthResult, D1PrefixStore, HostHeaderService, KvPrefixStore,
+    KvSessionStorage, PaymentMiddlewareOptions, PaymentResult, PaymentVerifyError,
+    StorageCallError, WorkerStorageClient, PAYMENT_CLAIMS_SCHEMA,
 };
 use bsv_middleware_core::conformance::payment as kit;
-use bsv_middleware_core::{PaymentPrefixStore, PrefixClaim, StoreError};
+use bsv_middleware_core::{PaymentPrefixStore, PrefixClaim, SliceSource, StoreError};
 use serde_json::{json, Value};
 use worker::{event, Context, Env, Request, Response, Result};
 
@@ -162,18 +164,37 @@ async fn header_service_door(req: &Request, env: &Env) -> Result<Response> {
         Ok(service) => service,
         Err(error) => return refused(error),
     };
-    let answer = verify_brc29_payment_verdict(
-        kit::SERVER_KEY,
-        &kit::sender(),
-        kit::PREFIX,
-        kit::SUFFIX,
-        &payment().bytes,
-        0,
-        kit::PRICE,
-        Some(&service),
-    )
-    .await
-    .and_then(accept_verdict);
+    let bytes = payment().bytes;
+    let answer = if req.path() == "/header-service/source" {
+        verify_brc29_payment_source_with_header_service(
+            kit::SERVER_KEY,
+            &kit::sender(),
+            kit::PREFIX,
+            kit::SUFFIX,
+            &mut SliceSource::new(&bytes),
+            0,
+            kit::PRICE,
+            Some(&service),
+            None,
+            None,
+            None,
+        )
+        .await
+        .map(|verified| verified.satoshis)
+    } else {
+        verify_brc29_payment_verdict(
+            kit::SERVER_KEY,
+            &kit::sender(),
+            kit::PREFIX,
+            kit::SUFFIX,
+            &bytes,
+            0,
+            kit::PRICE,
+            Some(&service),
+        )
+        .await
+        .and_then(accept_verdict)
+    };
     match answer {
         Ok(satoshis) => Response::from_json(&json!({ "status": 200, "satoshis": satoshis })),
         Err(error) => refused(error),
@@ -182,7 +203,9 @@ async fn header_service_door(req: &Request, env: &Env) -> Result<Response> {
 
 async fn door(req: Request, env: &Env) -> Result<Response> {
     match req.path().as_str() {
-        "/header-service" => return header_service_door(&req, env).await,
+        "/header-service" | "/header-service/source" => {
+            return header_service_door(&req, env).await
+        }
         "/header-service/payment" => {
             let (height, root) = payment().roots.remove(0);
             return Response::from_json(&json!({ "height": height, "root": root }));
