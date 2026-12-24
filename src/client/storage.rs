@@ -1071,13 +1071,18 @@ impl WorkerStorageClient {
     /// names, as presented: where that is the payment or one it rests on, a
     /// new payment may be asked for, the refused one's record kept; where it
     /// is another transaction of the bundle, the same payment is presented
-    /// again without it), `ERR_NOT_FINAL` and `ERR_IMMATURE_COINBASE` (the
-    /// same payment again, never a new one) and `ERR_NOT_JUDGED` (no verdict:
-    /// never replaced by a new payment on this answer alone) come before
-    /// anything is stored. A refused argument (`-32602`, no `data.code`) is
-    /// the same payment again once it is whole. `ERR_TX_REFUSED` and `-32603`
-    /// can come after the payment was stored
-    /// and may still be credited: a host handles those as `NoAnswer`.
+    /// again without it, never a new one), `ERR_NOT_FINAL` and
+    /// `ERR_IMMATURE_COINBASE` (the same payment again, never a new one) and
+    /// `ERR_NOT_JUDGED` (no verdict, `data.cause` says why: never replaced by
+    /// a new payment on this answer alone, the same payment again once its
+    /// cause can change) come before anything is stored. So does a refused
+    /// argument (`-32602`, no `data.code`): the same payment again once it is
+    /// whole, or with the argument corrected, never a new one.
+    /// `ERR_TX_REFUSED` and an internal error (`-32603`) can come after the
+    /// payment was stored, and it may still be credited: a host handles them
+    /// as `NoAnswer`, the same payment again, never a second one. A code not
+    /// named here is handled as `NoAnswer` until its meaning at the server is
+    /// read.
     pub async fn internalize_action_typed(
         &mut self,
         auth: Value,

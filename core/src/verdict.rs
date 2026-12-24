@@ -144,8 +144,8 @@ pub enum UnverifiableReason {
     /// was not judged. The reference verifier runs under no such ceiling and
     /// names no budget here. The way out: present this
     /// payment again once `txid` has its proof (when `txid` is the payment
-    /// itself, once it is mined). A refusal (fail
-    /// closed), never served, never server-side;
+    /// itself, once it is mined). Never served (fail
+    /// closed), never server-side;
     /// [`is_memory_decline`](Self::is_memory_decline) names it. Its text is
     /// the description a host gives the payer. A decline under a WORK bound
     /// is [`WorkNotJudged`](Self::WorkNotJudged).
@@ -170,12 +170,12 @@ pub enum UnverifiableReason {
     /// NOT JUDGED: this host declined work for the script of an input of an
     /// unproven transaction in the payment's BEEF (the payment itself, or an
     /// ancestor the BEEF carries without a proof), under the work bound the
-    /// host named (bsv-rs's `NotJudgedCause::WorkBudgetExceeded` or
-    /// `TransactionWorkBudgetExceeded`). The bound is a bound of this host,
+    /// host named (bsv-rs's `NotJudgedCause::WorkBudgetExceeded`,
+    /// `TransactionWorkBudgetExceeded` or `StreamWorkBudgetExceeded`). The bound is a bound of this host,
     /// not a rule of the chain, so this is no verdict on the payment: the
     /// script was not judged. The way out: present this
-    /// payment again once `txid` has its proof. A
-    /// refusal (fail closed), never served, never server-side;
+    /// payment again once `txid` has its proof.
+    /// Never served (fail closed), never server-side;
     /// [`is_work_decline`](Self::is_work_decline) names it. Its text is the
     /// description a host gives the payer.
     WorkNotJudged {

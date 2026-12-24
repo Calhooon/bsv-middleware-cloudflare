@@ -28,8 +28,7 @@ payment itself or one of its ancestors (bsv-rs runs the scripts of a transaction
 only when it carries no merkle path of its own), and its input (from the payer's own
 bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the budget in force at the door;
 `PaymentVerdict::is_memory_decline()` names it. Its text (`reason.to_string()`) is
-the description to give the payer, one sentence with the two ways out, the free one
-first:
+the description to give the payer, with the way out:
 
 > Not judged: this host declined memory for the script of input 1 of transaction
 > \<txid\>, an unproven transaction in this payment's BEEF (the payment itself or one

@@ -112,8 +112,10 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
   core's six words (`PaymentVerdict`); `payment_verify::accept_verdict` is the ONE match from them to the 0.3
   `Result<u64, PaymentVerifyError>`; `Verified` is its only `Ok`. `Unverifiable { reason: UnverifiableReason }`
   is `Err(PaymentVerifyError::Unverifiable { reason })` there, and the reason splits the class:
-  `is_server_side()` is true for `HeaderLookupFailed { height }` alone (a header service that could not answer:
+  `is_server_side()` is true for `HeaderLookupFailed { height }` and `MiningContextUnavailable` alone (a header
+  service that could not answer for a root, or gave no tip where a lock time or a coinbase's depth needs one:
   fail-closed since 0.4.0 by the ruling of 2026-10-08, 503 at the host with the quote kept, the same payment retried);
+  `SizeNotJudged` (413), `MemoryNotJudged`, `WorkNotJudged` and `NotJudged` (422) are no verdict on the payment;
   every other reason is the payer's (`NotAtomic`, `InvalidBeef { offset, kind }`, `SpendRefused { txid, input }`,
   `NoProof { txid }`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`:
   400 with the quote kept, the same payment again once it is whole, but where a spend of it or of one it rests on is
@@ -122,7 +124,8 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
   500; a payer's bytes never produce one. The named structural-only opt-out is the one function that serves with
   roots unchecked, by name (`RootsUnchecked { satoshis, roots }`), outside `accept_verdict`. `NoHeaderService` is a
   server fault (500 at the host, never a 503). Hosts: `NoHeaderService` 500 `ERR_SERVER_MISCONFIGURED`;
-  `Unverifiable` server-side 503 `ERR_HEADER_SERVICE_UNAVAILABLE`; every other refusal 400 `ERR_PAYMENT_INVALID`.
+  `Unverifiable` server-side 503 `ERR_HEADER_SERVICE_UNAVAILABLE`; not judged 413 or 422 under its own code; every
+  refusal of the payment 400 `ERR_PAYMENT_INVALID`.
   Code that wants the words uses `verify_brc29_payment_verdict` or `bsv_middleware_cloudflare::core` directly;
   `verify_brc29_payment_verified` hands back `VerifiedPayment { satoshis, txid }` so a host never re-parses the BEEF.
   The core's full check reads the bytes through bsv-rs's `verify_stream` for their structure alone, reads the

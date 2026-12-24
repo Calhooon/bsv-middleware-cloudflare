@@ -449,9 +449,9 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
 /// [`Unverifiable`](PaymentVerdict::Unverifiable) with
 /// [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged)
 /// ([`PaymentVerdict::is_memory_decline`]): not judged at this host's bound,
-/// with the transaction, the input, the resource and the budget; a refusal,
-/// never served, never server-side. A decline under the work bound stays
-/// [`SpendRefused`](UnverifiableReason::SpendRefused).
+/// with the transaction, the input, the resource and the budget; never
+/// served, never server-side. A decline under the work bound is
+/// [`WorkNotJudged`](UnverifiableReason::WorkNotJudged), not judged as well.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_stream_with_memory_limit<
     S: AsyncByteSource,

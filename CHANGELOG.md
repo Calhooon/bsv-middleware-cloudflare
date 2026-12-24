@@ -61,7 +61,8 @@ unproven coin's era (core 0.5.2, its changelog). No public signature moves. The 
 - `verify_brc29_payment_source_with_header_service`, additive: `verify_brc29_payment_source_with_limits` with
   `service: Option<&H>` (`H: HeaderService + ?Sized`) in place of `header_url`, the same `VerifiedPayment` and the same
   refusals. A host passes its `HostHeaderService`, or a header service of its own, for a byte source.
-- A host with no header service meets no change: `NoHeaderService`, 500.
+- A host with no header service meets no change at the full check: `NoHeaderService`, 500. One that calls
+  `verify_brc29_payment_structural_only` meets one: a BEEF with no Atomic prefix is `NotAtomic`, 400 (above).
 - A host that holds the expected locking script and not the server's key calls the same check
   (`core::verify_brc29_script_payment_stream_with_limits`), and the library's typed refusal travels beside the word
   (`PaymentRefusal`, `ReaderRefusal`, `TipAnswer`, re-exported beside `PaymentVerdict`). The adapter's own doors
@@ -75,11 +76,11 @@ unproven coin's era (core 0.5.2, its changelog). No public signature moves. The 
 
   | `data.code` | stored | a host |
   |---|---|---|
-  | `ERR_SPEND_REFUSED` | nothing | the server judged the transaction `data.txid` names under the network's relay rules, which refuse it as presented. Where it is the payment or one the payment rests on, a new payment may be asked for, and this payment's record (its txid) is kept; where it is another transaction of the bundle, the same payment is presented again without it |
+  | `ERR_SPEND_REFUSED` | nothing | the server judged the transaction `data.txid` names under the network's relay rules, which refuse it as presented. Where it is the payment or one the payment rests on, a new payment may be asked for, and this payment's record (its txid) is kept; where it is another transaction of the bundle, the same payment is presented again without it, never a new one |
   | `ERR_NOT_FINAL`, `ERR_IMMATURE_COINBASE` | nothing | present THE SAME payment again, never a new one |
   | `ERR_NOT_JUDGED` | nothing | no verdict, `data.cause` says why: never replaced by a new payment on this answer alone; the same payment again once its cause can change |
   | `ERR_TX_REFUSED` | the payment may be | handle it as `NoAnswer`: the same payment again, never a second one |
-  | none: a refused argument (`-32602`) | nothing | present the same payment again once it is whole, or with the argument corrected |
+  | none: a refused argument (`-32602`) | nothing | present the same payment again once it is whole, or with the argument corrected, never a new one |
   | none: an internal error (`-32603`) | the payment may be | handle it as `NoAnswer`: the same payment again, never a second one |
 
   A code not in this table is handled as `NoAnswer` until its meaning at the server is read.

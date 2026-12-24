@@ -41,7 +41,7 @@
 //! |---|---|---|
 //! | `Verified { satoshis }` | `Ok(satoshis)` | serve |
 //! | `NoHeaderService` | `Err(NoHeaderService)` | 500 `ERR_SERVER_MISCONFIGURED`: a misconfiguration, fix the deployment |
-//! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
+//! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`, `MiningContextUnavailable`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_work_decline()` (`WorkNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 [`ERR_PAYMENT_WORK`]: NOT JUDGED at this host's work bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
@@ -331,8 +331,11 @@ pub const DEFAULT_CHAINTRACKS_URL: &str = "https://chaintracks.invalid";
 /// `is_server_side()` 503, `Unverifiable` with `is_size_decline()` 413
 /// [`ERR_PAYMENT_SIZE`] (not judged: longer than this host reads),
 /// `Unverifiable` with `is_memory_decline()` 422
-/// [`ERR_PAYMENT_MEMORY`] (not judged at this host's memory bound), everything
-/// else 400 (the payer's, quote kept).
+/// [`ERR_PAYMENT_MEMORY`] (not judged at this host's memory bound),
+/// `Unverifiable` with `is_work_decline()` 422 [`ERR_PAYMENT_WORK`] (not
+/// judged at this host's work bound), `Unverifiable` with `is_not_judged()`
+/// 422 [`ERR_NOT_JUDGED`] (ask the wallet's door), everything else 400 (the
+/// payer's, quote kept).
 #[derive(Debug)]
 pub enum PaymentVerifyError {
     /// The output's locking script does not pay the server's derived key.
