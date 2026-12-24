@@ -75,7 +75,7 @@ use crate::error::{AuthCloudflareError, Result};
 use crate::storage::{KvSessionStorage, SessionStorage};
 use crate::transport::cloudflare::body_text;
 use crate::transport::{auth_headers, CloudflareTransport, HttpResponseData};
-use crate::types::{current_time_ms, AuthContext, StoredSession};
+use crate::types::{current_time_ms, AuthContext, ErrorResponse, StoredSession};
 use bsv_middleware_core::auth as core_auth;
 use bsv_middleware_core::body_bound::{self, BodyBounds, BodyRefusal};
 use bsv_middleware_core::brc104::signable_response_headers;
@@ -269,6 +269,16 @@ enum AuthRefusal {
     Replayed,
 }
 
+/// An [`AuthRefusal`]'s wire body.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum RefusalBody {
+    /// The reference's own body, for a request with no auth headers.
+    Reference(serde_json::Value),
+    /// This layer's.
+    Own(ErrorResponse),
+}
+
 impl AuthRefusal {
     /// Every refusal is a 401.
     const STATUS: u16 = 401;
@@ -304,21 +314,20 @@ impl AuthRefusal {
     }
 
     /// The wire body.
-    fn body(&self) -> serde_json::Value {
-        // TS Express middleware wire format:
-        //   { status: "error", code: "UNAUTHORIZED", message: "Mutual-authentication failed!" }
-        // Field is `message` (not `description`) — verified against a live
-        // TS server. Handler-layer errors use `description`; middleware-
-        // layer auth errors use `message`. Mirror exactly.
-        let text = match self {
-            Self::NoAuthHeaders => "message",
-            _ => "description",
-        };
-        serde_json::json!({
-            "status": "error",
-            "code": self.code(),
-            text: self.description(),
-        })
+    fn body(&self) -> RefusalBody {
+        match self {
+            // TS Express middleware wire format:
+            //   { status: "error", code: "UNAUTHORIZED", message: "Mutual-authentication failed!" }
+            // Field is `message` (not `description`) — verified against a live
+            // TS server. Handler-layer errors use `description`; middleware-
+            // layer auth errors use `message`. Mirror exactly.
+            Self::NoAuthHeaders => RefusalBody::Reference(serde_json::json!({
+                "status": "error",
+                "code": self.code(),
+                "message": self.description(),
+            })),
+            _ => RefusalBody::Own(ErrorResponse::new(self.code(), self.description())),
+        }
     }
 
     /// An error raised below the door: the 401 class (what
@@ -394,7 +403,8 @@ pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
             | AuthRefusal::MissingNonce
             | AuthRefusal::Replayed => {}
         }
-        errors.push((AuthRefusal::STATUS, refusal.code(), refusal.body()));
+        let body = serde_json::to_value(refusal.body()).unwrap();
+        errors.push((AuthRefusal::STATUS, refusal.code(), body));
     }
     for refusal in [
         BodyRefusal::TooLarge {

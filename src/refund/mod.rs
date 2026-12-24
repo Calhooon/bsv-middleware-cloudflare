@@ -571,6 +571,7 @@ async fn refund_from_coins<S: payment::RefundStorage>(
 }
 
 /// A refund handed to the server.
+#[derive(Debug)]
 struct Sent {
     txid: String,
     /// Its AtomicBEEF.
