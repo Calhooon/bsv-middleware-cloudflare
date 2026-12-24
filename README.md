@@ -705,6 +705,34 @@ let verdict = verify_brc29_payment_verdict(server_key, sender, prefix, suffix, &
 let satoshis = accept_verdict(verdict)?;
 ```
 
+For a byte source (the multipart transport's `part.transaction()` among them) the lines are:
+
+```rust
+let headers = HostHeaderService::resolve(&env, "HEADERS", header_url)?;
+let mut source = part.transaction();
+let verified = verify_brc29_payment_source_with_header_service(server_key, sender, part.prefix(), part.suffix(), &mut source, 0, price, Some(&headers), None, None, None).await?;
+```
+
+The last three arguments are the work limit (`None`: no bound) and the memory and payment byte limits (`None`: the
+defaults), and `verified` is the amount and the payment's txid (`VerifiedPayment { satoshis, txid }`). The answer and the refusals are those of
+`verify_brc29_payment_source_with_limits`, which takes a `header_url`:
+
+```rust
+pub async fn verify_brc29_payment_source_with_header_service<S: AsyncByteSource, H: HeaderService + ?Sized>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    source: &mut S,
+    output_index: usize,
+    required_satoshis: u64,
+    service: Option<&H>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+    payment_bytes_limit: Option<usize>,
+) -> Result<VerifiedPayment, PaymentVerifyError>
+```
+
 `resolve` takes the binding where the configuration declares it, and then no request goes to `header_url`; the URL
 remains the fallback where there is no service binding of that name; with neither, the answer is `NoHeaderService`. The
 bound Worker is asked the paths and queries a URL is, from its root (`GET /findHeaderHexForHeight?height=N`,

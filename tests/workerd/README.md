@@ -43,5 +43,6 @@ behind the URL. For each answer the stub gives (a header, another root, not
 found, an error, a malformed body, a throw, 400, 404, 429, 500, 503) the bound
 door asks the binding and never the URL, the unbound door asks the URL, and
 the two ask the same paths and answer alike; with neither, nothing is served.
+The byte source's check takes the same payment through the bound service.
 
     node header-service.mjs               # exits nonzero on any failed check

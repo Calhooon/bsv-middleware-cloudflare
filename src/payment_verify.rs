@@ -199,7 +199,8 @@
 //! closure's door judges under mainnet's activation heights with no tip: a
 //! host on another chain passes `UrlHeaderService::resolve(..)?.with_chain_params(..)`,
 //! or its own [`HeaderService`] naming its chain, to
-//! [`verify_brc29_payment_verdict`] or the core's doors.
+//! [`verify_brc29_payment_verdict`],
+//! [`verify_brc29_payment_source_with_header_service`] or the core's doors.
 //!
 //! The configuration gate (`resolve_header_service`) is a pure function,
 //! pinned by table tests; the per-root decision is the core's
@@ -1179,8 +1180,9 @@ impl HeaderService for UrlHeaderService {
 /// from the bound Worker's root, and every answer is read by the same code;
 /// a call through a service binding stays on the platform.
 ///
-/// Pass it to [`verify_brc29_payment_verdict`], or to a door of the core
-/// that takes a [`HeaderService`].
+/// Pass it to [`verify_brc29_payment_verdict`], to
+/// [`verify_brc29_payment_source_with_header_service`] for a byte source, or
+/// to a door of the core that takes a [`HeaderService`].
 #[derive(Debug, Clone)]
 pub struct HostHeaderService {
     service: Option<worker::Fetcher>,
@@ -1732,7 +1734,7 @@ pub async fn verify_brc29_payment_source_with_limits<S: bsv_middleware_core::Asy
     payment_bytes_limit: Option<usize>,
 ) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
     let service = UrlHeaderService::resolve(header_url).ok();
-    match bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+    verify_brc29_payment_source_with_header_service(
         server_key,
         sender_identity_key,
         derivation_prefix,
@@ -1741,6 +1743,46 @@ pub async fn verify_brc29_payment_source_with_limits<S: bsv_middleware_core::Asy
         output_index,
         required_satoshis,
         service.as_ref(),
+        work_limit,
+        memory_limit,
+        payment_bytes_limit,
+    )
+    .await
+}
+
+/// [`verify_brc29_payment_source_with_limits`] through a header service the
+/// host passes, in place of a `header_url`: a [`HostHeaderService`], a
+/// [`UrlHeaderService`] on another chain, or the host's own
+/// [`HeaderService`]. The other arguments, the answer and the refusals are
+/// the same; `None` is [`PaymentVerifyError::NoHeaderService`] before a byte
+/// of the source is read. The byte-source functions that take a `header_url`
+/// call this one.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_brc29_payment_source_with_header_service<
+    S: bsv_middleware_core::AsyncByteSource,
+    H: HeaderService + ?Sized,
+>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    source: &mut S,
+    output_index: usize,
+    required_satoshis: u64,
+    service: Option<&H>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+    payment_bytes_limit: Option<usize>,
+) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
+    match bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        source,
+        output_index,
+        required_satoshis,
+        service,
         work_limit,
         memory_limit,
         payment_bytes_limit,

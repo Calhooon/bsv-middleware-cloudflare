@@ -52,11 +52,15 @@ unproven coin's era (core 0.5.2, its changelog). No public signature moves. The 
   in question; the tip with its median time (12 requests) is asked only for a lock time or a coinbase's depth.
 - `UrlHeaderService::with_chain_params` names another chain than mainnet, the default; a testnet host sets it. Every
   function that takes a `header_url`, and the lookup closure's door, judges under mainnet's activation heights: a
-  host on another chain passes its own service to `verify_brc29_payment_verdict`.
+  host on another chain passes its own service to `verify_brc29_payment_verdict`, or for a byte source to
+  `verify_brc29_payment_source_with_header_service`.
 - `HostHeaderService`, additive: a host's header service reached through a service binding.
   `HostHeaderService::resolve(env, binding, header_url)` takes the binding where the configuration declares it and the
   URL otherwise; the requests and the reading of every answer are `UrlHeaderService`'s. The README shows the
   configuration.
+- `verify_brc29_payment_source_with_header_service`, additive: `verify_brc29_payment_source_with_limits` with
+  `service: Option<&H>` (`H: HeaderService + ?Sized`) in place of `header_url`, the same `VerifiedPayment` and the same
+  refusals. A host passes its `HostHeaderService`, or a header service of its own, for a byte source.
 - A host with no header service meets no change: `NoHeaderService`, 500.
 - A host that holds the expected locking script and not the server's key calls the same check
   (`core::verify_brc29_script_payment_stream_with_limits`), and the library's typed refusal travels beside the word
