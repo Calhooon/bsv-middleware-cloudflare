@@ -23,7 +23,7 @@ Since 0.4.0 the rules live in a runtime-free crate, [`bsv-middleware-core`](core
 |---|---|
 | BRC-103 message build and verify over a `SessionBinding` (sign, verify against the SESSION's identity, the handshake replies, response signing) | reading a `worker::Request` into those messages, the session records, the replay guard, the HTTP answers, CORS |
 | BRC-29 derivation, the output check, the streaming reader's validity and spends (bsv-rs 0.4.0, the scripts run; since core 0.5.2 under the node's standard word of the spend's era, an unproven coin's era settled by the stack's interval rule, `NotJudged` meaning ask the wallet's door), the proof's presence and the SPV decision, answered in six words (`PaymentVerdict`: `Verified`, `Underpaid`, `WrongScript`, `NoHeaderService`, `RootMismatch`, `Unverifiable { reason }`) | `verify_brc29_payment` and friends with their 0.3 signatures, `PaymentVerifyError`, and `accept_verdict`, the one visible match from the words to it |
-| the `HeaderService` trait (no URL type in the core; `None` fails closed) | `UrlHeaderService`: Workers `fetch` to a ChainTracks-compatible base URL behind the 0.3.6 configuration gate |
+| the `HeaderService` trait (no URL type in the core; `None` fails closed) | `UrlHeaderService`: Workers `fetch` to a ChainTracks-compatible base URL behind the 0.3.6 configuration gate; `HostHeaderService`: the same requests through a service binding where the host declares one |
 | the `PaymentNonceStore` and `ClaimStore` traits | KV, Durable Object and D1 implementations (`SessionNonceStore`, `D1ClaimStore`) |
 | the session lane's rules, the refund key derivation and the template signer, the context types | the lane's door and store, `issue_refund` over the storage client |
 
@@ -685,6 +685,34 @@ The check runs, in order:
 > DNS and surfaces as a lookup error instead of as the misconfiguration it is. Adopters with no header service opt
 > out of SPV *by name* with `verify_brc29_payment_structural_only(..)` (the reader's structure with no script run,
 > the output, the proof's presence; no root check).
+
+### A header service bound as a Worker
+
+A host whose header service is a Worker can bind it by name; a call through a service binding stays on the platform.
+The host adds the binding, under a name of its choice:
+
+```toml
+[[services]]
+binding = "HEADERS"
+service = "<your-header-service>"
+```
+
+and builds its door with the one constructor:
+
+```rust
+let headers = HostHeaderService::resolve(&env, "HEADERS", header_url)?;
+let verdict = verify_brc29_payment_verdict(server_key, sender, prefix, suffix, &tx_bytes, 0, price, Some(&headers)).await?;
+let satoshis = accept_verdict(verdict)?;
+```
+
+`resolve` takes the binding where the configuration declares it, and then no request goes to `header_url`; the URL
+remains the fallback where there is no service binding of that name; with neither, the answer is `NoHeaderService`. The
+bound Worker is asked the paths and queries a URL is, from its root (`GET /findHeaderHexForHeight?height=N`,
+`/findChainTipHeaderHex`, `/getChain`, `/findHeaderHexForBlockHash?hash=...`), on the placeholder host
+`header-service.invalid`, and its answers are read by the same code, a failure as the same `HeaderLookupFailed`. A door
+of the core that takes a `HeaderService` (`verify_brc29_payment_stream_with_limits` among them, for a host that names
+its own limits) takes `Some(&headers)` too. `HostHeaderService::from(fetcher)` takes a bound service the host already
+holds, and `with_chain_params` names another chain than mainnet.
 
 ### What a host answers
 

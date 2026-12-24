@@ -219,6 +219,13 @@ fn the_auth_and_payment_types_keep_their_paths_and_fields() {
             .unwrap()
             .with_chain_params(ChainParams::mainnet());
         assert_eq!(service.chain_params(), ChainParams::mainnet());
+        let _: fn(
+            &worker::Env,
+            &str,
+            Option<&str>,
+        ) -> Result<crate::HostHeaderService, crate::PaymentVerifyError> =
+            crate::HostHeaderService::resolve;
+        let _: fn(worker::Fetcher) -> crate::HostHeaderService = From::from;
     }
 }
 

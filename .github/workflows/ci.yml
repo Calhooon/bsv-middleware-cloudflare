@@ -217,6 +217,10 @@ jobs:
           npm ci
           node reference-client.mjs
 
+      - name: Run the door against a header service bound as a Worker
+        working-directory: tests/workerd
+        run: node header-service.mjs
+
   # Verify both published manifests, staging the core in Cargo's temporary
   # registry so the adapter can resolve it before the core is published.
   package:

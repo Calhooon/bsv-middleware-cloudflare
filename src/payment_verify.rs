@@ -10,7 +10,8 @@
 //!
 //! - [`UrlHeaderService`]: the core's [`HeaderService`] over a
 //!   ChainTracks-compatible base URL fetched with Workers `fetch`, behind the
-//!   0.3.6 configuration gate (below);
+//!   0.3.6 configuration gate (below), and [`HostHeaderService`], the same
+//!   requests through a service binding where the host declares one;
 //! - [`PaymentVerifyError`], the 0.3 error type, and [`accept_verdict`], the
 //!   one visible match that maps the core's words onto it;
 //! - the 0.3 functions, name for name and signature for signature, and
@@ -887,31 +888,116 @@ fn parse_header_response(body: &str, height: u32) -> std::result::Result<String,
         .ok_or_else(|| "response missing merkleRoot".to_string())
 }
 
-/// The network half of the header lookup: the merkle root the header service
-/// reports for the block at `height`, or why it could not answer.
-async fn fetch_header_root(base_url: &str, height: u32) -> std::result::Result<String, String> {
-    let base = base_url.trim_end_matches('/');
-    let url = format!("{}/findHeaderHexForHeight?height={}", base, height);
-    let mut init = worker::RequestInit::new();
-    init.with_method(worker::Method::Get);
-    let request =
-        worker::Request::new_with_init(&url, &init).map_err(|e| format!("request build: {}", e))?;
-    let mut response = worker::Fetch::Request(request)
-        .send()
-        .await
-        .map_err(|e| format!("fetch height {}: {}", height, e))?;
+/// What a header service answered: the status, and the body of an answer
+/// below 400 or why it could not be read.
+struct Answer {
+    status: u16,
+    body: std::result::Result<String, String>,
+}
+
+/// Why a request has no answer: it could not be built, or not be sent.
+enum Unsent {
+    Request(String),
+    Fetch(String),
+}
+
+/// The base every request through a service binding is written on. A request
+/// needs a host name and a binding does not route by it: `.invalid` never
+/// resolves (RFC 2606), so this one names no service.
+const BOUND_SERVICE_BASE: &str = "https://header-service.invalid";
+
+/// A binding's answer as this crate reads one: worker gives an
+/// `http::Response` where a host turns on its `http` feature.
+fn response_of<T>(answer: T) -> std::result::Result<worker::Response, Unsent>
+where
+    T: TryInto<worker::Response>,
+    T::Error: std::fmt::Display,
+{
+    answer.try_into().map_err(|e| Unsent::Fetch(e.to_string()))
+}
+
+/// `GET url`, through `service` where there is one and by Workers `fetch`
+/// otherwise: the one place the two ways of reaching a header service differ.
+async fn get(
+    service: Option<&worker::Fetcher>,
+    url: String,
+) -> std::result::Result<Answer, Unsent> {
+    let request = worker::Request::new(&url, worker::Method::Get)
+        .map_err(|e| Unsent::Request(e.to_string()))?;
+    let mut response = match service {
+        None => worker::Fetch::Request(request)
+            .send()
+            .await
+            .map_err(|e| Unsent::Fetch(e.to_string()))?,
+        Some(service) => {
+            let answer = service
+                .fetch_request(request)
+                .await
+                .map_err(|e| Unsent::Fetch(e.to_string()))?;
+            response_of(answer)?
+        }
+    };
     let status = response.status_code();
-    if status >= 400 {
+    let body = if status >= 400 {
+        Ok(String::new())
+    } else {
+        response.text().await.map_err(|e| e.to_string())
+    };
+    Ok(Answer { status, body })
+}
+
+/// The header lookup over `get`: the merkle root the header service reports
+/// for the block at `height`, or why it could not answer.
+async fn header_root_from<F, Fut>(
+    base: &str,
+    height: u32,
+    get: F,
+) -> std::result::Result<String, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = std::result::Result<Answer, Unsent>>,
+{
+    let url = format!("{base}/findHeaderHexForHeight?height={height}");
+    let answer = get(url).await.map_err(|e| match e {
+        Unsent::Request(e) => format!("request build: {e}"),
+        Unsent::Fetch(e) => format!("fetch height {height}: {e}"),
+    })?;
+    if answer.status >= 400 {
         return Err(format!(
             "header service HTTP {} at height {}",
-            status, height
+            answer.status, height
         ));
     }
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("read response: {}", e))?;
+    let body = answer.body.map_err(|e| format!("read response: {e}"))?;
     parse_header_response(&body, height)
+}
+
+/// The value a header service answers at `route`, over `get`.
+async fn chaintracks_from<F, Fut>(
+    base: &str,
+    route: &str,
+    get: F,
+) -> Result<serde_json::Value, ServiceError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = std::result::Result<Answer, Unsent>>,
+{
+    let answer = get(format!("{base}/{route}")).await.map_err(|e| match e {
+        Unsent::Request(e) | Unsent::Fetch(e) => ServiceError::new(e),
+    })?;
+    if answer.status != 200 {
+        return Err(ServiceError::new(format!(
+            "header service HTTP {} for {route}",
+            answer.status
+        )));
+    }
+    let body = answer.body.map_err(ServiceError::new)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| ServiceError::new(e.to_string()))?;
+    if value["status"] != "success" {
+        return Err(ServiceError::new("header service did not answer success"));
+    }
+    Ok(value["value"].clone())
 }
 
 #[derive(Deserialize)]
@@ -921,30 +1007,6 @@ struct MiningHeader {
     time: u32,
     hash: String,
     previous_hash: String,
-}
-
-async fn fetch_chaintracks(base: &str, route: &str) -> Result<serde_json::Value, ServiceError> {
-    let url = format!("{base}/{route}");
-    let request = worker::Request::new(&url, worker::Method::Get)
-        .map_err(|e| ServiceError::new(e.to_string()))?;
-    let mut response = worker::Fetch::Request(request)
-        .send()
-        .await
-        .map_err(|e| ServiceError::new(e.to_string()))?;
-    if response.status_code() != 200 {
-        return Err(ServiceError::new(format!(
-            "header service HTTP {} for {route}",
-            response.status_code()
-        )));
-    }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| ServiceError::new(e.to_string()))?;
-    if value["status"] != "success" {
-        return Err(ServiceError::new("header service did not answer success"));
-    }
-    Ok(value["value"].clone())
 }
 
 // SV node chainparams.cpp: main/test CSVHeight and GENESIS_ACTIVATION constants.
@@ -961,16 +1023,6 @@ fn network_heights(chain: &str) -> Result<(u32, u32), ServiceError> {
 
 fn mining_header(value: serde_json::Value) -> Result<MiningHeader, ServiceError> {
     serde_json::from_value(value).map_err(|e| ServiceError::new(format!("mining header: {e}")))
-}
-
-async fn fetch_mining_tip(
-    base: &str,
-) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
-    mining_tip_from(|route| async move { fetch_chaintracks(base, &route).await }).await
-}
-
-async fn fetch_tip_height(base: &str) -> Result<Option<u32>, ServiceError> {
-    tip_height_from(|route| async move { fetch_chaintracks(base, &route).await }).await
 }
 
 /// The tip's height alone: one request, the tip's header.
@@ -1063,6 +1115,37 @@ impl UrlHeaderService {
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
+
+    async fn mining_tip_through(
+        &self,
+        service: Option<&worker::Fetcher>,
+    ) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
+        mining_tip_from(|route| async move {
+            chaintracks_from(&self.base_url, &route, |url| get(service, url)).await
+        })
+        .await
+    }
+
+    async fn tip_height_through(
+        &self,
+        service: Option<&worker::Fetcher>,
+    ) -> Result<Option<u32>, ServiceError> {
+        tip_height_from(|route| async move {
+            chaintracks_from(&self.base_url, &route, |url| get(service, url)).await
+        })
+        .await
+    }
+
+    async fn merkle_root_through(
+        &self,
+        service: Option<&worker::Fetcher>,
+        height: u32,
+    ) -> Result<Option<MerkleRoot>, ServiceError> {
+        header_root_from(&self.base_url, height, |url| get(service, url))
+            .await
+            .map(|root| Some(MerkleRoot::new(root)))
+            .map_err(ServiceError::new)
+    }
 }
 
 impl HeaderService for UrlHeaderService {
@@ -1071,23 +1154,108 @@ impl HeaderService for UrlHeaderService {
     }
 
     async fn mining_tip(&self) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
-        fetch_mining_tip(&self.base_url).await
+        self.mining_tip_through(None).await
     }
 
     /// One request, `GET {base}/findChainTipHeaderHex`: the tip's height
     /// alone, without the median time's further headers.
     async fn tip_height(&self) -> Result<Option<u32>, ServiceError> {
-        fetch_tip_height(&self.base_url).await
+        self.tip_height_through(None).await
     }
 
     async fn merkle_root(
         &self,
         height: u32,
     ) -> std::result::Result<Option<MerkleRoot>, ServiceError> {
-        fetch_header_root(&self.base_url, height)
+        self.merkle_root_through(None, height).await
+    }
+}
+
+/// The header service a host configures: a Worker bound by name, or a URL.
+///
+/// [`HostHeaderService::resolve`] takes the service binding where the host's
+/// configuration declares it and the URL otherwise. Through a binding the
+/// requests are those of [`UrlHeaderService`], the same paths and queries
+/// from the bound Worker's root, and every answer is read by the same code;
+/// a call through a service binding stays on the platform.
+///
+/// Pass it to [`verify_brc29_payment_verdict`], or to a door of the core
+/// that takes a [`HeaderService`].
+#[derive(Debug, Clone)]
+pub struct HostHeaderService {
+    service: Option<worker::Fetcher>,
+    /// The URL's service, or, through a binding, the same requests written
+    /// on [`BOUND_SERVICE_BASE`].
+    at: UrlHeaderService,
+}
+
+impl HostHeaderService {
+    /// The header service `env` declares as the service binding `binding`
+    /// (the name is the host's own choice), or the one at `header_url` where
+    /// there is no service binding of that name. With the binding declared
+    /// `header_url` is not read and no request goes to it. With neither,
+    /// [`PaymentVerifyError::NoHeaderService`], as
+    /// [`UrlHeaderService::resolve`] answers.
+    pub fn resolve(
+        env: &worker::Env,
+        binding: &str,
+        header_url: Option<&str>,
+    ) -> std::result::Result<Self, PaymentVerifyError> {
+        Self::choose(env.service(binding).ok(), header_url)
+    }
+
+    fn choose(
+        service: Option<worker::Fetcher>,
+        header_url: Option<&str>,
+    ) -> std::result::Result<Self, PaymentVerifyError> {
+        match service {
+            Some(service) => Ok(Self::from(service)),
+            None => Ok(Self {
+                service: None,
+                at: UrlHeaderService::resolve(header_url)?,
+            }),
+        }
+    }
+
+    /// This service on another chain than mainnet, as
+    /// [`UrlHeaderService::with_chain_params`].
+    #[must_use]
+    pub fn with_chain_params(mut self, chain: bsv_middleware_core::ChainParams) -> Self {
+        self.at = self.at.with_chain_params(chain);
+        self
+    }
+}
+
+/// The header service behind a service binding (`env.service(name)`).
+impl From<worker::Fetcher> for HostHeaderService {
+    fn from(service: worker::Fetcher) -> Self {
+        Self {
+            service: Some(service),
+            at: UrlHeaderService {
+                base_url: BOUND_SERVICE_BASE.to_string(),
+                chain: bsv_middleware_core::ChainParams::mainnet(),
+            },
+        }
+    }
+}
+
+impl HeaderService for HostHeaderService {
+    fn chain_params(&self) -> bsv_middleware_core::ChainParams {
+        self.at.chain_params()
+    }
+
+    async fn mining_tip(&self) -> Result<Option<bsv_middleware_core::ChainTip>, ServiceError> {
+        self.at.mining_tip_through(self.service.as_ref()).await
+    }
+
+    async fn tip_height(&self) -> Result<Option<u32>, ServiceError> {
+        self.at.tip_height_through(self.service.as_ref()).await
+    }
+
+    async fn merkle_root(&self, height: u32) -> Result<Option<MerkleRoot>, ServiceError> {
+        self.at
+            .merkle_root_through(self.service.as_ref(), height)
             .await
-            .map(|root| Some(MerkleRoot::new(root)))
-            .map_err(ServiceError::new)
     }
 }
 
@@ -3163,5 +3331,160 @@ mod node_word_tests {
             test.chain_params(),
             bsv_middleware_core::ChainParams::testnet()
         );
+    }
+}
+
+#[cfg(test)]
+mod host_header_service_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// The two ways of sending: a URL's base, and the base every request
+    /// through a binding is written on.
+    const BASES: [&str; 2] = ["https://headers.example/v1", BOUND_SERVICE_BASE];
+
+    fn answer(status: u16, body: &str) -> std::result::Result<Answer, Unsent> {
+        Ok(Answer {
+            status,
+            body: Ok(body.to_string()),
+        })
+    }
+
+    /// One table for both ways of sending: the same path and query, and the
+    /// same reading of a header, a header not found, a status of 400 or
+    /// more, a malformed body, a body that does not arrive and a request
+    /// that is not answered.
+    #[tokio::test]
+    async fn a_header_is_asked_and_read_alike_by_url_and_by_binding() {
+        type Row = (
+            std::result::Result<Answer, Unsent>,
+            std::result::Result<&'static str, &'static str>,
+        );
+        let table = || -> Vec<Row> {
+            vec![
+                (
+                    answer(200, r#"{"status":"success","value":{"merkleRoot":"AbCd"}}"#),
+                    Ok("AbCd"),
+                ),
+                (
+                    answer(200, r#"{"status":"success","value":{"merkleroot":"ef01"}}"#),
+                    Ok("ef01"),
+                ),
+                (
+                    answer(200, r#"{"status":"success"}"#),
+                    Err("no header at height 7"),
+                ),
+                (
+                    answer(200, r#"{"status":"error","value":null}"#),
+                    Err("header service status 'error' at height 7"),
+                ),
+                (answer(400, "x"), Err("header service HTTP 400 at height 7")),
+                (answer(404, "x"), Err("header service HTTP 404 at height 7")),
+                (answer(429, "x"), Err("header service HTTP 429 at height 7")),
+                (answer(503, "x"), Err("header service HTTP 503 at height 7")),
+                (
+                    answer(200, "not json"),
+                    Err("parse response: expected ident at line 1 column 2"),
+                ),
+                (
+                    Ok(Answer {
+                        status: 200,
+                        body: Err("cut".into()),
+                    }),
+                    Err("read response: cut"),
+                ),
+                (
+                    Err(Unsent::Request("bad".into())),
+                    Err("request build: bad"),
+                ),
+                (
+                    Err(Unsent::Fetch("lost".into())),
+                    Err("fetch height 7: lost"),
+                ),
+            ]
+        };
+        for base in BASES {
+            for (given, want) in table() {
+                let given = RefCell::new(Some(given));
+                let asked = RefCell::new(Vec::new());
+                let got = header_root_from(base, 7, |url| {
+                    asked.borrow_mut().push(url);
+                    std::future::ready(given.borrow_mut().take().expect("asked once"))
+                })
+                .await;
+                assert_eq!(got.as_deref().map_err(String::as_str), want, "{base}");
+                assert_eq!(
+                    *asked.borrow(),
+                    [format!("{base}/findHeaderHexForHeight?height=7")]
+                );
+            }
+        }
+    }
+
+    /// The tip's routes, by one table for both ways of sending: 200 alone is
+    /// read.
+    #[tokio::test]
+    async fn the_tips_routes_are_asked_and_read_alike_by_url_and_by_binding() {
+        for base in BASES {
+            for (given, want) in [
+                (
+                    answer(200, r#"{"status":"success","value":"main"}"#),
+                    Ok(()),
+                ),
+                (
+                    answer(200, r#"{"status":"error"}"#),
+                    Err("header service did not answer success"),
+                ),
+                (answer(204, ""), Err("header service HTTP 204 for getChain")),
+                (
+                    answer(429, "x"),
+                    Err("header service HTTP 429 for getChain"),
+                ),
+                (Err(Unsent::Fetch("lost".into())), Err("lost")),
+                (Err(Unsent::Request("bad".into())), Err("bad")),
+            ] {
+                let given = RefCell::new(Some(given));
+                let got = chaintracks_from(base, "getChain", |url| {
+                    assert_eq!(url, format!("{base}/getChain"));
+                    std::future::ready(given.borrow_mut().take().expect("asked once"))
+                })
+                .await;
+                match want {
+                    Ok(()) => assert_eq!(got.unwrap(), "main"),
+                    Err(why) => assert_eq!(got.unwrap_err().reason(), why),
+                }
+            }
+        }
+    }
+
+    /// With no binding the service is the URL's; with neither there is none,
+    /// as for `UrlHeaderService::resolve`.
+    #[test]
+    fn with_no_binding_the_url_is_the_service_and_with_neither_there_is_none() {
+        let service = HostHeaderService::choose(None, Some(" https://headers.example/v1/ "))
+            .unwrap()
+            .with_chain_params(bsv_middleware_core::ChainParams::testnet());
+        assert!(service.service.is_none());
+        assert_eq!(service.at.base_url(), "https://headers.example/v1");
+        assert_eq!(
+            service.chain_params(),
+            bsv_middleware_core::ChainParams::testnet()
+        );
+        for none in [None, Some(""), Some(DEFAULT_CHAINTRACKS_URL)] {
+            assert!(matches!(
+                HostHeaderService::choose(None, none),
+                Err(PaymentVerifyError::NoHeaderService)
+            ));
+        }
+    }
+
+    /// The host a request through a binding is written on names no service:
+    /// the URL gate refuses it.
+    #[test]
+    fn the_bindings_placeholder_host_is_no_url_a_host_can_name() {
+        assert!(matches!(
+            UrlHeaderService::resolve(Some(BOUND_SERVICE_BASE)),
+            Err(PaymentVerifyError::NoHeaderService)
+        ));
     }
 }

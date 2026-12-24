@@ -96,7 +96,8 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
 │                         header names are the core's brc104, re-exported)
 ├── payment_verify.rs   — the 0.3 verify_brc29_payment* functions over the core, plus
 │                         verify_brc29_payment_verified (VerifiedPayment { satoshis, txid }); UrlHeaderService
-│                         (the 0.3.6 URL gate + Workers fetch), PaymentVerifyError (is_server_side),
+│                         (the 0.3.6 URL gate + Workers fetch), HostHeaderService (the same requests through a
+│                         service binding, the URL otherwise), PaymentVerifyError (is_server_side),
 │                         accept_verdict (the one match from the six words; only Verified is Ok)
 ├── payment_claims.rs   : feature `d1-claims`: exact D1PrefixStore, fleet prefix gate, idempotency D1ClaimStore
 ├── refund/             — feature-gated BRC-41 refunds: issue_refund_from_payment under refund_derivation (the stated rule) and recover_refund; issue_refund_with_derivation and recover_refund_by_derivation; issue_refund (superseded); signer re-exported from the core

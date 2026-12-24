@@ -33,3 +33,15 @@ wallet's payments: one per request, whatever the door answers.
 
     (cd door && worker-build --release)   # writes door/build/
     npm ci && node reference-client.mjs   # exits nonzero on any failed check
+
+## A header service bound as a Worker
+
+`header-service.mjs` drives the same `door/` build: a door that verifies a
+payment with `HostHeaderService`, once with a second Worker bound as `HEADERS`
+and once with no binding, a stub header service behind the binding and another
+behind the URL. For each answer the stub gives (a header, another root, not
+found, an error, a malformed body, a throw, 400, 404, 429, 500, 503) the bound
+door asks the binding and never the URL, the unbound door asks the URL, and
+the two ask the same paths and answer alike; with neither, nothing is served.
+
+    node header-service.mjs               # exits nonzero on any failed check

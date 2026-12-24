@@ -53,6 +53,10 @@ unproven coin's era (core 0.5.2, its changelog). No public signature moves. The 
 - `UrlHeaderService::with_chain_params` names another chain than mainnet, the default; a testnet host sets it. Every
   function that takes a `header_url`, and the lookup closure's door, judges under mainnet's activation heights: a
   host on another chain passes its own service to `verify_brc29_payment_verdict`.
+- `HostHeaderService`, additive: a host's header service reached through a service binding.
+  `HostHeaderService::resolve(env, binding, header_url)` takes the binding where the configuration declares it and the
+  URL otherwise; the requests and the reading of every answer are `UrlHeaderService`'s. The README shows the
+  configuration.
 - A host with no header service meets no change: `NoHeaderService`, 500.
 - A host that holds the expected locking script and not the server's key calls the same check
   (`core::verify_brc29_script_payment_stream_with_limits`), and the library's typed refusal travels beside the word
