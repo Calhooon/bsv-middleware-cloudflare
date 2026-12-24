@@ -514,6 +514,25 @@ fn prefix_gate_answer(claim: Result<PrefixClaim, String>, posture: FaultPosture)
     }
 }
 
+/// Every refusal of this gate: its status, its code and its body.
+#[cfg(test)]
+pub(crate) fn every_error() -> Vec<(u16, &'static str, serde_json::Value)> {
+    [
+        (Ok(PrefixClaim::SameTransaction), "ERR_PAYMENT_REPLAYED"),
+        (Ok(PrefixClaim::Unknown), "ERR_PAYMENT_REPLAYED"),
+        (Ok(PrefixClaim::OtherTransaction), "ERR_PAYMENT_INVALID"),
+        (Err("why".to_string()), "ERR_PAYMENT_UNAVAILABLE"),
+    ]
+    .into_iter()
+    .map(
+        |(claim, code)| match prefix_gate_answer(claim, FaultPosture::Closed) {
+            PrefixGate::Refuse { status, body, .. } => (status, code, body),
+            _ => unreachable!("a refusal"),
+        },
+    )
+    .collect()
+}
+
 /// Claim through `CLAIMS` before any storage handshake, internalize or handler.
 /// Use `FaultPosture::Closed`: invalid txids, missing bindings and D1 faults
 /// return 503 with `Retry-After: 5`. The quote is kept; no wallet call follows.

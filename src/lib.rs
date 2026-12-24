@@ -23,8 +23,7 @@
 //! - **BRC-29 Payment Verification**: Accept BSV payments for API access
 //! - **Replay Protection**: per-request auth nonces and payment derivation
 //!   prefixes bind their first txid through [`PaymentPrefixStore`]
-//!   (a hardening divergence from the TS reference middleware — see
-//!   [`middleware::auth`] for the precise residual window under Cloudflare KV)
+//!   (see [`middleware::auth`] for what each session store holds)
 //! - **Payment verification before internalize**: [`verify_brc29_payment`]
 //!   checks that a BRC-29 payment output pays this server's derived key the
 //!   quoted amount inside a complete BEEF proof, merkle roots against your own
@@ -146,6 +145,8 @@ pub mod utils;
 
 #[cfg(test)]
 mod api_surface_tests;
+#[cfg(test)]
+mod error_body_tests;
 
 // Re-exports for convenient access
 /// The runtime-free rules this crate adapts: `bsv_middleware_core`, as a
@@ -176,7 +177,8 @@ pub use middleware::auth::{
     process_auth_with_body_bounds, process_auth_with_storage,
     process_auth_with_storage_with_body_bounds, request_presents_lane, seal_lane_response,
     seal_lane_response_text, sign_json_response, sign_response, AuthMiddlewareOptions, AuthResult,
-    AuthSession, LaneAuth, LaneAuthResult, SessionLaneOptions,
+    AuthSession, LaneAuth, LaneAuthResult, SessionLaneOptions, HANDSHAKE_BODY_BYTES_LIMIT,
+    NONCE_BYTES_LIMIT,
 };
 pub use middleware::multipart::{split_multipart_payment, MultipartPayment, PaymentPart};
 #[allow(deprecated)]
@@ -205,11 +207,12 @@ pub use payment_verify::{
     verify_brc29_payment_verified, verify_brc29_payment_with_header_lookup, HostHeaderService,
     PaymentVerifyError, UrlHeaderService, DEFAULT_CHAINTRACKS_URL, DEFAULT_PAYMENT_BYTES_LIMIT,
     DEFAULT_STACK_MEMORY_LIMIT, ERR_NOT_JUDGED, ERR_PAYMENT_MEMORY, ERR_PAYMENT_SIZE,
-    ERR_PAYMENT_WORK, ERR_SUBJECT_NOT_DETERMINED, ERR_SUBJECT_NOT_LAST,
+    ERR_PAYMENT_WORK, ERR_SUBJECT_NOT_DETERMINED, ERR_SUBJECT_NOT_LAST, HEADERS_ANSWER_BYTES_LIMIT,
+    HEADER_ANSWER_BYTES_LIMIT, HEADER_SERVICE_TIMEOUT,
 };
 pub use storage::do_session::{AuthSessionStore, DoSessionStorage};
 pub use storage::{
-    KvPaymentStorage, KvPrefixStore, KvSessionStorage, LaneVerdict, LaneVerifyAsk,
+    KvPaymentStorage, KvPrefixStore, KvSessionStorage, LaneVerdict, LaneVerifyAsk, RequestUse,
     SessionNonceStore, SessionStorage,
 };
 pub use transport::{auth_headers, CloudflareTransport, HttpRequestData, HttpResponseData};

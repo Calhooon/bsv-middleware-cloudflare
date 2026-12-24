@@ -66,7 +66,9 @@ const HEIGHTS_PER_CALL: usize = 1_000;
 /// one) and nothing more is asked. The first call or read the service does
 /// not answer ends the asking too: every root not yet answered is
 /// unanswered. The lowest unanswered root makes the outcome
-/// [`RootsOutcome::Unanswered`].
+/// [`RootsOutcome::Unanswered`], its reason ending with the wait the service
+/// asked where it refused with one
+/// ([`ServiceError::with_retry_after_seconds`]).
 pub async fn check_roots<H: HeaderService + ?Sized>(
     roots: &[(u32, String)],
     service: &H,
@@ -82,8 +84,19 @@ pub async fn check_roots<H: HeaderService + ?Sized>(
         if !answers.contains_key(height) {
             match ask(service, *height, &heights, &mut one_call_for_many).await {
                 Ok(answered) => answers.extend(answered),
-                Err(reason) => {
-                    first_unanswered.get_or_insert((*height, reason.reason().to_string()));
+                Err(refusal) => {
+                    let unanswered = match (first_unanswered.take(), refusal.retry_after_seconds())
+                    {
+                        (None, _) => (*height, refusal.reason().to_string()),
+                        (Some(first), None) => first,
+                        // The lowest height keeps its own reason, and the
+                        // wait asked at this one.
+                        (Some((lowest, reason)), Some(seconds)) => {
+                            let waits = ServiceError::new(reason).with_retry_after_seconds(seconds);
+                            (lowest, waits.reason().to_string())
+                        }
+                    };
+                    first_unanswered = Some(unanswered);
                     break;
                 }
             }

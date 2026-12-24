@@ -19,6 +19,48 @@ use crate::error::Result;
 use crate::types::StoredSession;
 use async_trait::async_trait;
 
+/// What a store answers of a request whose signature has verified
+/// ([`SessionStorage::use_request_nonce`]). Only [`RequestUse::Fresh`] is
+/// served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestUse {
+    /// The nonce's first use, now recorded, over this live session.
+    Fresh(StoredSession),
+    /// The nonce was used before within the session: a replay, refused.
+    Used,
+    /// No live session of that nonce. Nothing recorded.
+    NoSession,
+    /// The session's handshake never completed. Nothing recorded.
+    NotAuthenticated,
+    /// The session is another identity's. Nothing recorded.
+    AnotherIdentity,
+    /// Recording the nonce would take the session's record past its bound in
+    /// bytes. Nothing recorded.
+    PastBound,
+}
+
+impl RequestUse {
+    /// Why a request of `identity_key` is not `session`'s, when it is not.
+    pub(crate) fn refusal(session: &StoredSession, identity_key: &str) -> Option<Self> {
+        if !session.is_authenticated {
+            return Some(Self::NotAuthenticated);
+        }
+        let own = session.peer_identity_key.eq_ignore_ascii_case(identity_key);
+        (!own).then_some(Self::AnotherIdentity)
+    }
+
+    /// The answer for a request of `identity_key` over `session`, its nonce
+    /// `fresh` or used.
+    pub(crate) fn of(session: StoredSession, identity_key: &str, fresh: bool) -> Self {
+        match Self::refusal(&session, identity_key) {
+            Some(refusal) => refusal,
+            None if fresh => Self::Fresh(session),
+            None => Self::Used,
+        }
+    }
+}
+
 /// Pluggable backing store for BRC-103/104 authentication sessions.
 ///
 /// Implementations must be `Send + Sync` so they can be shared across the
@@ -67,16 +109,14 @@ pub trait SessionStorage {
     /// backend supports it (e.g. `INSERT OR IGNORE` + row-count in a Durable
     /// Object SQLite database) — that yields exact at-most-once semantics.
     ///
-    /// The reference TS middleware stack (`@bsv/auth-express-middleware`
-    /// 1.2.3 / `@bsv/sdk` `Peer.processGeneralMessage`, and
-    /// `@bsv/payment-express-middleware` 1.2.3 `verifyNonce`) performs **no**
-    /// consumption tracking at all — this method is a deliberate hardening
-    /// divergence.
+    /// The reference claims a general message's nonce too, in its session
+    /// manager, once the signature verifies (`Peer.ts:1424-1435` at ts-stack
+    /// 57c5f130).
     ///
     /// Backends without an atomic primitive (Cloudflare KV) may implement
     /// this as read-then-write; see
-    /// [`KvSessionStorage`](crate::storage::KvSessionStorage) for the precise
-    /// residual replay window that leaves.
+    /// [`KvSessionStorage`](crate::storage::KvSessionStorage) for what that
+    /// holds.
     ///
     /// `ttl_seconds`: `Some(t)` = the record may expire after `t` seconds;
     /// `None` = retain indefinitely. Implementations may retain records
@@ -90,22 +130,57 @@ pub trait SessionStorage {
         ttl_seconds: Option<u64>,
     ) -> Result<bool>;
 
+    /// The one question the middleware asks for a request, once its signature
+    /// has verified under `identity_key` and `session_nonce`: is the session
+    /// live, is it that identity's, and is this the nonce's first use, now
+    /// recorded.
+    ///
+    /// A store that can answer it in one atomic step overrides it, as the
+    /// Durable Object store does: a session that ends, or a second use that
+    /// arrives, at any moment then leaves no request served twice. The
+    /// default takes the store's other calls in turn: [`Self::get_session`],
+    /// then [`Self::get_session_and_consume`] where the store has it, else
+    /// [`Self::try_consume_nonce`]. It holds what those calls hold.
+    async fn use_request_nonce(
+        &self,
+        session_nonce: &str,
+        identity_key: &str,
+        request_nonce: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<RequestUse> {
+        let Some(session) = self.get_session(session_nonce).await? else {
+            return Ok(RequestUse::NoSession);
+        };
+        if let Some(refusal) = RequestUse::refusal(&session, identity_key) {
+            return Ok(refusal);
+        }
+        let (session, fresh) = match self
+            .get_session_and_consume(session_nonce, request_nonce, ttl_seconds)
+            .await?
+        {
+            Some((Some(session), fresh)) => (session, fresh),
+            Some((None, _)) => return Ok(RequestUse::NoSession),
+            None => {
+                let fresh = self
+                    .try_consume_nonce(&session.session_nonce, request_nonce, ttl_seconds)
+                    .await?;
+                (session, fresh)
+            }
+        };
+        Ok(RequestUse::of(session, identity_key, fresh))
+    }
+
     /// Best-effort release of a previously consumed nonce.
     ///
     /// Only for auth request nonces; payment-prefix release must retain a txid
     /// binding through `PaymentPrefixStore::release_prefix`.
     async fn release_nonce(&self, scope: &str, nonce: &str) -> Result<()>;
 
-    /// The hot path's two questions — "is this session live?" and "has this
-    /// request nonce been seen?" — in ONE storage round trip, for a backend
-    /// that can answer both from one place (the Durable Object backend).
-    /// The default says "not supported" (`None`) and the
-    /// middleware falls back to `get_session` then `try_consume_nonce`, in
-    /// that order, so a backend that does not override this is byte-for-byte
-    /// unchanged. An override consumes the request nonce BEFORE the signature
-    /// is verified: harmless (an unverifiable request's nonce is nobody
-    /// else's) and it never weakens the replay refusal. `Some((None, _))` =
-    /// no such live session (nothing consumed).
+    /// "Is this session live?" and "has this request nonce been seen?" in one
+    /// atomic storage call. [`Self::use_request_nonce`]'s default asks it
+    /// once the session is known to be the request's identity's. The default
+    /// says "not supported" (`None`). `Some((None, _))` = no such live
+    /// session (nothing consumed).
     async fn get_session_and_consume(
         &self,
         _session_nonce: &str,
@@ -210,12 +285,22 @@ pub(crate) struct MemorySessionStorage {
     nonces: std::cell::RefCell<std::collections::HashSet<String>>,
     fail_consume: std::cell::Cell<bool>,
     fail_release: std::cell::Cell<bool>,
+    calls: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
 impl MemorySessionStorage {
     fn nonce_key(scope: &str, nonce: &str) -> String {
         format!("{}:{}", scope, nonce)
+    }
+
+    /// How many times the store was called, by any method.
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.get()
+    }
+
+    fn called(&self) {
+        self.calls.set(self.calls.get() + 1);
     }
 
     /// Make `try_consume_nonce` fail with a storage error (fail-closed path).
@@ -245,6 +330,7 @@ impl MemorySessionStorage {
 #[async_trait(?Send)]
 impl SessionStorage for MemorySessionStorage {
     async fn get_session(&self, session_nonce: &str) -> Result<Option<StoredSession>> {
+        self.called();
         Ok(self.sessions.borrow().get(session_nonce).cloned())
     }
 
@@ -252,6 +338,7 @@ impl SessionStorage for MemorySessionStorage {
         &self,
         identity_key_hex: &str,
     ) -> Result<Option<StoredSession>> {
+        self.called();
         Ok(self
             .sessions
             .borrow()
@@ -262,6 +349,7 @@ impl SessionStorage for MemorySessionStorage {
     }
 
     async fn save_session(&self, session: &StoredSession) -> Result<()> {
+        self.called();
         self.sessions
             .borrow_mut()
             .insert(session.session_nonce.clone(), session.clone());
@@ -278,6 +366,7 @@ impl SessionStorage for MemorySessionStorage {
         nonce: &str,
         _ttl_seconds: Option<u64>,
     ) -> Result<bool> {
+        self.called();
         if self.fail_consume.get() {
             return Err(crate::error::AuthCloudflareError::KvError(
                 "injected consume fault".to_string(),
@@ -292,6 +381,7 @@ impl SessionStorage for MemorySessionStorage {
     }
 
     async fn release_nonce(&self, scope: &str, nonce: &str) -> Result<()> {
+        self.called();
         if self.fail_release.get() {
             return Err(crate::error::AuthCloudflareError::KvError(
                 "injected release fault".to_string(),
@@ -308,9 +398,95 @@ impl SessionStorage for MemorySessionStorage {
 mod tests {
     use super::*;
 
-    /// A backend that does not override the combined hot-path
-    /// call answers "not supported", and the middleware keeps its two-step
-    /// order (`get_session`, then `try_consume_nonce`) for it.
+    fn session(nonce: &str, identity: &str, is_authenticated: bool) -> StoredSession {
+        StoredSession {
+            session_nonce: nonce.to_string(),
+            peer_identity_key: identity.to_string(),
+            peer_nonce: None,
+            is_authenticated,
+            certificates_required: false,
+            certificates_validated: false,
+            created_at: 0,
+            last_update: 0,
+        }
+    }
+
+    /// A backend that does not override `use_request_nonce` answers it by its
+    /// other calls: fresh once, used after, nothing recorded for a request
+    /// that is not the session's, a fault an `Err`.
+    #[tokio::test]
+    async fn a_request_is_used_once_over_its_own_session_by_default() {
+        let store = MemorySessionStorage::default();
+        let ask = |s, identity| store.use_request_nonce(s, identity, "r", Some(60));
+        assert_eq!(ask("s", "02ab").await.unwrap(), RequestUse::NoSession);
+        let own = session("s", "02ab", true);
+        store.save_session(&own).await.unwrap();
+        let opened = session("o", "02ab", false);
+        store.save_session(&opened).await.unwrap();
+        assert_eq!(
+            ask("o", "02ab").await.unwrap(),
+            RequestUse::NotAuthenticated
+        );
+        assert_eq!(ask("s", "02cd").await.unwrap(), RequestUse::AnotherIdentity);
+        assert_eq!(store.consumed_count(), 0);
+        assert_eq!(ask("s", "02AB").await.unwrap(), RequestUse::Fresh(own));
+        assert_eq!(ask("s", "02ab").await.unwrap(), RequestUse::Used);
+        store.fail_consume(true);
+        assert!(ask("s", "02ab").await.is_err());
+    }
+
+    /// A host's own store that answers the session and the nonce in one
+    /// atomic step (`get_session_and_consume`) is asked by it.
+    #[tokio::test]
+    async fn a_store_with_the_combined_call_is_asked_by_it() {
+        struct Combined(StoredSession, std::cell::Cell<u8>);
+        #[async_trait(?Send)]
+        impl SessionStorage for Combined {
+            async fn get_session(&self, _: &str) -> Result<Option<StoredSession>> {
+                Ok(Some(self.0.clone()))
+            }
+            async fn get_session_by_identity(&self, _: &str) -> Result<Option<StoredSession>> {
+                Ok(None)
+            }
+            async fn save_session(&self, _: &StoredSession) -> Result<()> {
+                Ok(())
+            }
+            async fn update_session(&self, _: &StoredSession) -> Result<()> {
+                Ok(())
+            }
+            async fn try_consume_nonce(&self, _: &str, _: &str, _: Option<u64>) -> Result<bool> {
+                panic!("the combined call decides")
+            }
+            async fn release_nonce(&self, _: &str, _: &str) -> Result<()> {
+                Ok(())
+            }
+            /// Fresh, then used, then the session ended.
+            async fn get_session_and_consume(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<u64>,
+            ) -> Result<Option<(Option<StoredSession>, bool)>> {
+                self.1.set(self.1.get() + 1);
+                Ok(Some(match self.1.get() {
+                    1 => (Some(self.0.clone()), true),
+                    2 => (Some(self.0.clone()), false),
+                    _ => (None, false),
+                }))
+            }
+        }
+        let own = session("s", "02ab", true);
+        let store = Combined(own.clone(), Default::default());
+        let ask = |identity| store.use_request_nonce("s", identity, "r", None);
+        assert_eq!(ask("02cd").await.unwrap(), RequestUse::AnotherIdentity);
+        assert_eq!(store.1.get(), 0, "nothing consumed for another identity");
+        assert_eq!(ask("02ab").await.unwrap(), RequestUse::Fresh(own));
+        assert_eq!(ask("02ab").await.unwrap(), RequestUse::Used);
+        assert_eq!(ask("02ab").await.unwrap(), RequestUse::NoSession);
+    }
+
+    /// A backend that does not override the combined call answers "not
+    /// supported".
     #[test]
     fn the_combined_hot_path_call_is_unsupported_by_default() {
         let rt = tokio::runtime::Builder::new_current_thread()

@@ -94,6 +94,7 @@ fn assert_clean(door: &str, report: &payment::Report) {
     assert_eq!(report.count("row"), 9 * 4);
     assert_eq!(report.count("root"), 3);
     assert_eq!(report.count("form"), 3);
+    assert_eq!(report.count("own proof"), 21);
     assert_eq!(report.count("settled"), 8 * 4 * 3);
     assert_eq!(report.count("found"), 1);
 }
@@ -299,6 +300,67 @@ async fn a_parent_by_id_alone_is_not_judged_at_every_door() {
     .await
     .unwrap();
     assert_eq!(word, refusal.verdict);
+}
+
+/// The two answers a transaction's own proof cures: each names the
+/// transaction, no input, and that remedy, on the wallet server's wire.
+#[tokio::test]
+async fn the_two_answers_a_transactions_own_proof_cures() {
+    let held = std::cell::RefCell::new(Vec::new());
+    let _ = payment::run(|case: Case| {
+        let held = &held;
+        async move {
+            let headers = case.headers();
+            let answer = bsv_middleware_core::verify_brc29_payment_verified(
+                payment::SERVER_KEY,
+                &payment::sender(),
+                payment::PREFIX,
+                payment::SUFFIX,
+                &case.bytes,
+                case.output_index,
+                case.price,
+                Some(&headers),
+                None,
+            )
+            .await
+            .unwrap();
+            if let Err(bsv_middleware_core::PaymentVerdict::Unverifiable { reason }) = &answer {
+                held.borrow_mut().push((case.name.clone(), reason.clone()));
+            }
+            class_of(&answer)
+        }
+    })
+    .await;
+    for (name, cause) in [
+        (
+            "a refused ancestor that a proven parent of the payment rests on",
+            "other",
+        ),
+        (
+            "an ancestor pays a script hash, its coin proven before Genesis",
+            "beforeGenesis",
+        ),
+    ] {
+        let held = held.borrow();
+        let (_, reason) = held.iter().find(|(n, _)| n == name).expect(name);
+        let answer = reason.node_answer().expect("a spend's answer");
+        assert_eq!(
+            answer.data(),
+            serde_json::json!({
+                "code": "ERR_NOT_JUDGED", "cause": cause, "txid": answer.txid, "input": null
+            })
+        );
+        let text = reason.to_string();
+        let named = format!("Not judged here ({cause}): transaction {}: ", answer.txid);
+        assert!(text.starts_with(&named), "{text}");
+        assert!(
+            text.contains(
+                "present the same payment again with this transaction's own proof. No verdict on \
+                 the payment: do not pay a second time for it."
+            ),
+            "{text}"
+        );
+    }
 }
 
 /// The rule alone, carried with the rule's file: this crate's floor,

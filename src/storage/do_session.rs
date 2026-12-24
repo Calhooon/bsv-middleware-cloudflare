@@ -14,13 +14,18 @@
 //! `id_from_name(session_nonce)`): the session record and the consumed
 //! per-request nonces live in ONE strongly consistent, in-memory object with
 //! transactional storage behind it. The two hot-path questions the middleware
-//! asks per request — "is this session live?" and "has this request nonce been
-//! seen?" — are answered by the SAME object, so the replay guard is an atomic
-//! put-if-absent and a request costs two same-colo DO round trips (~ms) and no
-//! KV write. Cloudflare KV stays the COLD path: the identity → session index
+//! asks per request — "is this session live, and this identity's?" and "has
+//! this request nonce been seen?" — are answered by the SAME object in ONE
+//! call, once the request's signature has verified: the object reads the call,
+//! then loads, judges and stores its cell with nothing between, so of two uses
+//! of one nonce that arrive together one is taken, and a session that ends at
+//! any moment leaves no request served twice. A request costs one same-colo DO
+//! round trip (~ms) and no KV write. Cloudflare KV stays the COLD path: the
+//! identity → session index
 //! (the handshake writes it; the no-session-nonce lookup reads it), the cold
 //! copy a DO miss falls back to (a session minted under the KV backend before
-//! a rollout is migrated into its object on first sight). Payment prefixes
+//! a rollout is taken into its object on first sight, for the rest of its own
+//! life; one the object has held is never taken again). Payment prefixes
 //! require a separate PaymentPrefixStore and never route through this backend.
 //!
 //! The reference (`auth-express-middleware`) keeps sessions in process memory;
@@ -49,7 +54,7 @@
 use crate::error::{AuthCloudflareError, Result};
 use crate::middleware::session_lane::{hex32, HttpCall, LaneRecord, Refusal, LANE_IDLE_MS};
 use crate::storage::kv_session::KvSessionStorage;
-use crate::storage::session_storage::{LaneVerdict, LaneVerifyAsk, SessionStorage};
+use crate::storage::session_storage::{LaneVerdict, LaneVerifyAsk, RequestUse, SessionStorage};
 use crate::types::{current_time_ms, StoredSession};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -62,6 +67,25 @@ pub const NONCE_MIN_TTL_SECONDS: u64 = 60;
 /// The most nonces one session cell remembers (≈ 64 KiB of a 128 KiB value at
 /// 44-char nonces); beyond it the earliest-expiring generation is evicted.
 pub const CONSUMED_CAP: usize = 1_024;
+/// The most bytes one session's stored cell holds, counted as its JSON text:
+/// 120 KiB, under the Durable Object's 128 KiB for one value. A session with
+/// [`CONSUMED_CAP`] nonces at the longest the auth door takes (64 bytes, 88
+/// characters) is about 105 KiB.
+pub const CELL_BYTES_LIMIT: usize = 120 * 1024;
+/// How long past its session's end an object keeps its cell: while it does,
+/// it knows the session has ended whatever another machine's clock says.
+const KEPT_AFTER_END_MS: u64 = 60_000;
+
+/// What a cell answers of a request's nonce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NonceUse {
+    /// Its first use, now recorded.
+    Fresh,
+    /// Used before within the session.
+    Used,
+    /// The cell has no room for it: nothing recorded.
+    PastBound,
+}
 
 /// The pure state one `AuthSessionStore` holds for ONE session nonce.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -151,8 +175,14 @@ impl SessionCell {
     /// every remembered nonce lives at least as long as the session now does
     /// (NEW-3, see `consume`).
     pub fn save(&mut self, session: StoredSession, ttl_seconds: u64, now_ms: u64) {
+        let end = now_ms.saturating_add(ttl_seconds.saturating_mul(1000));
+        self.hold(session, end, now_ms);
+    }
+
+    /// Hold `session` until `end`, and every remembered nonce as long.
+    fn hold(&mut self, session: StoredSession, end: u64, now_ms: u64) {
         self.session = Some(session);
-        self.expires_at_ms = now_ms.saturating_add(ttl_seconds.saturating_mul(1000));
+        self.expires_at_ms = end;
         let life = self.expires_at_ms;
         for exp in self.consumed.values_mut() {
             if *exp < life {
@@ -162,23 +192,93 @@ impl SessionCell {
         self.prune(now_ms);
     }
 
+    /// One `PUT /session`, by its kind: whether the cell now holds the
+    /// session.
+    fn put(&mut self, body: PutBody, now_ms: u64) -> bool {
+        match body.kind {
+            PutKind::New => self.save(body.session, body.ttl_seconds, now_ms),
+            PutKind::Update => {
+                if self.get(now_ms).is_none() {
+                    return false;
+                }
+                self.save(body.session, body.ttl_seconds, now_ms);
+            }
+            PutKind::Adopt => {
+                if self.session.is_some() {
+                    return self.get(now_ms).is_some();
+                }
+                let ttl_ms = body.ttl_seconds.saturating_mul(1000);
+                let end = body.session.last_update.saturating_add(ttl_ms);
+                if now_ms >= end {
+                    return false;
+                }
+                self.hold(body.session, end, now_ms);
+            }
+        }
+        true
+    }
+
+    /// The whole of a request's use in one step: the live session, that it is
+    /// `identity_key`'s, and the put-if-absent of the nonce. Nothing is
+    /// recorded for any answer but [`RequestUse::Fresh`]. A session past half
+    /// its life slides with the request that uses it, in the same step.
+    pub(crate) fn use_request(
+        &mut self,
+        identity_key: &str,
+        nonce: &str,
+        ttl_seconds: Option<u64>,
+        now_ms: u64,
+    ) -> RequestUse {
+        let Some(mut session) = self.get(now_ms).cloned() else {
+            return RequestUse::NoSession;
+        };
+        if let Some(refusal) = RequestUse::refusal(&session, identity_key) {
+            return refusal;
+        }
+        match self.consume_bounded(nonce, ttl_seconds, now_ms) {
+            NonceUse::Fresh => {}
+            NonceUse::Used => return RequestUse::Used,
+            NonceUse::PastBound => return RequestUse::PastBound,
+        }
+        if let Some(ttl) = ttl_seconds {
+            let idle = now_ms.saturating_sub(session.last_update);
+            if idle >= ttl.saturating_mul(1000) / 2 {
+                session.last_update = now_ms;
+                self.save(session.clone(), ttl, now_ms);
+            }
+        }
+        RequestUse::Fresh(session)
+    }
+
     /// Atomic put-if-absent of a per-request nonce: `true` the first time,
     /// `false` on a replay. A consumed nonce is remembered for `ttl_seconds`
     /// (floored at `NONCE_MIN_TTL_SECONDS`) AND for the session's remaining
     /// life — `save` (the sliding touch) extends every remembered nonce with
     /// the session, so a captured signed request never outlives the memory of
     /// its nonce while its session still answers (the 2026-09-14 delta-verify
-    /// NEW-3; the KV backend keeps a plain TTL per nonce — a stated divergence
-    /// between the two backends, the KV one's residual is the reference's).
-    /// Bounded: past `CONSUMED_CAP` nonces the earliest-expiring generation is
-    /// evicted (a replay of a request older than that many requests within one
-    /// live session is the residual, and the cell stays under the Durable
-    /// Object's 128 KiB value cap). Expired ones are pruned first, so a nonce
-    /// whose memory lapsed is fresh again.
+    /// NEW-3; the KV backend keeps a plain TTL per nonce).
+    /// Bounded: the cell remembers `CONSUMED_CAP` nonces, those that expire
+    /// last, and stays under the Durable Object's 128 KiB value cap. Expired
+    /// ones are pruned first.
+    ///
+    /// `false` too, with nothing recorded, for a nonce that would take the
+    /// cell past [`CELL_BYTES_LIMIT`].
     pub fn consume(&mut self, nonce: &str, ttl_seconds: Option<u64>, now_ms: u64) -> bool {
+        self.consume_bounded(nonce, ttl_seconds, now_ms) == NonceUse::Fresh
+    }
+
+    /// [`Self::consume`], telling a nonce already used from one the cell has
+    /// no room for: [`NonceUse::PastBound`] where the cell holding it would be
+    /// over [`CELL_BYTES_LIMIT`], the cell then keeping every nonce it held.
+    pub(crate) fn consume_bounded(
+        &mut self,
+        nonce: &str,
+        ttl_seconds: Option<u64>,
+        now_ms: u64,
+    ) -> NonceUse {
         self.prune(now_ms);
         if self.consumed.contains_key(nonce) {
-            return false;
+            return NonceUse::Used;
         }
         let ttl = ttl_seconds
             .unwrap_or(NONCE_MIN_TTL_SECONDS)
@@ -187,13 +287,25 @@ impl SessionCell {
             .saturating_add(ttl.saturating_mul(1000))
             .max(self.expires_at_ms);
         self.consumed.insert(nonce.to_string(), until);
-        self.evict_past_cap();
-        true
+        let evicted = self.evict_past_cap();
+        if self.stored_bytes() > CELL_BYTES_LIMIT {
+            self.consumed.remove(nonce);
+            self.consumed.extend(evicted);
+            return NonceUse::PastBound;
+        }
+        NonceUse::Fresh
+    }
+
+    /// The cell's size as [`CELL_BYTES_LIMIT`] counts it.
+    fn stored_bytes(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |cell| cell.len())
     }
 
     /// Keep the consumed set under `CONSUMED_CAP`: the earliest-expiring
     /// entries go first (the oldest generation under the session-life rule).
-    fn evict_past_cap(&mut self) {
+    /// The entries let go are answered.
+    fn evict_past_cap(&mut self) -> Vec<(String, u64)> {
+        let mut evicted = Vec::new();
         while self.consumed.len() > CONSUMED_CAP {
             let Some(oldest) = self
                 .consumed
@@ -203,8 +315,9 @@ impl SessionCell {
             else {
                 break;
             };
-            self.consumed.remove(&oldest);
+            evicted.extend(self.consumed.remove_entry(&oldest));
         }
+        evicted
     }
 
     /// Forget a consumed nonce (the payment path's release on a failed
@@ -218,7 +331,7 @@ impl SessionCell {
         self.consumed.retain(|_, exp| *exp > now_ms);
     }
 
-    /// The hot path in one step: the live session (if any) AND the
+    /// Both questions in one step: the live session (if any) AND the
     /// put-if-absent of the request nonce. An absent or expired cell consumes
     /// NOTHING (`(None, false)`): a nonce is only ever burnt against a live
     /// session. Returns whether the nonce was fresh.
@@ -238,6 +351,35 @@ impl SessionCell {
         }
         let fresh = self.consume(nonce, ttl_seconds, now_ms);
         (self.session.clone(), fresh)
+    }
+}
+
+impl SessionCell {
+    /// `POST /session-consume`: the answer and its status. With an identity,
+    /// [`Self::use_request`]; without one, [`Self::get_and_consume`].
+    fn session_consume(&mut self, body: &UseBody, now_ms: u64) -> (SessionConsumeAnswer, u16) {
+        let Some(identity) = &body.identity else {
+            let (session, fresh) = self.get_and_consume(&body.nonce, body.ttl_seconds, now_ms);
+            return (SessionConsumeAnswer { session, fresh }, 200);
+        };
+        let held = self.get(now_ms).cloned();
+        let (session, fresh, status) =
+            match self.use_request(identity, &body.nonce, body.ttl_seconds, now_ms) {
+                RequestUse::Fresh(session) => (Some(session), true, 200),
+                RequestUse::PastBound => (held, false, 413),
+                _ => (held, false, 200),
+            };
+        (SessionConsumeAnswer { session, fresh }, status)
+    }
+}
+
+impl SessionConsumeAnswer {
+    /// The answer to a request of `identity_key`, as the door reads it.
+    fn read(self, identity_key: &str) -> RequestUse {
+        match self.session {
+            Some(session) => RequestUse::of(session, identity_key, self.fresh),
+            None => RequestUse::NoSession,
+        }
     }
 }
 
@@ -264,6 +406,42 @@ pub struct SaveBody {
     pub ttl_seconds: u64,
 }
 
+/// What a `PUT /session` does.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum PutKind {
+    /// Holds the session a handshake opened.
+    #[default]
+    New,
+    /// Updates the session while it is live, and only then.
+    Update,
+    /// Takes a session minted in KV, for the rest of its own life (its TTL
+    /// from its last update), unless the cell has held a session.
+    Adopt,
+}
+
+/// [`SaveBody`] with its kind: `PUT /session` as the object reads it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PutBody {
+    session: StoredSession,
+    // bounded: a TTL in seconds (the configured session TTL)
+    ttl_seconds: u64,
+    #[serde(default)]
+    kind: PutKind,
+}
+
+/// [`NonceBody`] with the identity the request's signature verified under:
+/// `POST /session-consume` as the object reads it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct UseBody {
+    nonce: String,
+    #[serde(default)]
+    // bounded: a TTL in seconds (the configured session TTL)
+    ttl_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+}
+
 /// `POST /consume` and `POST /release` body.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NonceBody {
@@ -273,7 +451,6 @@ pub struct NonceBody {
     pub ttl_seconds: Option<u64>,
 }
 
-/// `POST /consume` answer.
 /// `PUT /lane` — the minted lane, stored under its id.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LanePutBody {
@@ -289,12 +466,14 @@ pub struct LaneVerifyBody {
     pub idle_ms: Option<u64>,
 }
 
+/// `POST /consume` answer; a nonce the cell has no room for is answered 413.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConsumeAnswer {
     pub fresh: bool,
 }
 
-/// `POST /session-consume` answer: the hot path's two questions in one.
+/// `POST /session-consume` answer: the session and the nonce in one; a nonce
+/// the cell has no room for is answered 413.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionConsumeAnswer {
     pub session: Option<StoredSession>,
@@ -314,14 +493,11 @@ pub struct AuthSessionStore {
 }
 
 impl AuthSessionStore {
-    async fn load(&self) -> SessionCell {
-        self.state
-            .storage()
-            .get::<SessionCell>(CELL_KEY)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+    /// The stored cell, or an empty one where none is stored. A read that
+    /// fails is a fault, never an empty cell.
+    async fn load(&self) -> worker::Result<SessionCell> {
+        let cell = self.state.storage().get::<SessionCell>(CELL_KEY).await?;
+        Ok(cell.unwrap_or_default())
     }
 
     async fn store(&self, cell: &SessionCell) -> Result<()> {
@@ -332,14 +508,16 @@ impl AuthSessionStore {
             .map_err(|e| AuthCloudflareError::KvError(format!("auth-session-store put: {e}")))
     }
 
-    /// Garbage collection: an alarm at the session's expiry deletes the object's
-    /// storage, so an abandoned session costs nothing after its TTL.
+    /// Garbage collection: an alarm [`KEPT_AFTER_END_MS`] past the session's
+    /// expiry deletes the object's storage, so an abandoned session costs
+    /// nothing after it.
     async fn arm_gc(&self, expires_at_ms: u64) {
         let _ = self
             .state
             .storage()
             .set_alarm(std::time::Duration::from_millis(
                 expires_at_ms
+                    .saturating_add(KEPT_AFTER_END_MS)
                     .saturating_sub(Date::now().as_millis())
                     .max(1_000),
             ))
@@ -357,14 +535,23 @@ impl DurableObject for AuthSessionStore {
     }
 
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
-        let now = Date::now().as_millis();
+        // The call is read whole FIRST; from the load of the cell to its
+        // store nothing else is awaited, so no other call comes between.
         let path = req.path();
-        let mut cell = self.load().await;
-        match (req.method(), path.as_str()) {
+        let method = req.method();
+        let input = match method {
+            Method::Post | Method::Put => req.text().await?,
+            _ => String::new(),
+        };
+        let mut cell = self.load().await?;
+        let now = Date::now().as_millis();
+        match (method, path.as_str()) {
             (Method::Get, "/session") => json_status(&cell.get(now).cloned(), 200),
             (Method::Put, "/session") => {
-                let body: SaveBody = req.json().await?;
-                cell.save(body.session, body.ttl_seconds, now);
+                let body: PutBody = serde_json::from_str(&input)?;
+                if !cell.put(body, now) {
+                    return Ok(Response::empty()?.with_status(410));
+                }
                 self.store(&cell)
                     .await
                     .map_err(|e| worker::Error::from(e.to_string()))?;
@@ -372,27 +559,33 @@ impl DurableObject for AuthSessionStore {
                 Ok(Response::empty()?.with_status(204))
             }
             (Method::Post, "/session-consume") => {
-                let body: NonceBody = req.json().await?;
-                let (session, fresh) = cell.get_and_consume(&body.nonce, body.ttl_seconds, now);
-                if fresh {
+                let body: UseBody = serde_json::from_str(&input)?;
+                let (answer, status) = cell.session_consume(&body, now);
+                if answer.fresh {
                     self.store(&cell)
                         .await
                         .map_err(|e| worker::Error::from(e.to_string()))?;
                 }
-                json_status(&SessionConsumeAnswer { session, fresh }, 200)
+                json_status(&answer, status)
             }
             (Method::Post, "/consume") => {
-                let body: NonceBody = req.json().await?;
-                let fresh = cell.consume(&body.nonce, body.ttl_seconds, now);
+                let body: NonceBody = serde_json::from_str(&input)?;
+                let used = cell.consume_bounded(&body.nonce, body.ttl_seconds, now);
+                let fresh = used == NonceUse::Fresh;
                 if fresh {
                     self.store(&cell)
                         .await
                         .map_err(|e| worker::Error::from(e.to_string()))?;
                 }
-                json_status(&ConsumeAnswer { fresh }, 200)
+                let status = if used == NonceUse::PastBound {
+                    413
+                } else {
+                    200
+                };
+                json_status(&ConsumeAnswer { fresh }, status)
             }
             (Method::Post, "/release") => {
-                let body: NonceBody = req.json().await?;
+                let body: NonceBody = serde_json::from_str(&input)?;
                 cell.release(&body.nonce);
                 self.store(&cell)
                     .await
@@ -405,7 +598,7 @@ impl DurableObject for AuthSessionStore {
             }
             // Session lane (0.3.4): the object keyed by the LANE id.
             (Method::Put, "/lane") => {
-                let body: LanePutBody = req.json().await?;
+                let body: LanePutBody = serde_json::from_str(&input)?;
                 cell.lane_put(body.lane);
                 self.store(&cell)
                     .await
@@ -414,7 +607,7 @@ impl DurableObject for AuthSessionStore {
                 Ok(Response::empty()?.with_status(204))
             }
             (Method::Post, "/lane-verify") => {
-                let body: LaneVerifyBody = req.json().await?;
+                let body: LaneVerifyBody = serde_json::from_str(&input)?;
                 let verdict =
                     cell.lane_verify(&body.ask, now, body.idle_ms.unwrap_or(LANE_IDLE_MS));
                 if verdict.ok {
@@ -433,7 +626,7 @@ impl DurableObject for AuthSessionStore {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
-        let cell = self.load().await;
+        let cell = self.load().await?;
         if cell.is_expired(Date::now().as_millis()) {
             let _ = self.state.storage().delete_all().await;
         } else {
@@ -522,21 +715,86 @@ impl DoSessionStorage {
             .map_err(|e| AuthCloudflareError::KvError(format!("auth-session-store GET body: {e}")))
     }
 
-    async fn do_put(&self, session: &StoredSession) -> Result<()> {
-        let body = serde_json::to_string(&SaveBody {
+    /// Whether the object holds `session` after a `PUT /session` of `kind`.
+    async fn do_put(&self, session: &StoredSession, kind: PutKind) -> Result<bool> {
+        let body = serde_json::to_string(&PutBody {
             session: session.clone(),
             ttl_seconds: self.session_ttl_seconds,
+            kind,
         })?;
         let resp = self
             .call(&session.session_nonce, Method::Put, "/session", Some(body))
             .await?;
-        if resp.status_code() != 204 {
-            return Err(AuthCloudflareError::KvError(format!(
-                "auth-session-store PUT answered {}",
-                resp.status_code()
-            )));
+        match resp.status_code() {
+            204 => Ok(true),
+            410 => Ok(false),
+            status => Err(AuthCloudflareError::KvError(format!(
+                "auth-session-store PUT answered {status}"
+            ))),
         }
-        Ok(())
+    }
+
+    /// `POST /session-consume`: the session and the nonce in the object's one
+    /// step. `None` where the cell has no room for the nonce.
+    async fn do_session_consume(
+        &self,
+        session_nonce: &str,
+        body: &UseBody,
+    ) -> Result<Option<SessionConsumeAnswer>> {
+        let body = serde_json::to_string(body)?;
+        let mut resp = self
+            .call(session_nonce, Method::Post, "/session-consume", Some(body))
+            .await?;
+        match resp.status_code() {
+            200 => {}
+            413 => return Ok(None),
+            status => {
+                return Err(AuthCloudflareError::KvError(format!(
+                    "auth-session-store session-consume answered {status}"
+                )))
+            }
+        }
+        resp.json().await.map(Some).map_err(|e| {
+            AuthCloudflareError::KvError(format!("auth-session-store session-consume body: {e}"))
+        })
+    }
+
+    /// [`Self::do_session_consume`], with the cold path: a KV-minted session
+    /// is taken into its object, once per such session, and the object then
+    /// answers as for any other. A migration that fails is a storage fault:
+    /// the nonce has no live session to be used in.
+    async fn session_consume(
+        &self,
+        session_nonce: &str,
+        body: &UseBody,
+    ) -> Result<Option<SessionConsumeAnswer>> {
+        let answer = self.do_session_consume(session_nonce, body).await?;
+        if answer.as_ref().is_none_or(|a| a.session.is_some()) {
+            return Ok(answer);
+        }
+        let Some(cold) = self.kv.get_session(session_nonce).await? else {
+            return Ok(answer);
+        };
+        if !self.do_put(&cold, PutKind::Adopt).await? {
+            return Ok(answer);
+        }
+        self.do_session_consume(session_nonce, body).await
+    }
+
+    /// A session the object does not hold, read from its KV copy: taken into
+    /// its object so the next request is hot. `None` when it has ended. A
+    /// failed migration is not a failed read: the object still decides every
+    /// use of the session.
+    async fn adopted(&self, cold: StoredSession) -> Option<StoredSession> {
+        match self.do_put(&cold, PutKind::Adopt).await {
+            Ok(held) => held.then_some(cold),
+            Err(e) => {
+                console_warn!(
+                    "auth-session-store: migrating a KV session failed (non-fatal): {e:?}"
+                );
+                Some(cold)
+            }
+        }
     }
 }
 
@@ -547,18 +805,9 @@ impl SessionStorage for DoSessionStorage {
             return Ok(Some(s));
         }
         // The cold path: a session minted under the KV backend (before a
-        // rollout, or by a sibling deployment still on KV). Migrate it into its
-        // object so the next request is hot; a failed migration is not a
-        // failed read.
+        // rollout, or by a sibling deployment still on KV).
         match self.kv.get_session(session_nonce).await? {
-            Some(s) => {
-                if let Err(e) = self.do_put(&s).await {
-                    console_warn!(
-                        "auth-session-store: migrating a KV session failed (non-fatal): {e:?}"
-                    );
-                }
-                Ok(Some(s))
-            }
+            Some(cold) => Ok(self.adopted(cold).await),
             None => Ok(None),
         }
     }
@@ -570,20 +819,30 @@ impl SessionStorage for DoSessionStorage {
         // The identity → session index lives in KV (written by save_session);
         // the object holds the fresher record.
         match self.kv.get_session_by_identity(identity_key_hex).await? {
-            Some(cold) => Ok(self.do_get(&cold.session_nonce).await?.or(Some(cold))),
+            Some(cold) => match self.do_get(&cold.session_nonce).await? {
+                Some(held) => Ok(Some(held)),
+                None => Ok(self.adopted(cold).await),
+            },
             None => Ok(None),
         }
     }
 
     async fn save_session(&self, session: &StoredSession) -> Result<()> {
-        self.do_put(session).await?;
+        self.do_put(session, PutKind::New).await?;
         // The handshake's ONE cold write: the identity index + the cold copy.
         self.kv.save_session(session).await
     }
 
     async fn update_session(&self, session: &StoredSession) -> Result<()> {
-        // The per-request liveness touch never reaches KV.
-        self.do_put(session).await
+        // An update never reaches KV, and never brings back a session that
+        // has ended.
+        if self.do_put(session, PutKind::Update).await? {
+            Ok(())
+        } else {
+            Err(AuthCloudflareError::SessionNotFound(
+                session.session_nonce.clone(),
+            ))
+        }
     }
 
     async fn try_consume_nonce(
@@ -602,11 +861,19 @@ impl SessionStorage for DoSessionStorage {
                 let mut resp = self
                     .call(scope, Method::Post, "/consume", Some(body))
                     .await?;
-                if resp.status_code() != 200 {
-                    return Err(AuthCloudflareError::KvError(format!(
-                        "auth-session-store consume answered {}",
-                        resp.status_code()
-                    )));
+                match resp.status_code() {
+                    200 => {}
+                    413 => {
+                        return Err(AuthCloudflareError::KvError(
+                            "auth-session-store: the session's cell has no room for the nonce"
+                                .into(),
+                        ))
+                    }
+                    status => {
+                        return Err(AuthCloudflareError::KvError(format!(
+                            "auth-session-store consume answered {status}"
+                        )))
+                    }
                 }
                 let answer: ConsumeAnswer = resp.json().await.map_err(|e| {
                     AuthCloudflareError::KvError(format!("auth-session-store consume body: {e}"))
@@ -616,48 +883,35 @@ impl SessionStorage for DoSessionStorage {
         }
     }
 
+    async fn use_request_nonce(
+        &self,
+        session_nonce: &str,
+        identity_key: &str,
+        request_nonce: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<RequestUse> {
+        let body = UseBody {
+            nonce: request_nonce.to_string(),
+            ttl_seconds,
+            identity: Some(identity_key.to_string()),
+        };
+        let answer = self.session_consume(session_nonce, &body).await?;
+        Ok(answer.map_or(RequestUse::PastBound, |answer| answer.read(identity_key)))
+    }
+
     async fn get_session_and_consume(
         &self,
         session_nonce: &str,
         request_nonce: &str,
         ttl_seconds: Option<u64>,
     ) -> Result<Option<(Option<StoredSession>, bool)>> {
-        let body = serde_json::to_string(&NonceBody {
+        let body = UseBody {
             nonce: request_nonce.to_string(),
             ttl_seconds,
-        })?;
-        let mut resp = self
-            .call(session_nonce, Method::Post, "/session-consume", Some(body))
-            .await?;
-        if resp.status_code() != 200 {
-            return Err(AuthCloudflareError::KvError(format!(
-                "auth-session-store session-consume answered {}",
-                resp.status_code()
-            )));
-        }
-        let answer: SessionConsumeAnswer = resp.json().await.map_err(|e| {
-            AuthCloudflareError::KvError(format!("auth-session-store session-consume body: {e}"))
-        })?;
-        if answer.session.is_some() {
-            return Ok(Some((answer.session, answer.fresh)));
-        }
-        // The cold path (a KV-minted session): migrate it, then consume
-        // against its object — two more round trips, once per such session.
-        match self.kv.get_session(session_nonce).await? {
-            Some(s) => {
-                if let Err(e) = self.do_put(&s).await {
-                    console_warn!(
-                        "auth-session-store: migrating a KV session failed (non-fatal): {e:?}"
-                    );
-                    return Ok(None); // unsupported for this call: the two-step path decides
-                }
-                let fresh = self
-                    .try_consume_nonce(session_nonce, request_nonce, ttl_seconds)
-                    .await?;
-                Ok(Some((Some(s), fresh)))
-            }
-            None => Ok(Some((None, false))),
-        }
+            identity: None,
+        };
+        let answer = self.session_consume(session_nonce, &body).await?;
+        Ok(answer.map(|answer| (answer.session, answer.fresh)))
     }
 
     async fn release_nonce(&self, scope: &str, nonce: &str) -> Result<()> {
@@ -727,8 +981,239 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
+impl SessionCell {
+    /// Fill the cell with one long nonce so that `room` bytes are left under
+    /// [`CELL_BYTES_LIMIT`].
+    pub(crate) fn fill_leaving(&mut self, room: usize) {
+        self.consumed.insert(String::new(), u64::MAX);
+        let nonce = "A".repeat(CELL_BYTES_LIMIT - room - self.stored_bytes());
+        self.consumed.remove("");
+        self.consumed.insert(nonce, u64::MAX);
+        assert_eq!(self.stored_bytes(), CELL_BYTES_LIMIT - room);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stored cell is at most `CELL_BYTES_LIMIT` bytes: a nonce that would
+    /// pass it is not recorded, the cell as it was; one that fits is; a used
+    /// one is still refused as used.
+    #[test]
+    fn a_cell_is_bounded_in_bytes_and_keeps_what_it_held_at_the_bound() {
+        let mut c = SessionCell::default();
+        // A nonce of 44 characters is 44 + 17 bytes of the cell: its two
+        // quotes, a colon, a comma and a 13-digit time.
+        let now = 1_700_000_000_000;
+        c.save(session("n1"), 3_600, now);
+        assert_eq!(c.consume_bounded("r1", Some(60), now), NonceUse::Fresh);
+        c.fill_leaving(44 + 17);
+        let before = c.clone();
+        let (long, fits) = ("B".repeat(45), "C".repeat(44));
+        assert_eq!(c.consume_bounded(&long, Some(60), now), NonceUse::PastBound);
+        assert!(!c.consume(&long, Some(60), now));
+        assert_eq!(c, before);
+        assert_eq!(c.consume_bounded(&fits, Some(60), now), NonceUse::Fresh);
+        assert_eq!(c.stored_bytes(), CELL_BYTES_LIMIT);
+        assert_eq!(c.consume_bounded(&fits, Some(60), now), NonceUse::Used);
+        assert_eq!(c.consume_bounded("r1", Some(60), now), NonceUse::Used);
+    }
+
+    /// A session at the count's cap with every nonce at the longest the door
+    /// takes is under the bound, and takes the next one for its oldest; one
+    /// the bound refuses there lets nothing go.
+    #[test]
+    fn a_full_session_of_the_longest_nonces_is_under_the_byte_bound() {
+        let now = 1_700_000_000_000;
+        let mut c = SessionCell::default();
+        let mut longest = session(&"A".repeat(88));
+        longest.peer_nonce = Some("A".repeat(88));
+        longest.created_at = now;
+        longest.last_update = now;
+        c.save(longest, 3_600, now);
+        for i in 0..=CONSUMED_CAP {
+            let nonce = format!("{i:088}");
+            assert_eq!(c.consume_bounded(&nonce, None, now), NonceUse::Fresh);
+        }
+        assert_eq!(c.consumed.len(), CONSUMED_CAP);
+        assert!(c.stored_bytes() < CELL_BYTES_LIMIT, "{}", c.stored_bytes());
+        let before = c.clone();
+        let long = "B".repeat(CELL_BYTES_LIMIT);
+        assert_eq!(c.consume_bounded(&long, None, now), NonceUse::PastBound);
+        assert_eq!(c, before);
+    }
+
+    fn use_body(identity: Option<&str>) -> UseBody {
+        UseBody {
+            nonce: "r1".into(),
+            ttl_seconds: Some(3_600),
+            identity: identity.map(str::to_string),
+        }
+    }
+
+    fn put(session: StoredSession, kind: PutKind) -> PutBody {
+        PutBody {
+            session,
+            ttl_seconds: 3_600,
+            kind,
+        }
+    }
+
+    const HOUR_MS: u64 = 3_600_000;
+
+    /// A request used once is not used again at any moment of its session's
+    /// life, at its end, or after it: the cell that holds no live session
+    /// records nothing, and nothing brings an ended session back.
+    #[test]
+    fn a_request_used_once_is_never_used_again_whenever_its_session_ends() {
+        let own = "02".repeat(33);
+        let mut c = SessionCell::default();
+        let opened = session("n1");
+        c.save(opened.clone(), 3_600, 1);
+        let used = |c: &mut SessionCell, now| c.use_request(&own, "r1", Some(3_600), now);
+        assert_eq!(used(&mut c, 2), RequestUse::Fresh(opened.clone()));
+        let end = c.expires_at_ms;
+        assert_eq!(end, 1 + HOUR_MS);
+        assert_eq!(used(&mut c, end - 1), RequestUse::Used);
+        for now in [end, end + 1, end + HOUR_MS] {
+            let before = c.clone();
+            assert_eq!(used(&mut c, now), RequestUse::NoSession);
+            for kind in [PutKind::Update, PutKind::Adopt] {
+                assert!(!c.put(put(opened.clone(), kind), now));
+            }
+            assert_eq!(c, before);
+        }
+        // The cell let go: the session's own copy has ended with it.
+        let mut c = SessionCell::default();
+        assert!(!c.put(put(opened.clone(), PutKind::Adopt), end));
+        assert!(!c.put(put(opened, PutKind::Update), end - 1));
+        assert_eq!(used(&mut c, end), RequestUse::NoSession);
+        assert_eq!(c, SessionCell::default());
+    }
+
+    /// Nothing is recorded for a request that is not the session's: another
+    /// identity, or a handshake that never completed.
+    #[test]
+    fn a_session_is_used_by_its_own_identity_alone() {
+        let own = "02".repeat(33);
+        let mut c = SessionCell::default();
+        c.save(session("n1"), 3_600, 1);
+        let before = c.clone();
+        let other = c.use_request(&"03".repeat(33), "r1", None, 2);
+        assert_eq!(other, RequestUse::AnotherIdentity);
+        assert_eq!(c, before);
+        c.session.as_mut().unwrap().is_authenticated = false;
+        let opened = c.use_request(&own, "r1", None, 2);
+        assert_eq!(opened, RequestUse::NotAuthenticated);
+        assert_eq!(c.consumed, before.consumed);
+    }
+
+    /// Past half its life a session slides with the request that uses it, its
+    /// nonces with it; before that, and for a used nonce, it stays.
+    #[test]
+    fn a_session_slides_in_the_step_that_uses_it() {
+        let own = "02".repeat(33);
+        let mut c = SessionCell::default();
+        c.save(session("n1"), 3_600, 1);
+        let half = 1 + HOUR_MS / 2;
+        c.use_request(&own, "r1", Some(3_600), half - 1);
+        assert_eq!(c.expires_at_ms, 1 + HOUR_MS);
+        assert_eq!(
+            c.use_request(&own, "r1", Some(3_600), half),
+            RequestUse::Used
+        );
+        assert_eq!(c.expires_at_ms, 1 + HOUR_MS);
+        let RequestUse::Fresh(slid) = c.use_request(&own, "r2", Some(3_600), half) else {
+            panic!("a new nonce over a live session");
+        };
+        assert_eq!(slid.last_update, half);
+        assert_eq!(c.expires_at_ms, half + HOUR_MS);
+        let last = half + HOUR_MS - 1;
+        assert_eq!(
+            c.use_request(&own, "r1", Some(3_600), last),
+            RequestUse::Used
+        );
+    }
+
+    /// A session minted in KV is taken by its object for the rest of its own
+    /// life, and an update keeps a live one.
+    #[test]
+    fn a_kv_session_is_adopted_for_the_rest_of_its_own_life() {
+        let mut cold = session("n1");
+        cold.last_update = 1_000;
+        let mut c = SessionCell::default();
+        assert!(c.put(put(cold.clone(), PutKind::Adopt), HOUR_MS));
+        assert_eq!(c.expires_at_ms, 1_000 + HOUR_MS);
+        assert!(c.put(put(cold.clone(), PutKind::Adopt), HOUR_MS + 1));
+        assert_eq!(c.expires_at_ms, 1_000 + HOUR_MS);
+        assert!(c.put(put(cold, PutKind::Update), HOUR_MS + 1));
+        assert_eq!(c.expires_at_ms, 2 * HOUR_MS + 1);
+    }
+
+    /// The object's answer as the door reads it, for each case; and the call
+    /// without an identity answers as it has.
+    #[test]
+    fn the_doors_one_call_is_answered_whole() {
+        let own = "02".repeat(33);
+        let ask = |c: &mut SessionCell, identity: &str| {
+            let (answer, status) = c.session_consume(&use_body(Some(identity)), 2);
+            (answer.read(identity), status)
+        };
+        let mut c = SessionCell::default();
+        assert_eq!(ask(&mut c, &own), (RequestUse::NoSession, 200));
+        c.save(session("n1"), 3_600, 1);
+        let other = "03".repeat(33);
+        assert_eq!(ask(&mut c, &other), (RequestUse::AnotherIdentity, 200));
+        let fresh = RequestUse::Fresh(session("n1"));
+        assert_eq!(ask(&mut c, &own), (fresh, 200));
+        assert_eq!(ask(&mut c, &own), (RequestUse::Used, 200));
+        c.release("r1");
+        c.fill_leaving(1);
+        assert_eq!(ask(&mut c, &own).1, 413);
+        assert!(!c.consumed.contains_key("r1"));
+
+        let mut c = SessionCell::default();
+        c.save(session("n1"), 3_600, 1);
+        for fresh in [true, false] {
+            let (answer, status) = c.session_consume(&use_body(None), 2);
+            assert_eq!((answer.session.is_some(), answer.fresh), (true, fresh));
+            assert_eq!(status, 200);
+        }
+        // The bodies of the calls that name no kind and no identity.
+        let save = SaveBody {
+            session: session("n1"),
+            ttl_seconds: 3_600,
+        };
+        let read: PutBody = serde_json::from_str(&serde_json::to_string(&save).unwrap()).unwrap();
+        assert_eq!(read, put(session("n1"), PutKind::New));
+        let read: UseBody = serde_json::from_str(r#"{"nonce":"r1","ttl_seconds":3600}"#).unwrap();
+        assert_eq!(read, use_body(None));
+    }
+
+    /// The object reads a call whole, then loads its cell, judges and stores
+    /// with nothing else awaited between: of two uses of one nonce that
+    /// arrive together, one is taken (run in `tests/workerd`).
+    #[test]
+    fn the_object_reads_its_input_before_it_loads_its_cell() {
+        let src = include_str!("do_session.rs");
+        let handler = &src[src
+            .find("    async fn fetch(&self, mut req: Request)")
+            .unwrap()..];
+        let handler = &handler[..handler.find("\n    }\n").unwrap()];
+        let load = handler.find("self.load().await").unwrap();
+        assert!(handler.find("req.text().await").unwrap() < load);
+        assert!(!handler[load..].contains("req."));
+        let calls = [
+            "self.load()",
+            "self.store(&cell)",
+            "self.arm_gc(",
+            ".delete_all()",
+        ];
+        let awaited = handler[load..].matches(".await").count();
+        let known: usize = calls.iter().map(|call| handler.matches(call).count()).sum();
+        assert_eq!(awaited, known, "nothing awaited but the cell's own storage");
+    }
 
     /// A session built by hand: `StoredSession::new` reads the JS clock, which
     /// does not exist under native `cargo test`.

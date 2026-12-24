@@ -35,6 +35,12 @@
 //! script runs. A refusal of the bytes names the offset and
 //! the reader's kind. This crate carries no count bound.
 //!
+//! A call to the header service, by URL or by a service binding, ends within
+//! [`HEADER_SERVICE_TIMEOUT`], and at most [`HEADER_ANSWER_BYTES_LIMIT`] bytes
+//! of one header's answer and [`HEADERS_ANSWER_BYTES_LIMIT`] of many headers'
+//! are read. Past any of them the lookup is unanswered (`HeaderLookupFailed`),
+//! as for a status of 400 or more: the payment is not judged, and never taken.
+//!
 //! ## What the words map to (0.5.0)
 //!
 //! | core | adapter | a host answers |
@@ -45,7 +51,7 @@
 //! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_work_decline()` (`WorkNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 [`ERR_PAYMENT_WORK`]: NOT JUDGED at this host's work bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
-//! | `Unverifiable { reason }`, `reason.is_not_judged()` (`NotJudged`: a spend this check did not settle under the node's word, or whose parent the payment gives by its id alone; the cause in `reason.node_answer()`) | `Err(Unverifiable { reason })` | 422 [`ERR_NOT_JUDGED`]: no verdict on the payment; not judged here means ask the wallet's door (`internalizeAction` judges it whole) |
+//! | `Unverifiable { reason }`, `reason.is_not_judged()` (`NotJudged`: a spend this check did not settle under the node's word, or whose parent the payment gives by its id alone, or a transaction its own proof would settle; the cause in `reason.node_answer()`) | `Err(Unverifiable { reason })` | 422 [`ERR_NOT_JUDGED`]: no verdict on the payment; not judged here means ask the wallet's door (`internalizeAction` judges it whole) |
 //! | `Unverifiable { reason }`, `SubjectNotLast` (not answered by a door of this crate since 0.8.3, `NotAtomic` coming first; no Atomic prefix, and an unproven entry spends the transaction written last) | `Err(Unverifiable { reason })` | 400 `ERR_SUBJECT_NOT_LAST` with [`PaymentVerifyError::subject_not_last_body`]: the door's own answer, the quote kept: write the payment last |
 //! | `Unverifiable { reason }`, `SubjectNotDetermined` (likewise; no Atomic prefix, and the reader cannot tell whether another entry spends the transaction written last: it is also written earlier) | `Err(Unverifiable { reason })` | 400 [`ERR_SUBJECT_NOT_DETERMINED`], the door's own answer, the quote kept: write each transaction once with the payment last, or name the payment with an Atomic prefix |
 //! | `Unverifiable { reason }`, `SpendRefused` (a spend judged and refused) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept, by the code of `reason.node_answer()`: `ERR_SPEND_REFUSED` of the payment itself or of one it rests on, a new payment may be asked for and the refused one's record is kept; `ERR_NOT_FINAL`, present the same payment again once it is final; `ERR_IMMATURE_COINBASE`, the same payment once the coinbase is mature |
@@ -227,8 +233,12 @@
 //! carrying at least the quoted satoshis, inside a valid, spendable, proven
 //! BEEF.
 
+use crate::transport::cloudflare::body_timer;
+use futures::future::Either;
+use futures::{Stream, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::time::Duration;
 
 use bsv_middleware_core::{
     HeaderService, LookupFn, MerkleRoot, PaymentFault, PaymentVerdict, ServiceError,
@@ -426,6 +436,24 @@ impl PaymentVerifyError {
         matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_server_side())
     }
 
+    /// The wait the header service asked before the next call (its
+    /// `Retry-After`), in seconds, where it refused a root's lookup and said
+    /// one ([`UnverifiableReason::retry_after_seconds`]). A host puts it as
+    /// `Retry-After` on its 503, and a wait of its own where this is `None`:
+    ///
+    /// ```rust,ignore
+    /// e if e.is_server_side() => {
+    ///     headers.push(("Retry-After".into(), e.retry_after_seconds().unwrap_or(5).to_string()));
+    ///     (503, body)
+    /// }
+    /// ```
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::Unverifiable { reason } => reason.retry_after_seconds(),
+            _ => None,
+        }
+    }
+
     /// `true` for [`Unverifiable`](Self::Unverifiable) with
     /// [`UnverifiableReason::NotJudged`]: this check did not judge a spend
     /// under the node's word (its cause in
@@ -444,8 +472,8 @@ impl PaymentVerifyError {
     }
 
     /// The JSON body of the 422 [`ERR_PAYMENT_MEMORY`] answer, for a memory
-    /// decline alone (`None` for every other error): `code`, `description`,
-    /// `resource`, `budget` (the budget in force at the door, bytes),
+    /// decline alone (`None` for every other error): `status`, `code`,
+    /// `description`, `resource`, `budget` (the budget in force at the door, bytes),
     /// `txid` (the unproven transaction whose script was running: the
     /// payment itself or one of its ancestors) and `input` (its input).
     ///
@@ -479,6 +507,7 @@ impl PaymentVerifyError {
             return None;
         };
         Some(serde_json::json!({
+            "status": "error",
             "code": ERR_PAYMENT_MEMORY,
             "description": reason.to_string(),
             "resource": resource,
@@ -497,8 +526,8 @@ impl PaymentVerifyError {
     }
 
     /// The JSON body of the 413 [`ERR_PAYMENT_SIZE`] answer, for a size
-    /// decline alone (`None` for every other error): `code`, `description`,
-    /// `budget` (the most the door reads of a payment, bytes) and `size`
+    /// decline alone (`None` for every other error): `status`, `code`,
+    /// `description`, `budget` (the most the door reads of a payment, bytes) and `size`
     /// (the payment's bytes where the door knows them, else absent).
     ///
     /// The description is the reason's text, one sentence: "Not judged: this
@@ -596,6 +625,7 @@ pub(crate) fn size_decline_json(reason: &UnverifiableReason) -> Option<serde_jso
         return None;
     };
     let mut body = serde_json::json!({
+        "status": "error",
         "code": ERR_PAYMENT_SIZE,
         "description": reason.to_string(),
         "budget": budget,
@@ -895,10 +925,32 @@ fn parse_header_response(body: &str, height: u32) -> std::result::Result<String,
 }
 
 /// What a header service answered: the status, and the body of an answer
-/// below 400 or why it could not be read.
+/// below 400 or why it could not be read, and the wait it asked in seconds.
 struct Answer {
     status: u16,
     body: std::result::Result<String, String>,
+    retry_after: Option<u64>,
+}
+
+impl Answer {
+    /// Why this answer is read as none: `text`, and the wait it asked.
+    fn refused(&self, text: String) -> ServiceError {
+        let refused = ServiceError::new(text);
+        match self.retry_after {
+            Some(seconds) => refused.with_retry_after_seconds(seconds),
+            None => refused,
+        }
+    }
+}
+
+/// A `Retry-After` in whole seconds. Its other form, a date, is read as no
+/// wait known.
+fn retry_after_of(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 /// Why a request has no answer: it could not be built, or not be sent.
@@ -922,7 +974,58 @@ where
     answer.try_into().map_err(|e| Unsent::Fetch(e.to_string()))
 }
 
-/// `GET url`, sent by [`send`].
+/// How long one call to a header service takes at most, from the request to
+/// the last byte of its answer. Past it the call has no answer: the payment
+/// is not judged (503 `ERR_HEADER_SERVICE_UNAVAILABLE`) and never taken.
+pub const HEADER_SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most bytes read of an answer that carries one header, the tip or the
+/// chain's name. One header's answer with every number at its largest is 362
+/// bytes.
+pub const HEADER_ANSWER_BYTES_LIMIT: usize = 16 * 1024;
+
+/// The most bytes read of an answer that carries many headers. The answer
+/// for the 1,000 heights one call asks is at most 191,030 bytes: 190 for each
+/// `{"height":4294967295,"hex":"<160 digits>"}`, 999 commas and 31 around
+/// them.
+pub const HEADERS_ANSWER_BYTES_LIMIT: usize = 256 * 1024;
+
+/// `call`'s answer, or none once `timer` ends: [`HEADER_SERVICE_TIMEOUT`]
+/// passed.
+async fn in_time<T>(
+    timer: impl Future<Output = ()>,
+    call: impl Future<Output = std::result::Result<T, Unsent>>,
+) -> std::result::Result<T, Unsent> {
+    futures::pin_mut!(timer, call);
+    match futures::future::select(call, timer).await {
+        Either::Left((answer, _)) => answer,
+        Either::Right(((), _)) => Err(Unsent::Fetch(format!(
+            "no answer within {} seconds",
+            HEADER_SERVICE_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// An answer's body as text, read as it arrives to at most `limit` bytes:
+/// past them the read ends and the answer is one that cannot be read.
+async fn read_answer<S, E>(body: S, limit: usize) -> std::result::Result<String, String>
+where
+    S: Stream<Item = std::result::Result<Vec<u8>, E>>,
+    E: std::fmt::Display,
+{
+    futures::pin_mut!(body);
+    let mut read = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if chunk.len() > limit - read.len() {
+            return Err(format!("the answer is more than {limit} bytes"));
+        }
+        read.extend_from_slice(&chunk);
+    }
+    String::from_utf8(read).map_err(|e| e.to_string())
+}
+
+/// `GET url`, sent by [`send`]: one header's answer.
 async fn get(
     service: Option<&worker::Fetcher>,
     url: String,
@@ -931,11 +1034,12 @@ async fn get(
         service,
         worker::Request::new(&url, worker::Method::Get)
             .map_err(|e| Unsent::Request(e.to_string()))?,
+        HEADER_ANSWER_BYTES_LIMIT,
     )
     .await
 }
 
-/// `POST url` with the JSON `body`, sent by [`send`].
+/// `POST url` with the JSON `body`, sent by [`send`]: many headers' answer.
 async fn post(
     service: Option<&worker::Fetcher>,
     url: String,
@@ -953,15 +1057,30 @@ async fn post(
     send(
         service,
         request().map_err(|e| Unsent::Request(e.to_string()))?,
+        HEADERS_ANSWER_BYTES_LIMIT,
     )
     .await
 }
 
 /// `request`, through `service` where there is one and by Workers `fetch`
-/// otherwise: the one place the two ways of reaching a header service differ.
+/// otherwise, its answer within [`HEADER_SERVICE_TIMEOUT`] and at most `limit`
+/// bytes: the one place the two ways of reaching a header service differ.
 async fn send(
     service: Option<&worker::Fetcher>,
     request: worker::Request,
+    limit: usize,
+) -> std::result::Result<Answer, Unsent> {
+    in_time(
+        body_timer(HEADER_SERVICE_TIMEOUT),
+        send_and_read(service, request, limit),
+    )
+    .await
+}
+
+async fn send_and_read(
+    service: Option<&worker::Fetcher>,
+    request: worker::Request,
+    limit: usize,
 ) -> std::result::Result<Answer, Unsent> {
     let mut response = match service {
         None => worker::Fetch::Request(request)
@@ -977,12 +1096,22 @@ async fn send(
         }
     };
     let status = response.status_code();
+    let asked = response.headers().get("retry-after").ok().flatten();
+    let retry_after = asked.as_deref().and_then(retry_after_of);
     let body = if status >= 400 {
         Ok(String::new())
     } else {
-        response.text().await.map_err(|e| e.to_string())
+        match response.stream() {
+            Ok(body) => read_answer(body, limit).await,
+            // An answer with no body reads as an empty one.
+            Err(_) => Ok(String::new()),
+        }
     };
-    Ok(Answer { status, body })
+    Ok(Answer {
+        status,
+        body,
+        retry_after,
+    })
 }
 
 /// The header lookup over `get`: the merkle root the header service reports
@@ -1002,10 +1131,8 @@ where
         Unsent::Fetch(e) => format!("fetch height {height}: {e}"),
     })?;
     if answer.status >= 400 {
-        return Err(format!(
-            "header service HTTP {} at height {}",
-            answer.status, height
-        ));
+        let text = format!("header service HTTP {} at height {height}", answer.status);
+        return Err(answer.refused(text).reason().to_string());
     }
     let body = answer.body.map_err(|e| format!("read response: {e}"))?;
     parse_header_response(&body, height)
@@ -1078,9 +1205,8 @@ where
         200 => {}
         404 | 405 => return Ok(None),
         status => {
-            return Err(format!(
-                "header service HTTP {status} for findHeaderHexForHeights"
-            ))
+            let text = format!("header service HTTP {status} for findHeaderHexForHeights");
+            return Err(answer.refused(text).reason().to_string());
         }
     }
     let body = answer.body.map_err(|e| format!("read response: {e}"))?;
@@ -1101,10 +1227,8 @@ where
         Unsent::Request(e) | Unsent::Fetch(e) => ServiceError::new(e),
     })?;
     if answer.status != 200 {
-        return Err(ServiceError::new(format!(
-            "header service HTTP {} for {route}",
-            answer.status
-        )));
+        let text = format!("header service HTTP {} for {route}", answer.status);
+        return Err(answer.refused(text));
     }
     let body = answer.body.map_err(ServiceError::new)?;
     let value: serde_json::Value =
@@ -2804,7 +2928,7 @@ mod tests {
     }
 
     /// A script this host declines memory for: 422 `ERR_PAYMENT_MEMORY`, the
-    /// body's six fields, a description with the way out and none of a bad
+    /// body's seven fields, a description with the way out and none of a bad
     /// transaction's words; never 5xx, never served.
     #[test]
     fn test_a_memory_decline_is_422_not_judged_with_its_body() {
@@ -2817,6 +2941,7 @@ mod tests {
             assert_eq!(
                 body,
                 serde_json::json!({
+                    "status": "error",
                     "code": "ERR_PAYMENT_MEMORY",
                     "description": description,
                     "resource": resource,
@@ -2958,6 +3083,7 @@ mod tests {
         assert_eq!(
             error.size_decline_body().unwrap(),
             serde_json::json!({
+                "status": "error",
                 "code": "ERR_PAYMENT_SIZE",
                 "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
@@ -2967,6 +3093,7 @@ mod tests {
         assert_eq!(
             size_decline(None).size_decline_body().unwrap(),
             serde_json::json!({
+                "status": "error",
                 "code": "ERR_PAYMENT_SIZE",
                 "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
@@ -3536,7 +3663,210 @@ mod host_header_service_tests {
         Ok(Answer {
             status,
             body: Ok(body.to_string()),
+            retry_after: None,
         })
+    }
+
+    /// A refusal that asks a wait, at each route a header service is asked:
+    /// the check's answer carries it, by a URL and by a binding.
+    #[tokio::test]
+    async fn the_wait_a_header_service_asks_reaches_the_checks_answer() {
+        let refusal = |retry_after| {
+            std::future::ready(Ok(Answer {
+                status: 429,
+                body: Ok(String::new()),
+                retry_after,
+            }))
+        };
+        for base in BASES {
+            for asked in [Some(30), None] {
+                let one = header_root_from(base, 7, |_| refusal(asked)).await;
+                let many = header_roots_from(base, &[7, 9], |_, _| refusal(asked)).await;
+                for said in [one.unwrap_err(), many.unwrap_err()] {
+                    let service = LookupFn(|_| {
+                        std::future::ready(Err::<Option<MerkleRoot>, _>(ServiceError::new(
+                            said.clone(),
+                        )))
+                    });
+                    let roots = [(7, "ab".to_string())];
+                    let outcome = bsv_middleware_core::check_roots(&roots, &service).await;
+                    let bsv_middleware_core::RootsOutcome::Unanswered { height, reason } = outcome
+                    else {
+                        panic!("{outcome:?}");
+                    };
+                    let error = accept_verdict(PaymentVerdict::Unverifiable {
+                        reason: UnverifiableReason::HeaderLookupFailed { height, reason },
+                    })
+                    .unwrap_err();
+                    assert_eq!(error.retry_after_seconds(), asked, "{error}");
+                    assert_eq!(error.response_class().0, 503);
+                }
+                let tip = chaintracks_from(base, "getChain", |_| refusal(asked)).await;
+                assert_eq!(tip.unwrap_err().retry_after_seconds(), asked);
+            }
+        }
+        assert_eq!(
+            PaymentVerifyError::NoHeaderService.retry_after_seconds(),
+            None
+        );
+    }
+
+    /// One header's largest answer and 1,000 headers' are inside the bounds.
+    #[test]
+    fn the_answers_bounds_hold_one_header_and_a_thousand() {
+        let (most, hash) = (u32::MAX, "0".repeat(64));
+        let one = serde_json::json!({"status": "success", "value": {
+            "version": most, "previousHash": hash, "merkleRoot": hash, "time": most,
+            "bits": most, "nonce": most, "height": most, "hash": hash}});
+        let one = one.to_string().len();
+        assert_eq!(one, 362);
+        let header = serde_json::json!({"height": most, "hex": "0".repeat(160)});
+        let many = serde_json::json!({"status": "success", "value": vec![header; 1000]});
+        let many = many.to_string().len();
+        assert_eq!(many, 191_030);
+        assert!(one < HEADER_ANSWER_BYTES_LIMIT && many < HEADERS_ANSWER_BYTES_LIMIT);
+    }
+
+    /// What `send` answers for a call that takes no time but `takes`, against
+    /// a timer that has or has not ended.
+    async fn sent(ends: bool, answers: bool) -> std::result::Result<Answer, Unsent> {
+        let timer = async {
+            if !ends {
+                std::future::pending::<()>().await
+            }
+        };
+        let call = async {
+            if !answers {
+                std::future::pending::<()>().await
+            }
+            answer(200, r#"{"status":"success","value":{"merkleRoot":"ab"}}"#)
+        };
+        in_time(timer, call).await
+    }
+
+    /// A header service that never answers, asked by URL and by binding, for
+    /// one height, for many and for the tip: the lookup ends at the time
+    /// limit with the fault a status of 400 or more gives, and the payment is
+    /// not judged.
+    #[tokio::test]
+    async fn a_header_service_that_never_answers_ends_at_the_time_limit() {
+        assert_eq!(HEADER_SERVICE_TIMEOUT, Duration::from_secs(10));
+        for base in BASES {
+            assert_eq!(
+                header_root_from(base, 7, |_| sent(false, true)).await,
+                Ok("ab".to_string()),
+                "an answer in time is read"
+            );
+            let one = header_root_from(base, 7, |_| sent(true, false)).await;
+            let one = one.unwrap_err();
+            assert_eq!(one, "fetch height 7: no answer within 10 seconds");
+            let many = header_roots_from(base, &[7], |_, _| sent(true, false)).await;
+            let many = many.unwrap_err();
+            assert_eq!(many, "fetch heights: no answer within 10 seconds");
+            let tip = chaintracks_from(base, "getChain", |_| sent(true, false)).await;
+            assert_eq!(tip.unwrap_err().reason(), "no answer within 10 seconds");
+            for reason in [one, many] {
+                not_judged_for(reason);
+            }
+        }
+    }
+
+    /// The check's answer where a root's lookup ended with `reason`.
+    fn not_judged_for(reason: String) {
+        let error = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::HeaderLookupFailed { height: 7, reason },
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.response_class(),
+            (503, "ERR_HEADER_SERVICE_UNAVAILABLE")
+        );
+    }
+
+    /// An answer read as it arrives, in chunks of `chunk` bytes, and how many
+    /// chunks were read.
+    async fn read_in(
+        body: &str,
+        chunk: usize,
+        limit: usize,
+    ) -> (std::result::Result<String, String>, usize) {
+        let pulled = std::cell::Cell::new(0);
+        let chunks: Vec<_> = body.as_bytes().chunks(chunk).map(<[u8]>::to_vec).collect();
+        let chunks = futures::stream::iter(chunks).map(|c| {
+            pulled.set(pulled.get() + 1);
+            Ok::<_, String>(c)
+        });
+        let read = read_answer(chunks, limit).await;
+        (read, pulled.get())
+    }
+
+    /// An answer at its bound is read, one byte past it is not, by URL and by
+    /// binding, for one height and for many: the lookup ends with the fault a
+    /// status of 400 or more gives, and the payment is not judged.
+    #[tokio::test]
+    async fn an_answer_past_its_byte_bound_is_not_read() {
+        let one = r#"{"status":"success","value":{"merkleRoot":"ab"}}"#;
+        let many = r#"{"status":"success","value":[]}"#;
+        let padded = |body: &str, to: usize| format!("{body}{}", " ".repeat(to - body.len()));
+        for base in BASES {
+            for chunk in [1000, 65_536, usize::MAX] {
+                let limit = HEADER_ANSWER_BYTES_LIMIT;
+                for (to, want) in [
+                    (limit, Ok("ab".to_string())),
+                    (
+                        limit + 1,
+                        Err(format!(
+                            "read response: the answer is more than {limit} bytes"
+                        )),
+                    ),
+                ] {
+                    let (body, _) = read_in(&padded(one, to), chunk, limit).await;
+                    let given = Answer {
+                        status: 200,
+                        body,
+                        retry_after: None,
+                    };
+                    let got = header_root_from(base, 7, |_| std::future::ready(Ok(given))).await;
+                    assert_eq!(got, want);
+                    if let Err(reason) = got {
+                        not_judged_for(reason);
+                    }
+                }
+                let limit = HEADERS_ANSWER_BYTES_LIMIT;
+                for (to, want) in [
+                    (limit, Ok(Some(HashMap::new()))),
+                    (
+                        limit + 1,
+                        Err(format!(
+                            "read response: the answer is more than {limit} bytes"
+                        )),
+                    ),
+                ] {
+                    let (body, _) = read_in(&padded(many, to), chunk, limit).await;
+                    let given = Answer {
+                        status: 200,
+                        body,
+                        retry_after: None,
+                    };
+                    let got =
+                        header_roots_from(base, &[7], |_, _| std::future::ready(Ok(given))).await;
+                    assert_eq!(got, want);
+                }
+            }
+        }
+        // The read ends at the chunk that passes the bound.
+        let (read, pulled) = read_in(&"x".repeat(10_000), 10, 95).await;
+        assert!(read.is_err());
+        assert_eq!(pulled, 10);
+    }
+
+    #[test]
+    fn a_retry_after_is_read_in_whole_seconds() {
+        assert_eq!(retry_after_of("30"), Some(30));
+        assert_eq!(retry_after_of(" 0 "), Some(0));
+        for unread in ["", "-1", "1.5", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+            assert_eq!(retry_after_of(unread), None, "{unread}");
+        }
     }
 
     /// One table for both ways of sending: the same path and query, and the
@@ -3579,6 +3909,7 @@ mod host_header_service_tests {
                     Ok(Answer {
                         status: 200,
                         body: Err("cut".into()),
+                        retry_after: None,
                     }),
                     Err("read response: cut"),
                 ),
@@ -3670,6 +4001,7 @@ mod host_header_service_tests {
                     Ok(Answer {
                         status: 200,
                         body: Err("cut".into()),
+                        retry_after: None,
                     }),
                     Err("read response: cut"),
                 ),

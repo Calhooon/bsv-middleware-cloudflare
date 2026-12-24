@@ -188,6 +188,7 @@ impl BodyRefusal {
     /// bound also `budget`, and `size` where a length was declared.
     pub fn to_json(&self) -> serde_json::Value {
         let mut body = serde_json::json!({
+            "status": "error",
             "code": self.code(),
             "description": self.to_string(),
         });
@@ -660,7 +661,7 @@ mod tests {
         };
         assert_eq!(
             declared.to_json().to_string(),
-            r#"{"budget":64,"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is 65 bytes, and this host reads at most 64 bytes of a request: a bound of this host.","size":65}"#
+            r#"{"budget":64,"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is 65 bytes, and this host reads at most 64 bytes of a request: a bound of this host.","size":65,"status":"error"}"#
         );
         let read = BodyRefusal::TooLarge {
             size: None,
@@ -668,7 +669,7 @@ mod tests {
         };
         assert_eq!(
             read.to_json().to_string(),
-            r#"{"budget":64,"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is more than 64 bytes, the most this host reads of a request: a bound of this host."}"#
+            r#"{"budget":64,"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is more than 64 bytes, the most this host reads of a request: a bound of this host.","status":"error"}"#
         );
         let full = BodyRefusal::BodiesFull {
             held: 60,
@@ -676,7 +677,7 @@ mod tests {
         };
         assert_eq!(
             full.to_json().to_string(),
-            r#"{"code":"ERR_AUTH_BODIES_FULL","description":"This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this host, not a fault of the request."}"#
+            r#"{"code":"ERR_AUTH_BODIES_FULL","description":"This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this host, not a fault of the request.","status":"error"}"#
         );
         assert_eq!(
             declared.log_line(),
@@ -704,7 +705,7 @@ mod tests {
         assert_eq!(timed_out.retry_after_seconds(), None);
         assert_eq!(
             timed_out.to_json().to_string(),
-            r#"{"code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 30 seconds, the longest this host waits for one: a bound of this host."}"#
+            r#"{"code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 30 seconds, the longest this host waits for one: a bound of this host.","status":"error"}"#
         );
         assert_eq!(
             timed_out.log_line(),

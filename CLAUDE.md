@@ -7,7 +7,7 @@ adapted for the Workers runtime (KV for state, async everywhere, explicit respon
 **Detailed module-level docs are in `src/CLAUDE.md`.** This file is a quick orientation.
 
 Since 0.4.0 this is a two-crate workspace: `core/` is `bsv-middleware-core` (the runtime-free rules: no worker,
-no fetch, no KV/DO/D1, no clock; 0.5.3), and the root crate is the Workers adapter over it (0.8.4). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
+no fetch, no KV/DO/D1, no clock; 0.5.4), and the root crate is the Workers adapter over it (0.8.5). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
 Since 0.5.0 the payment is read through bsv-rs 0.4's streaming reader with the scripts run, and nothing is refused
 for its counts. Since 0.7.7 (core 0.4.6) every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400) bytes of a
 payment, measured on the decoded transaction (the BEEF or transaction bytes, not the header's value or the multipart
@@ -17,7 +17,7 @@ Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no in
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.8.4 and core 0.5.3, both on `bsv-rs = "0.9.15"` (caret, so a later 0.9 patch resolves), Rust 1.88.
+Current release: adapter 0.8.5 and core 0.5.4, both on `bsv-rs = "0.9.15"` (caret, so a later 0.9 patch resolves), Rust 1.88.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build
@@ -134,7 +134,9 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
   (under the node's standard word of the spend's era since core 0.5.2: every unproven transaction's inputs executed
   against the parent outputs the BEEF carries, a proof granted only where its root was checked); order: no service →
   the bytes (soonest fault) → the output (`WrongScript`, `Underpaid`) → a proof → the bundle read whole → the roots →
-  the scripts → each unproven coin's era settled (`node_word`; `NotJudged` means ask the wallet's door) → `Verified`. The stack review repository's question of 2026-10-09 (are the inputs executed? is a
+  the scripts → each unproven coin's era settled (`node_word`; `NotJudged` means ask the wallet's door) → a refusal of a
+  transaction the payment shows is mined, or of a script-hash output that can lie before Genesis, held back as
+  `NotJudged` (`Bundle::holds_back`; never toward a taking) → `Verified`. The stack review repository's question of 2026-10-09 (are the inputs executed? is a
   no-input ancestry refused?) is answered yes since 0.2.0 (0.1.0 was `Beef::verify_valid`, structure alone).
   The middleware's own payment path (`middleware/payment.rs`, `judge_paying_output`) matches the words once more,
   into its decisions: `Verified` serves (`satoshis_paid` is the amount read); `Underpaid` / `WrongScript` 400
@@ -159,11 +161,10 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
   `AuthResult::Authenticated { body }`. Workers consume the body stream during auth
   payload construction, so downstream handlers must use this `body` instead of
   re-reading the request.
-- **Replay protection is a deliberate hardening divergence from the TS reference**
-  (security audit findings #30/#44). The TS stack (`@bsv/sdk` `Peer.processGeneralMessage`,
-  checked through v2.0.13) never records consumed per-request nonces; this crate
-  consumes `(session_nonce, x-bsv-auth-nonce)` via `SessionStorage::try_consume_nonce`
-  after signature verification and 401s reuse with `ERR_REPLAYED_REQUEST`. Payment
+- **Replay protection** (security audit findings #30/#44). The door verifies the signature under what
+  the request claims, then asks its store ONE thing, `SessionStorage::use_request_nonce` (session live,
+  the identity its own, `(session_nonce, x-bsv-auth-nonce)` unused), and 401s reuse with
+  `ERR_REPLAYED_REQUEST`; one atomic step in the Durable Object store, read-then-write in KV. Payment
   derivation prefixes bind their first subject txid permanently through `PaymentPrefixStore`
   before any wallet call (M14, BRC-105). Another transaction gets 400
   `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund.
@@ -201,6 +202,7 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
 | Status | Code | Variant |
 |---|---|---|
 | 400 | `ERR_MALFORMED_PAYMENT` / `ERR_INVALID_DERIVATION_PREFIX` / `ERR_PAYMENT_FAILED` / `ERR_INVALID_PAYMENT` (a short or misdirected output, `RootMismatch`, a payer-side `Unverifiable`: invalid BEEF, a refused spend, no proof; the quote kept) / `ERR_SERIALIZATION` | payment / serialization |
+| 400 | `ERR_AUTH_MALFORMED` (a nonce that is not base64 of at most 64 bytes, a handshake's body over 1 MiB: before any storage call; a nonce past a session cell's byte bound) | auth (an `AuthResult::Response`, no variant) |
 | 401 | `UNAUTHORIZED` / `ERR_INVALID_AUTH` / `ERR_SESSION_NOT_FOUND` / `ERR_REPLAYED_REQUEST`¹ | auth (every one an `AuthResult::Response` since 0.4.1, never an `Err`) |
 | 402 | `ERR_PAYMENT_REQUIRED` (no payment presented; the door's only 402) | payment |
 | 409 | `ERR_PAYMENT_REPLAYED` (the same payment again; a wallet result not newly accepted, with `txid` and `derivationPrefix`) | payment |
@@ -236,4 +238,4 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 
 ## The Durable Object session backend (0.3.3)
 
-`storage/do_session.rs`: one `AuthSessionStore` object per session nonce holds the session record and the consumed per-request nonces (an atomic put-if-absent, no KV write per request); KV stays the cold path (the identity index, a KV-minted session migrated on first sight, never payment prefixes). Adopt with `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`, a DO binding + migration in the worker's wrangler, and `pub use bsv_middleware_cloudflare::AuthSessionStore;` in the worker crate. The pure `SessionCell` and `route_scope` are unit-pinned.
+`storage/do_session.rs`: one `AuthSessionStore` object per session nonce holds the session record and the consumed per-request nonces (one call a request, after the signature verifies: the session, its identity and the nonce in one atomic step; no KV write per request), its stored text at most `CELL_BYTES_LIMIT`; KV stays the cold path (the identity index, a KV-minted session migrated on first sight, never payment prefixes). Adopt with `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`, a DO binding + migration in the worker's wrangler, and `pub use bsv_middleware_cloudflare::AuthSessionStore;` in the worker crate. The pure `SessionCell` and `route_scope` are unit-pinned.

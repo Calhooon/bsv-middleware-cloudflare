@@ -14,6 +14,10 @@
 //!   the transaction);
 //! - `/paid-store-down`: the prefix store faults on every claim.
 //!
+//! With `SESSIONS = "durable-object"` the door keeps its sessions in the
+//! Durable Object store (`process_auth_do`, the class bound as
+//! `AUTH_SESSION_STORE`).
+//!
 //! - `/client/<label>` (no auth at the door): this crate's storage client
 //!   calls the stub storage's `internalizeAction` directly, with `<label>`
 //!   as the payment's label, and answers what its typed call gave: `refused`
@@ -27,7 +31,8 @@
 //! - `/header-service?url=<url>` (no auth at the door): the exported payment
 //!   check on one good payment, its header service built by
 //!   `HostHeaderService::resolve` from the binding `HEADERS` and `<url>`;
-//!   answers the satoshis taken, or the refusal's status, code and text.
+//!   answers the satoshis taken, or the refusal's status, code and text, and
+//!   the wait the header service asked where it asked one (`retryAfter`).
 //!   `/header-service/source?url=<url>` is the same through the byte source's
 //!   check. `/header-service/payment` answers the height and root of the
 //!   payment's proof, and of each of its proofs. `heights=<n>` in any of the
@@ -46,12 +51,14 @@
 //! nothing: it stands where a wallet would.
 
 use bsv_middleware_cloudflare::{
-    accept_verdict, process_auth, process_payment_with_storage_signed_and_body, sign_json_response,
+    accept_verdict, process_auth, process_auth_do, process_payment_with_storage_signed_and_body, sign_json_response,
     verify_brc29_payment_source_with_header_service, verify_brc29_payment_verdict,
     AuthMiddlewareOptions, AuthResult, D1PrefixStore, HostHeaderService, KvPrefixStore,
     KvSessionStorage, PaymentMiddlewareOptions, PaymentResult, PaymentVerifyError,
     StorageCallError, WorkerStorageClient, PAYMENT_CLAIMS_SCHEMA,
 };
+// The Durable Object class of the session store, exported by this Worker.
+pub use bsv_middleware_cloudflare::AuthSessionStore;
 use bsv_middleware_core::conformance::payment as kit;
 use bsv_middleware_core::{PaymentPrefixStore, PrefixClaim, SliceSource, StoreError};
 use serde_json::{json, Value};
@@ -174,7 +181,11 @@ async fn header_service_door(req: &Request, env: &Env) -> Result<Response> {
     let url = query(req, "url")?;
     let refused = |error: PaymentVerifyError| {
         let (status, code) = error.response_class();
-        Response::from_json(&json!({ "status": status, "code": code, "text": error.to_string() }))
+        let mut answer = json!({ "status": status, "code": code, "text": error.to_string() });
+        if let Some(seconds) = error.retry_after_seconds() {
+            answer["retryAfter"] = json!(seconds);
+        }
+        Response::from_json(&answer)
     };
     let service = match HostHeaderService::resolve(env, "HEADERS", url.as_deref()) {
         Ok(service) => service,
@@ -234,19 +245,22 @@ async fn door(req: Request, env: &Env) -> Result<Response> {
         }
         _ => {}
     }
-    let (context, request, session, body) =
-        match process_auth(req, env, &auth_options(&test_key(0x11)))
-            .await
-            .map_err(to_worker)?
-        {
-            AuthResult::Response(response) => return Ok(response),
-            AuthResult::Authenticated {
-                context,
-                request,
-                session,
-                body,
-            } => (context, request, session, body),
-        };
+    let options = auth_options(&test_key(0x11));
+    let sessions = env.var("SESSIONS").map(|v| v.to_string());
+    let auth = if sessions.is_ok_and(|kind| kind == "durable-object") {
+        process_auth_do(req, env, &options, "AUTH_SESSION_STORE").await
+    } else {
+        process_auth(req, env, &options).await
+    };
+    let (context, request, session, body) = match auth.map_err(to_worker)? {
+        AuthResult::Response(response) => return Ok(response),
+        AuthResult::Authenticated {
+            context,
+            request,
+            session,
+            body,
+        } => (context, request, session, body),
+    };
     let Some(session) = session else {
         return Response::error("no session", 500);
     };

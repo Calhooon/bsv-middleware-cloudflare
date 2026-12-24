@@ -69,7 +69,7 @@ scripts of a transaction only when it carries no merkle path of its own, so a tr
 `PaymentVerifyError::memory_decline_body()`:
 
 ```json
-{"code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
+{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
 ```
 
 The way out for the payer: present the same payment again once that transaction has its proof
@@ -133,7 +133,7 @@ length; absent at a source door). `response_class()` answers it 413 `ERR_PAYMENT
 (`PaymentVerifyError::is_size_decline()`), with the JSON body of `PaymentVerifyError::size_decline_body()`:
 
 ```json
-{"code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.","budget":614400,"size":614401}
+{"status":"error","code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.","budget":614400,"size":614401}
 ```
 
 Where the size is not known the body has no `size` and the description reads "Not judged: this payment is more than
@@ -222,10 +222,10 @@ The answers are the layer's own, unsigned (no caller is authenticated yet), with
 | a body that has not arrived in full within `body_deadline` | 408 | `ERR_AUTH_BODY_TIMEOUT` |
 
 ```json
-{"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is 8388609 bytes, and this host reads at most 8388608 bytes of a request: a bound of this host.","budget":8388608,"size":8388609}
-{"code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is more than 8388608 bytes, the most this host reads of a request: a bound of this host.","budget":8388608}
-{"code":"ERR_AUTH_BODIES_FULL","description":"This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this host, not a fault of the request."}
-{"code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 30 seconds, the longest this host waits for one: a bound of this host."}
+{"status":"error","code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is 8388609 bytes, and this host reads at most 8388608 bytes of a request: a bound of this host.","budget":8388608,"size":8388609}
+{"status":"error","code":"ERR_AUTH_BODY_TOO_LARGE","description":"This request's body is more than 8388608 bytes, the most this host reads of a request: a bound of this host.","budget":8388608}
+{"status":"error","code":"ERR_AUTH_BODIES_FULL","description":"This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this host, not a fault of the request."}
+{"status":"error","code":"ERR_AUTH_BODY_TIMEOUT","description":"This request's body did not arrive within 30 seconds, the longest this host waits for one: a bound of this host."}
 ```
 
 Each refusal logs one line, for a host to count them: `auth.body_refused code=ERR_AUTH_BODY_TOO_LARGE size=<bytes or
@@ -255,6 +255,31 @@ the body to the host; the reference's total is not a setting (its constructor's 
 here it is; the reference also refuses a malformed `Content-Length` (400, `rawRequestBody.ts:41-49`), a non-identity
 `Content-Encoding` (415, `:35-40`), a body that differs from its declared length (400, `:94`) and captures past a
 count of pending ones (503, `:34`), and this layer adds none of those answers.
+
+### A malformed authentication request: 400, before any storage call
+
+The layer holds the shape of what a request names before it asks its session store anything:
+
+| Refusal | Status | Code |
+|---|---|---|
+| `x-bsv-auth-nonce` or `x-bsv-auth-your-nonce` is not base64 of at most 64 bytes | 400 | `ERR_AUTH_MALFORMED` |
+| a handshake's `initialNonce` or other nonce is not base64 of at most 64 bytes | 400 | `ERR_AUTH_MALFORMED` |
+| a handshake's body over 1 MiB, a certificate response's among them (a host whose `max_request_body_bytes` is less answers the 413 above) | 400 | `ERR_AUTH_MALFORMED` |
+| a request whose nonce would take its session past the Durable Object store's bound on one session's cell | 400 | `ERR_AUTH_MALFORMED` |
+
+Its body is `{"status":"error","code":"ERR_AUTH_MALFORMED","description":"The authentication request is malformed: ..."}`,
+unsigned, with the CORS headers; the code is the reference's. The figures are `NONCE_BYTES_LIMIT` and
+`HANDSHAKE_BODY_BYTES_LIMIT`. The reference's client sends nonces of 32 and 48 bytes, and a first handshake message of a
+few hundred bytes where the server asks no certificate. A session's cell is bounded at 120 KiB of its stored text
+(`storage::do_session::CELL_BYTES_LIMIT`), which a full session of 1,024 nonces of the longest form stays under; a
+client that meets the bound makes a new handshake or sends a shorter nonce.
+
+Every other authentication refusal is a 401. A request's signature is judged first, under the identity and the session
+it names, and only a request whose signature verifies is asked of the store: so a request refused at its signature is
+`ERR_INVALID_AUTH` whatever session it names, costs no storage call and leaves the session as it was. The store is then
+asked one thing: is that session live, is it that identity's, and is this its nonce's first use. A nonce used once is
+refused after (`ERR_REPLAYED_REQUEST`). What each store holds of that is under
+[Session storage backends](#session-storage-backends).
 
 ## Sources, multipart payments and work budgets
 
@@ -364,7 +389,10 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 }
 ```
 
-See `examples/basic_server.rs` for auth + payment together.
+See `examples/basic_server.rs` for auth + payment together. The wallet storage server a door hands its payments to is
+the host's own choice: the example reads its URL from the host's `STORAGE_URL` and passes it to
+`PaymentMiddlewareOptions::with_storage_url`. `PaymentMiddlewareOptions::new` takes the reference's public server,
+`WorkerStorageClient::MAINNET_URL`.
 
 ## Cloudflare bindings
 
@@ -385,7 +413,7 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 
 | Feature | Default | Pulls in |
 |---|---|---|
-| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0); `refund::refund_derivation` and `refund::recover_refund`, `refund::issue_refund_with_derivation` and `refund::recover_refund_by_derivation` (0.8.1); see [Refunds](#refunds) |
+| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0); `refund::refund_derivation` and `refund::recover_refund`, `refund::issue_refund_with_derivation` and `refund::recover_refund_by_derivation` (0.8.1); `refund::issue_refund_with_options` (0.8.5); see [Refunds](#refunds) |
 | `d1-claims` | off | `worker/d1` - enables exact payment-prefix bindings and idempotency claims on D1 |
 
 ## Refunds
@@ -393,6 +421,87 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 Feature `refund`. A refund pays the client's BRC-29 key, with the server as sender, under a derivation prefix and
 suffix. From 0.8.1 that derivation is known before the call, so a door that did not receive the storage server's answer
 can rebuild the refund's receipt (`RefundInfo`) from the payment.
+
+**The storage server is the host's own choice.** Every refund call takes its URL (`storage_url`); `None` is the
+reference's public server, `WorkerStorageClient::MAINNET_URL`. A refund goes through the server that holds the coins it
+spends.
+
+**What the client signs (0.8.5).** A refund from the server's own coins (`issue_refund`, `issue_refund_with_derivation`,
+`issue_refund_with_options`) is built by the storage server, which chooses the coins and adds the change. Before the
+client signs it:
+
+- Output 0 is the refund asked, at its script and amount, and it is there once.
+- Every other output is change, to a script the client derives itself under the wallet's own key from the derivation the
+  server names, or the one charge of the server's that the host's cap admits.
+- Every input's amount and script are read from its source transaction in the action's `inputBeef`, whose hash is the
+  outpoint's txid.
+- The fee, inputs less outputs, is within a bound: the refund's size at 500 satoshis per 1,000 bytes
+  (`REFUND_FEE_BOUND_SATS_PER_KB`), rounded up, or at the rate the host sets. One coin, the refund and its change are
+  held to 113 satoshis; a server that builds at 101 satoshis per 1,000 bytes asks 23.
+- Whatever the refund's size, the fee is at most 2,000 satoshis (`REFUND_FEE_CAP_SATS`), or the cap the host sets
+  (`RefundOptions::with_fee_cap`).
+- It spends at most 100 coins (`REFUND_INPUTS_LIMIT`) and carries at most 16 change outputs
+  (`REFUND_CHANGE_OUTPUTS_LIMIT`). A refund that needs more coins is made once the wallet has merged some, or from the
+  payment (`issue_refund_from_payment`).
+
+Any other action is not signed and nothing is sent. It is aborted at the server, so its coins are free again, and the
+call answers `RefundError::CreateAction`. `RefundError::refused_action()` reads it as a `RefusedAction`: `rule`, the rule
+that was not kept (`RefusedRule`; for a charge, its `satoshis`, the `purpose` the server stated and the host's `cap`),
+and `abort_error`, why the action could not be aborted when it could not. A signing that fails aborts the action too.
+From a payment, the text of `UnexpectedTemplate`, `Signing` and `NotSent` says why an abort failed.
+An input whose source transaction the `inputBeef` names by its id alone is `RefusedRule::Input`: the action is aborted
+and nothing was sent, so presenting the refund again is safe.
+
+**The server's answers (0.8.5).** Every refund, recovery and status reads these answers of the storage server once their
+BRC-104 signature verifies, for this request, under the identity key the server gave in the session's handshake:
+`makeAvailable`, `findOrInsertUser`, `createAction`, `processAction`, `abortAction`, `listActions` and `getBeefForTxid`.
+What a reply that does not verify comes to is by its call:
+
+| Call | Answer |
+|---|---|
+| `createAction` | `RefundError::CreateAction` (from a payment, `PaymentRefundError::Refund` holding it): nothing is signed and no abort is sent, since the action it names is not one the client can trust; coins the server holds for it stay held until the server releases them |
+| `processAction` | `ProcessAction`: the refund may have been sent, and the door recovers it |
+| `abortAction` | the abort's failure, told in the refund's error |
+| `listActions` | `PaymentRefundError::ListActions`: the listing says nothing, and the door asks again |
+| `getBeefForTxid` | the transaction is not served: a refund that stands is `RefundStands`, its receipt read later |
+| `makeAvailable`, `findOrInsertUser` | the call that opened the session fails, before any refund is asked |
+
+A reply with an HTTP status outside 200 to 299 is the call's failure, its text the server's words.
+`relinquishOutput`'s answer is not read: the call is best effort. The other calls of `WorkerStorageClient` read a reply
+as they did; its `*_typed` calls answer from the server's verified answer alone.
+
+**A storage server's charge.** WITH NO CAP SET, A CHARGE IS REFUSED: from 0.8.5 a refund from the server's own coins
+through a storage server that adds a charge answers the refusal above until the host sets a cap. A host whose server
+charges issues with `issue_refund_with_options`:
+
+```rust,ignore
+let options = RefundOptions::new()
+    .with_storage_charge_cap(1_000) // the most one refund may carry as the server's charge, in satoshis
+    .with_fee_rate(500)             // satoshis per 1,000 bytes; optional
+    .with_fee_cap(2_000);           // the most one refund pays as fee, in satoshis; optional
+match issue_refund_with_options(key, client, amount, "refund", Some(url), &prefix, &suffix, &options).await {
+    // `spend.fee`, `spend.charge` (its satoshis and stated purpose), `spend.change` and `spend.change_outputs`
+    Ok(issued) => { log(&issued.spend); hand(issued.refund) }
+    Err(e) => match e.refused_action().map(|refused| refused.rule) {
+        Some(RefusedRule::Charge { satoshis, purpose, .. }) => tell_the_operator(satoshis, &purpose),
+        _ => return Err(e),
+    },
+}
+```
+
+One charge is accepted, at most the cap, and only with a purpose stated. A host sets the fee rate above its server's
+own: a change too small to be worth an output may be left to the fee.
+
+**What left the wallet beside the refund.** `issue_refund_with_options`, `issue_refund_with_spend` (`issue_refund`'s
+arguments) and `issue_refund_from_payment_with_spend` (`issue_refund_from_payment`'s) answer a `RefundWithSpend`: the
+`refund` (`RefundInfo`) and its `spend`, the fee, the charge and the change; with the refund they are all of the coins
+spent. `spend.change_outputs` names each change output (`ChangeOutput`): its `vout`, its `satoshis` and its
+`derivation_prefix` and `derivation_suffix`. The output pays the wallet's own BRC-29 key (protocol
+`[2, "3241645161d8"]`, key ID `<derivation_prefix> <derivation_suffix>`, counterparty `self`), so a host that saves the
+four can spend it with its server key. On any receipt, `RefundInfo::beside_refund()` reads the fee and what the outputs
+after the refund hold from the transaction itself (`None` where the receipt does not carry the source of every input).
+
+`issue_refund_from_payment` spends the payment's output alone, at a fixed fee of 23 satoshis, and admits no charge.
 
 **The rule** (`refund::refund_derivation`, used by every refund `refund::issue_refund_from_payment` makes, full or
 partial): prefix = standard base64 (padded) of SHA-256 over the ASCII bytes `bsv-middleware refund v1 prefix ` followed
@@ -424,8 +533,11 @@ keeps both:
 
 BY DERIVATION, a door MAY issue again under a NEW derivation on `recover_refund_by_derivation`'s `Ok(None)` ONLY UNDER
 BOTH CONDITIONS. It is advised not to: it holds the claim, and refunds from the payment (`issue_refund_from_payment`
-with `recover_refund`), where a second issue spends the same output and cannot pay twice. The recovery by derivation
-is for recovering a receipt.
+with `recover_refund`), ALSO ONLY UNDER BOTH CONDITIONS (the storage server lists every `failed` action and any refund
+it may still send, and no earlier issue of this refund can still be running), since a refund under the derivation
+may spend other coins than the payment's output; from the payment, a second issue spends the same output and cannot pay
+twice. A door that does not keep both holds its claim and issues nothing. The recovery by derivation is for recovering a
+receipt.
 
 **How a recovery reads an action.** Each action under the label is TAKEN (`sending`, `unproven`, `completed`, with a
 txid, its output 0 paying the client's key), `failed` WITH A TXID (handed to the server, which may still send it,
@@ -491,9 +603,12 @@ nothing more by itself.
   another key (with its txid when it has one). `Ok(None)` ONLY
   WHEN NO ACTION THE LISTINGS RETURN UNDER THE LABEL WAS EVER HANDED TO THE SERVER (none listed, or `failed` with no
   txid): the door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS of the door's contract, and is
-  advised to hold the claim and refund from the payment (above). A refund the server answered `failed` after it was
-  handed over STANDS FOR GOOD on this path: the door holds its claim, an unpaid refund, never a second payment; the
-  remedy is the refund from the payment, where a second issue spends the same output. `refund::issue_refund` is
+  advised to hold the claim and refund from the payment, under both too (above). A refund the server answered `failed`
+  after it was handed over STANDS on this path for as long as the server lists it so: the recovery answers `RefundStands` each time,
+  and the door holds its claim, an unpaid refund, and issues no other for it, from its coins or from the payment. It
+  ends when the server lists the refund as taken. A refund made from the payment from the start
+  (`issue_refund_from_payment`) has an end of its own: after a `failed` one, `recover_refund` answers `Ok(None)` and a
+  second issue spends the same output. `refund::issue_refund` is
   superseded. From `issue_refund` and `issue_refund_with_derivation`, `RefundError::BeefConstruction` MEANS NOT SENT;
   `RefundError::ProcessAction` (a failed call, or the server's `failed` answer for the refund) MEANS IT MAY HAVE BEEN
   SENT. After it a door on the saved-derivation path calls `recover_refund_by_derivation`: a receipt means the refund
@@ -537,9 +652,9 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
 
 | Answer | From | A door |
 |---|---|---|
-| `RefundError::KeyDerivation`, `CreateAction`, `Signing` | `issue_refund`, `issue_refund_with_derivation` | NOT SENT: answered before `processAction` |
-| `RefundError::BeefConstruction` | `issue_refund`, `issue_refund_with_derivation` | NOT SENT |
-| `RefundError::ProcessAction` | `issue_refund`, `issue_refund_with_derivation` | MAY HAVE BEEN SENT: `recover_refund_by_derivation` with the saved derivation; from `issue_refund`, hold the claim |
+| `RefundError::KeyDerivation`, `CreateAction`, `Signing` | `issue_refund`, `issue_refund_with_derivation`, `issue_refund_with_options` | NOT SENT: answered before `processAction`. `refused_action()` on `CreateAction` tells an action the client did not sign, and why |
+| `RefundError::BeefConstruction` | `issue_refund`, `issue_refund_with_derivation`, `issue_refund_with_options` | NOT SENT |
+| `RefundError::ProcessAction` | `issue_refund`, `issue_refund_with_derivation`, `issue_refund_with_options` | MAY HAVE BEEN SENT: `recover_refund_by_derivation` with the saved derivation; from `issue_refund`, hold the claim |
 | `PaymentRefundError::InvalidOutpoint`, `ZeroAmount`, `AboveLargest`, `Refund(_)` | `issue_refund_from_payment` | NOT SENT: answered before any call, or (`Refund(_)`) before `processAction` |
 | `PaymentRefundError::NotSent`, `NamedInputsShort`, `UnexpectedTemplate` | `issue_refund_from_payment` | NOT SENT |
 | `PaymentRefundError::InputUnavailable` | `issue_refund_from_payment` | NOT SENT by this call; an earlier refund may hold the output: `recover_refund` first |
@@ -549,7 +664,7 @@ match issue_refund_from_payment(key, client, &payment, paid, amount, "refund", "
 | `PaymentRefundError::RefundStands` | `recover_refund`, `recover_refund_by_derivation` | STANDS: issue no other, call again later |
 | `Ok(Some(receipt))` | `recover_refund`, `recover_refund_by_derivation` | TAKEN: hand the receipt |
 | `Ok(None)` | `recover_refund` | UNDER THE DOOR'S CONTRACT (both conditions): none taken and none undecided; perhaps failed ones, however many up to the listing's bound (199 actions of one txid; from 200 at one status, `ListActions`): issue again from the payment (it spends the same output and cannot pay twice), a handful of times at most, far below 200, then hold the claim and issue nothing more by itself; call `recover_refund` again later, and hand over the receipt it then answers when its txid differs. `InputUnavailable` on that issue: "When issuing again ends" (below) |
-| `Ok(None)` | `recover_refund_by_derivation`, called with the client key the issue used | no refund under the derivation was ever handed to the server. A door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS OF THE DOOR'S CONTRACT; it is advised to hold the claim and refund from the payment (`issue_refund_from_payment` with `recover_refund`), where a second issue cannot pay twice |
+| `Ok(None)` | `recover_refund_by_derivation`, called with the client key the issue used | no refund under the derivation was ever handed to the server. A door MAY issue again under a NEW derivation ONLY UNDER BOTH CONDITIONS OF THE DOOR'S CONTRACT; it is advised to hold the claim and refund from the payment (`issue_refund_from_payment` with `recover_refund`), under both conditions too, where a second issue cannot pay twice |
 | any variant a later version adds (the enum is `non_exhaustive`) | any | a wildcard arm: MAY HAVE BEEN SENT; issue no other |
 
 **When issuing again ends.** From a payment, a door that issues again on `recover_refund`'s `Ok(None)` may be answered
@@ -582,10 +697,10 @@ All error codes, HTTP statuses, and header names match the Express versions:
 
 | Concern | Express | Rust |
 |---|---|---|
-| Auth error codes | `UNAUTHORIZED`, `ERR_INVALID_AUTH`, `ERR_SESSION_NOT_FOUND` | identical |
+| Auth error codes | `UNAUTHORIZED`, `ERR_INVALID_AUTH`, `ERR_SESSION_NOT_FOUND`, `ERR_AUTH_MALFORMED` | identical |
 | Payment error codes | `ERR_PAYMENT_REQUIRED`, `ERR_MALFORMED_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_PAYMENT_FAILED` | identical |
 | Headers | `x-bsv-auth-*`, `x-bsv-payment-*` | identical |
-| HTTP statuses | 400 / 401 / 402 / 500 | claim-store faults: 503 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, `Retry-After: 5`, quote and prefix kept; plus, at the verifying doors (`verify_brc29_payment*`; never at the stock door, whose output check asks no header service), 503 `ERR_HEADER_SERVICE_UNAVAILABLE` when the header service cannot answer (the quote kept); a payment that cannot be verified for the payer's reason (invalid BEEF, a refused spend, no proof) is 400 `ERR_INVALID_PAYMENT` with the quote kept (0.5.0); every authentication refusal is a 401 `AuthResult::Response` (0.4.1), never an `Err` |
+| HTTP statuses | 400 / 401 / 402 / 500 | claim-store faults: 503 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, `Retry-After: 5`, quote and prefix kept; plus, at the verifying doors (`verify_brc29_payment*`; never at the stock door, whose output check asks no header service), 503 `ERR_HEADER_SERVICE_UNAVAILABLE` when the header service cannot answer (the quote kept); a payment that cannot be verified for the payer's reason (invalid BEEF, a refused spend, no proof) is 400 `ERR_INVALID_PAYMENT` with the quote kept (0.5.0); every authentication refusal is an `AuthResult::Response` (0.4.1), never an `Err`: 401, or 400 `ERR_AUTH_MALFORMED` for a nonce or a handshake past its shape |
 
 Known divergences (architectural, not bugs):
 - **Response signing is explicit.** Callers invoke `sign_json_response` rather than relying on `res.json` interception.
@@ -595,8 +710,8 @@ Known divergences (architectural, not bugs):
 - **No SPV on the middleware's own path.** `process_payment_with_storage` checks output 0's script and amount and nothing else about the transaction: no merkle proof is checked against a block header there. Whether the payment is real and confirmable is left to the wallet storage server's `internalizeAction`, which this crate does not verify. Run `verify_brc29_payment` (through a header service) before it when a proof must be checked.
 
 Where this crate answers more strictly than the reference:
-- **Auth replay protection.** The TS stack (`@bsv/sdk` `Peer.processGeneralMessage`) never records consumed per-request nonces, so a byte-identical signed request replays successfully there for the whole session TTL. This crate consumes each `(session nonce, x-bsv-auth-nonce)` pair and rejects duplicates with `401 ERR_REPLAYED_REQUEST`. See `middleware::auth` docs for the exact residual window under eventually-consistent KV.
-- **Every authentication refusal is a 401 answer (0.4.1).** The reference answers `401 UNAUTHORIZED` only when no auth headers are present; a general message its SDK refuses (another identity's key over the session, a bad signature, a session that never completed its handshake) is swallowed by the `Peer` and never answered. Here each of those is `401 ERR_INVALID_AUTH` (`ERR_SESSION_NOT_FOUND` for an unknown session), from `process_auth*` as an `AuthResult::Response` with CORS, so `AuthFetch`-class clients re-handshake; an `Err` from `process_auth*` is a fault (storage, the server's key, the transport), the host's 500.
+- **Auth replay protection.** This crate uses each `(session nonce, x-bsv-auth-nonce)` pair once and answers a second use `401 ERR_REPLAYED_REQUEST`; the reference claims it in its session manager after the signature too (`Peer.ts:1424-1435` at ts-stack 57c5f130) and sends no answer. What each store holds of it is under [Session storage backends](#session-storage-backends).
+- **Every authentication refusal is an answer (0.4.1), a 401 but for the [malformed request](#a-malformed-authentication-request-400-before-any-storage-call)'s 400.** The reference answers `401 UNAUTHORIZED` only when no auth headers are present; a general message its SDK refuses (another identity's key over the session, a bad signature, a session that never completed its handshake) is swallowed by the `Peer` and never answered. Here each of those is `401 ERR_INVALID_AUTH` (`ERR_SESSION_NOT_FOUND` for an unknown session), from `process_auth*` as an `AuthResult::Response` with CORS, so `AuthFetch`-class clients re-handshake; an `Err` from `process_auth*` is a fault (storage, the server's key, the transport), the host's 500.
 - **`accepted` gate.** As the reference's door (`payment-express-middleware/src/index.ts:166-175`, `:306-308`): a wallet result that is not newly accepted (`accepted` not `true`, or `isMerge` present and not `false`) is 409 `ERR_PAYMENT_REPLAYED`, never a new challenge, and never reaches the handler; its body also names the payment's `txid`, `derivationPrefix`, `derivationSuffix` and the payer's `senderIdentityKey`, and the door logs one line with the same four, for a payer or a host to settle it by hand. One answer is served instead: `accepted: true, isMerge: true` on a payment presented again after an attempt with it ended in a wallet error at a door of the same claim store (whichever door of that store released it: the claim does not read the door), where the claim store answers `PrefixClaim::Retaken` (`D1PrefixStore` does, `KvPrefixStore` does not) and every door that shares the wallet identity uses that store; the payment is then served once across every door of that store (`docs/REFERENCE-DIFFERENCES.md`). A wallet call that ends in an error is 400 `ERR_PAYMENT_FAILED` with the door's own sentence; the wallet's text is logged alone.
 - **The paying output's script.** `payment-express-middleware` 2.1.9 reads output 0's satoshis and refuses below the price with `400 ERR_INVALID_PAYMENT`, and leaves the script to its wallet's signer. Here the storage server is not a signer, so output 0 must also pay this server's BRC-29 derived key; a short or misdirected payment gets the reference's `400 ERR_INVALID_PAYMENT` with the quote kept (no fresh challenge, the prefix not consumed), before the storage is called (0.3.8 answered 402 with a fresh challenge; 400 since 0.4.0).
 - **M14 payment derivation prefixes.** Each prefix binds its first subject txid forever before any wallet call. Another txid is refused with 400 `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund. The same txid is refused while held or served, with the reference's 409 `ERR_PAYMENT_REPLAYED` ("This payment was already used."); an internalize error releases only its own attempt for an identical retry. Wallet rejection keeps the binding held. `process_payment` was removed in 0.7.0.
@@ -674,7 +789,8 @@ The check runs, in order:
 6. **The scripts**: every unproven transaction's inputs spend the outputs they name (each unlocking script is executed
    against the parent output the BEEF carries, under the node's word of the spend's era; no transaction creates
    value). A refused spend is `SpendRefused { txid, input, .. }`; a script past this host's memory or work bound is
-   not judged (422); a coin's era not settled, or a parent the payment gives by its id alone, is `NotJudged` (422).
+   not judged (422); a coin's era not settled, or a parent the payment gives by its id alone, is `NotJudged` (422). So
+   are the two answers a transaction's own proof cures ([below](#what-a-host-answers)).
 
 > **Warning: a header service URL is required.** The crate ships no header service and never skips SPV silently.
 > Pass the base URL of your own ChainTracks-compatible service as `header_url` (for example a ChainTracks deployment
@@ -711,6 +827,15 @@ fetch, an answer that cannot be read; at the single read, a height it does not h
 then is unanswered, and the payment is not judged: `Unverifiable` with `HeaderLookupFailed { height, .. }` for the lowest
 such height, 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept, the same payment sent again later. A root already
 answered with another root than the proof's is `RootMismatch`.
+
+Each call, by URL or by service binding, is bounded in time and in bytes, and past either it is a call the header service
+did not answer:
+
+| Bound | Figure | Constant |
+|---|---|---|
+| from the request to the last byte of the answer | 10 seconds | `HEADER_SERVICE_TIMEOUT` |
+| the answer of a route for one header (its largest is 362 bytes) | 16 KiB | `HEADER_ANSWER_BYTES_LIMIT` |
+| the answer of the route for many heights (1,000 heights are 191,030 bytes at most) | 256 KiB | `HEADERS_ANSWER_BYTES_LIMIT` |
 
 A host with a `HeaderService` of its own changes nothing: `merkle_root` is read once a height, up to its first `Err`. One
 that can answer many heights in one call implements `HeaderService::merkle_roots`.
@@ -780,7 +905,7 @@ is the one predicate the table needs.
 |---|---|---|---|
 | `NoHeaderService` | 500 | `ERR_SERVER_MISCONFIGURED` | fix the deployment |
 | `KeyDerivation` (the server's key) | 500 | the host's own | fix the deployment |
-| `Unverifiable { reason }`, `is_server_side()` (`HeaderLookupFailed`, `MiningContextUnavailable`) | 503 | `ERR_HEADER_SERVICE_UNAVAILABLE` | kept: retry the SAME payment once the service answers |
+| `Unverifiable { reason }`, `is_server_side()` (`HeaderLookupFailed`, `MiningContextUnavailable`) | 503, `Retry-After`: `retry_after_seconds()`, or the host's own wait | `ERR_HEADER_SERVICE_UNAVAILABLE` | kept: retry the SAME payment once the service answers |
 | `Unverifiable { reason }`, `is_size_decline()` (`SizeNotJudged`: longer than this host reads of a payment, not judged) | 413 | `ERR_PAYMENT_SIZE`, body `size_decline_body()` | kept: present the same payment again after the next block |
 | `Unverifiable { reason }`, `is_memory_decline()` (`MemoryNotJudged`: this host declined memory for a script, not judged) | 422 | `ERR_PAYMENT_MEMORY`, body `memory_decline_body()` | kept: present it again once that transaction has its proof |
 | `Unverifiable { reason }`, `is_work_decline()` (`WorkNotJudged`: this host declined work for a script, not judged) | 422 | `ERR_PAYMENT_WORK` | kept: present it again once that transaction has its proof |
@@ -789,6 +914,23 @@ is the one predicate the table needs.
 | `Unverifiable { reason }`, the payer's bytes (`NotAtomic`, `InvalidBeef`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`) | 400 | `ERR_PAYMENT_INVALID` | kept: present the same payment again once it is whole, in the form the reason names |
 | `Underpaid`, `WrongScript`, `RootMismatch` | 400 | `ERR_PAYMENT_INVALID` | kept |
 | `Ok(satoshis)` | serve | | |
+
+Two of the `NotJudged` answers name a transaction and no input, and are cured by that transaction's own proof. A refusal
+is of a transaction not yet mined, and these may be mined already:
+
+| the transaction | the answer |
+|---|---|
+| refused, and the payment's own proofs show it mined: a proof carries it, or carries one that rests on it | not judged, `data.cause` `other` |
+| pays a script hash, and its height can lie before Genesis (block 620,538): nothing it rests on is proven at Genesis or later | not judged, `data.cause` `beforeGenesis` |
+| pays a script hash, and rests on a transaction proven at Genesis or later | refused, `ERR_SPEND_REFUSED` |
+| either of the first two, given with its own proof | judged by that proof: its scripts are not run |
+
+The payer sends the same payment again with that transaction's own proof, and makes no new payment.
+
+`PaymentVerifyError::retry_after_seconds()` is the wait the header service asked: the `Retry-After` of the call it
+refused, in whole seconds; `None` where it asked none, or named a date. This crate's own 503 carries it as
+`Retry-After`, and 5 where it is `None`. A host's own `HeaderService` hands its wait on with
+`ServiceError::with_retry_after_seconds`.
 
 "The node's word" and "the node" in this file's tables stand for what bsv-rs's verifier answers under the node's
 standard rules; no node is asked.
@@ -892,8 +1034,8 @@ bsv-middleware-cloudflare = { version = "0.8.0", features = ["d1-claims"] }
 
 ## Session storage backends
 
-- **KV (default)** - `process_auth(req, &env, &options)`: sessions and the per-request nonce replay guard in the `AUTH_SESSIONS` KV namespace (a read, and a read + write, per authenticated request).
-- **Durable Objects (0.3.3, opt-in)** - `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`: one `AuthSessionStore` object per session nonce holds the session record and the consumed nonces, so a request costs two same-colo object round trips and no KV write; KV stays the cold path (the identity → session index written at the handshake, a KV-minted session migrated on first sight, the BRC-29 payment nonce scope). Bind the class and add a migration:
+- **KV (default)** - `process_auth(req, &env, &options)`: sessions and the per-request nonce replay guard in the `AUTH_SESSIONS` KV namespace (a read, and a read + write, per authenticated request). The KV store takes one of uses of one nonce that arrive apart: it holds a nonce by the record its first use writes, which every location reads within about 60 seconds and which lasts `session_ttl_seconds`. A route that must serve a request once takes the Durable Object store, or holds its own key for the action.
+- **Durable Objects (0.3.3, opt-in)** - `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`: one `AuthSessionStore` object per session nonce holds the session record and the consumed nonces, so a request costs one same-colo object round trip, once its signature verifies, and no KV write. In that one call the object finds the session, holds it to the request's identity and uses the nonce, with nothing between: the Durable Object store takes exactly one of any uses of one nonce, however they arrive, over the 1,024 nonces a session's object remembers. The object's cell is bounded at 120 KiB; KV stays the cold path (the identity → session index written at the handshake, a KV-minted session taken into its object on first sight, for the rest of its own life). Payment prefixes have their own store. Bind the class and add a migration:
 
 ```toml
 [[durable_objects.bindings]]

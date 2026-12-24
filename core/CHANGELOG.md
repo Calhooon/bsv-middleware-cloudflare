@@ -3,7 +3,22 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## 0.5.3 (adapter 0.8.4) (unreleased)
+## 0.5.4 (adapter 0.8.5) - 2026-12-24
+
+The wait a header service asks reaches the payment check's answer, and two of its answers are cured by a transaction's
+own proof. No public signature moves.
+
+- `ServiceError::with_retry_after_seconds` and `ServiceError::retry_after_seconds`, additive: the wait a header service
+  asked before the next call, in seconds, carried as the last words of the reason (` (retry after 30 s)`).
+- `UnverifiableReason::retry_after_seconds`, additive: that wait, for a `HeaderLookupFailed` whose service asked one.
+- `BodyRefusal::to_json()` carries `"status": "error"` beside its other members.
+- A refused transaction that the payment's own proofs show is mined, itself or by one that rests on it, is `NotJudged`
+  (`other`), naming it and no input: present the same payment again with that transaction's own proof.
+- A transaction that pays a script hash is `SpendRefused` where every height it can have is at or past Genesis, and
+  `NotJudged` (`beforeGenesis`), with the same remedy, where its height can lie before Genesis.
+- The conformance kit's payments (`conformance::payment`) gain the group `own proof`: both answers and their neighbours.
+
+## 0.5.3 (adapter 0.8.4) - 2026-12-24
 
 The payment check asks the header service one question for a payment's heights. No public signature moves.
 
@@ -16,7 +31,7 @@ The payment check asks the header service one question for a payment's heights. 
   root not answered by then is unanswered (`HeaderLookupFailed`, the lowest such height). `Ok(None)` for a height is an
   answer, and the other heights are still judged; the first mismatch decides.
 
-## 0.5.2 (adapter 0.8.3) (unreleased)
+## 0.5.2 (adapter 0.8.3) - 2026-12-24
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era, and settles an
 unproven coin's era by the stack's interval rule. No public signature moves.

@@ -27,7 +27,8 @@ declares and its own dependency closure alone (`toBinaryAtomic`, `index.ts:114-1
 Beside the reference's members, some bodies carry the door's own: the 409 of a wallet result that is not newly accepted
 names the payment's `txid`, `derivationPrefix` and `derivationSuffix` and the payer's `senderIdentityKey`, what a payer
 or a host needs to settle that payment by hand, and the door logs one line with the same four. Every
-503 this door gives is meant to be retried and carries `retryable: true` and `Retry-After: 5` (the reference's 503 body
+503 this door gives is meant to be retried and carries `retryable: true` and `Retry-After` (5 seconds, or the wait a
+header service asked with its refusal; the reference's 503 body
 carries neither), signed where the door signs its answers: a fault of the store that records payments (retry the same
 payment), a challenge that cannot be made (send the request again). The 503 of a root the header service could not check
 and the 500 of a missing header service are the verifying doors' answers (below): the stock door's output check asks no
@@ -74,7 +75,9 @@ Cited against the reference's `packages/middleware/auth-express-middleware/src/i
 
 | situation | the reference | this door | why this door answers so |
 |---|---|---|---|
-| A general request whose `x-bsv-auth-identity-key` header is not a compressed public key | 400 `ERR_AUTH_MALFORMED`, "The authentication request is malformed." (`index.ts:370-371`, `:928-937`) | 401 `ERR_INVALID_AUTH`, before any session is asked | This door answers every malformed auth message with its one auth refusal class. |
+| A general request whose `x-bsv-auth-identity-key` header is not a compressed public key | 400 `ERR_AUTH_MALFORMED`, "The authentication request is malformed." (`index.ts:370-371`, `:928-937`) | 401 `ERR_INVALID_AUTH`, before any session is asked | Kept from the 0.7 line; a host matches on it. |
+| A nonce header, or a handshake's nonce, that is not base64 of at most 64 bytes | 400 `ERR_AUTH_MALFORMED`, "The authentication request is malformed.", for a request it cannot read (`index.ts:926-937`) | 400 `ERR_AUTH_MALFORMED`, before any storage call, its description naming the header or member | The code and the status are the reference's; the figure is this door's, above the 48 bytes the reference's clients write. |
+| A handshake's body over 1 MiB | Read up to its bound on any request, 8 MiB by default (`index.ts:52`) | 400 `ERR_AUTH_MALFORMED` | A Worker's isolate is memory-limited, and a handshake's body is read for a caller not yet known. |
 | A general request whose signature is missing or does not verify over a live session of the identity it names | 401 `ERR_AUTH_FAILED`, "Authentication failed.", unsigned (`index.ts:447-455`, `:1437-1448`) | 401 `ERR_INVALID_AUTH`, unsigned, its description "Invalid message signature" ("Message not signed" when the message carries no signature) | Kept from the 0.7 line; a host matches on it. |
 
 ## Forms this door also reads

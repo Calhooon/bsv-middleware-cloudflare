@@ -26,7 +26,14 @@
 //!    wrangler secret put SERVER_PRIVATE_KEY
 //!    ```
 //!
-//! 4. Deploy: `npm run deploy`
+//! 4. Choose the wallet storage server that keeps the takings, and set its URL
+//!    in wrangler.toml:
+//!    ```toml
+//!    [vars]
+//!    STORAGE_URL = "https://<your wallet storage server>"
+//!    ```
+//!
+//! 5. Deploy: `npm run deploy`
 
 use bsv_middleware_cloudflare::{
     add_cors_headers, init_panic_hook,
@@ -123,8 +130,12 @@ async fn handle_paid(
     session: &AuthSession,
     server_key: &str,
 ) -> Result<Response> {
-    let payment_options =
-        PaymentMiddlewareOptions::new(server_key.to_string(), |_req: &Request| 100u64);
+    // The wallet storage server is the host's own choice.
+    let payment_options = PaymentMiddlewareOptions::with_storage_url(
+        server_key.to_string(),
+        |_req: &Request| 100u64,
+        env.var("STORAGE_URL")?.to_string(),
+    );
 
     // KV retains the G3 race/propagation window. Production hosts that need
     // exact M14 enforcement should enable d1-claims and pass D1PrefixStore.

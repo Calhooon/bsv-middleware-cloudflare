@@ -67,6 +67,34 @@ impl ServiceError {
     pub fn reason(&self) -> &str {
         &self.0
     }
+
+    /// This error with the wait the service asked before the next call (its
+    /// `Retry-After`), in seconds. The reason carries it, as its last words
+    /// (` (retry after 30 s)`), so it reaches the payment check's answer:
+    /// [`UnverifiableReason::retry_after_seconds`](crate::UnverifiableReason::retry_after_seconds).
+    #[must_use]
+    pub fn with_retry_after_seconds(self, seconds: u64) -> Self {
+        Self(format!("{}{WAIT_MARK}{seconds}{WAIT_END}", self.0))
+    }
+
+    /// The wait the service asked, in seconds, when the reason carries one.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        asked_wait(&self.0)
+    }
+}
+
+/// What the wait a service asked stands between, at a reason's end.
+const WAIT_MARK: &str = " (retry after ";
+const WAIT_END: &str = " s)";
+
+/// The wait a reason ends with, in seconds, as
+/// [`ServiceError::with_retry_after_seconds`] writes it.
+pub(crate) fn asked_wait(reason: &str) -> Option<u64> {
+    let (_, seconds) = reason.strip_suffix(WAIT_END)?.rsplit_once(WAIT_MARK)?;
+    if !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seconds.parse().ok()
 }
 
 impl fmt::Display for ServiceError {
@@ -232,6 +260,28 @@ mod tests {
         assert_eq!(e.to_string(), e.reason());
         let boxed: Box<dyn std::error::Error> = Box::new(e);
         assert!(boxed.to_string().contains("503"));
+    }
+
+    #[test]
+    fn service_error_carries_the_wait_the_service_asked() {
+        let plain = ServiceError::new("header service HTTP 429 at height 7");
+        assert_eq!(plain.retry_after_seconds(), None);
+        let e = plain.with_retry_after_seconds(30);
+        assert_eq!(e.retry_after_seconds(), Some(30));
+        assert_eq!(
+            e.reason(),
+            "header service HTTP 429 at height 7 (retry after 30 s)"
+        );
+        for no_wait in [
+            "",
+            " (retry after  s)",
+            " (retry after +3 s)",
+            " (retry after 99999999999999999999999 s)",
+            "HTTP 429 (retry after 3 s) at height 7",
+        ] {
+            let e = ServiceError::new(no_wait);
+            assert_eq!(e.retry_after_seconds(), None, "{no_wait}");
+        }
     }
 
     #[tokio::test]

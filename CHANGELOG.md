@@ -3,7 +3,103 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Core 0.5.3 and adapter 0.8.4 (unreleased)
+## Core 0.5.4 and adapter 0.8.5 - 2026-12-24
+
+What the client signs of a refund a storage server builds and which of its answers it reads, what the auth door and the
+session store read of a request, how long a header service is waited on, and two answers of the payment check. No
+public signature moves: a host takes this release by its locks alone.
+
+- A refund from the server's own coins (`issue_refund`, `issue_refund_with_derivation`) is signed when every output of
+  the action the storage server built is the refund asked, at its script and amount and there once, or change to a script
+  the client derives itself under the wallet's own key.
+- CHANGE OF BEHAVIOUR: with no cap set, a storage server's charge is refused. A host whose storage server adds a charge
+  to a refund gets `RefundError::CreateAction`, naming the charge and the purpose the server stated, until it issues with
+  `issue_refund_with_options` and a cap. One charge is accepted, within the cap, with its purpose stated.
+- Every input's amount and script are read from its source transaction in the action's `inputBeef`, whose hash is the
+  outpoint's txid.
+- The fee, inputs less outputs, is held within the refund's size at 500 satoshis per 1,000 bytes
+  (`REFUND_FEE_BOUND_SATS_PER_KB`), rounded up, or at the rate the host sets, and within 2,000 satoshis whatever that
+  size (`REFUND_FEE_CAP_SATS`), or the cap the host sets (`RefundOptions::with_fee_cap`).
+- A refund from the server's own coins spends at most 100 coins (`REFUND_INPUTS_LIMIT`) and carries at most 16 change
+  outputs (`REFUND_CHANGE_OUTPUTS_LIMIT`). Past either, as past the fee's bound, the action is refused by its rule's name
+  (`RefusedRule::Inputs`, `RefusedRule::ChangeOutputs`, `RefusedRule::Fee`) and aborted.
+- An action the client does not sign is aborted at the storage server, and so is one whose signing fails: its coins are
+  free again. An abort that fails is told in the error.
+- `issue_refund_with_options`, additive: `issue_refund_with_derivation` under `RefundOptions`
+  (`with_storage_charge_cap`, `with_fee_rate`, `with_fee_cap`). It answers a `RefundWithSpend`: the refund, and in `RefundSpend` the fee,
+  the charge (`StorageCharge`: its satoshis and stated purpose) and the change that came back.
+- `RefundError::refused_action()`, additive: the action the client did not sign as a `RefusedAction`, its `rule`
+  (`RefusedRule`) and `abort_error`.
+- `RefundInfo::beside_refund()`, additive: the fee and what the outputs after the refund hold (`BesideRefund`), read from
+  the receipt's transaction.
+- `RefundSpend::change_outputs`: each change output of a refund as a `ChangeOutput`, its `vout`, its satoshis and the
+  derivation prefix and suffix whose key spends it. `issue_refund_with_spend` and `issue_refund_from_payment_with_spend`,
+  additive, are `issue_refund` and `issue_refund_from_payment` answering a `RefundWithSpend`.
+- An input whose source transaction the `inputBeef` names by its id alone is refused by name (`RefusedRule::Input`) and
+  the action aborted: nothing was sent, and presenting the refund again is safe.
+- Every refund, `recover_refund`, `recover_refund_by_derivation` and `refund_status` read the storage server's answers to
+  `makeAvailable`, `findOrInsertUser`, `createAction`, `processAction`, `abortAction`, `listActions` and `getBeefForTxid`
+  once their signature verifies, for the request, under the identity key the server gave in the session's handshake. A
+  reply that does not verify is the call's failure: `RefundError::CreateAction` for `createAction`, nothing signed and no
+  abort sent, and the error says so; `ProcessAction` for `processAction`, and the door recovers the refund;
+  `PaymentRefundError::ListActions` for `listActions`. A storage server whose answers are not signed refunds nothing
+  through this release. `relinquishOutput` is best effort and its answer is not read.
+- The answer to each of those seven calls is one with HTTP status 200 whose body is a JSON-RPC 2.0 response to that call:
+  its `id`, and a `result` or an `error` object, one of the two. Any other reply is the call's failure.
+- `issue_refund_from_payment` tells an abort that fails in the text of `UnexpectedTemplate`, `Signing` and `NotSent`.
+- Every error a door answers with a code has one body: `"status": "error"`, `code` and its text. (A certificate response
+  that brings no certificates keeps the reference's own 400, `{"status":"No certificates provided"}`.) The bodies of `ERR_PAYMENT_MEMORY`,
+  `ERR_PAYMENT_SIZE`, `ERR_AUTH_BODY_TOO_LARGE`, `ERR_AUTH_BODIES_FULL` and `ERR_AUTH_BODY_TIMEOUT` gain the `status`
+  member; their other members do not move.
+- `PaymentVerifyError::retry_after_seconds()`, additive: the wait a header service asked with its refusal (its
+  `Retry-After`, in whole seconds). The door's 503 `ERR_HEADER_SERVICE_UNAVAILABLE` carries it as `Retry-After`, and 5
+  where none was asked.
+- The `description` of that 503's body names the wait where the header service asked one, after the service's reason:
+  ` (retry after 30 s)`. A host reads the wait from `Retry-After` or `retry_after_seconds()`, not from the text.
+- The README states how long a refund the server answered `failed` stands, and what ends it: from the server's own coins,
+  the server listing it as taken; from the payment, a second issue, which spends the same output. It names the two
+  conditions a door keeps to refund from the payment after `recover_refund_by_derivation` answers `None`.
+- The rules of `issue_refund_from_payment` (the output it spends, its fee, the template it signs) are unchanged.
+- The auth door answers 400 `ERR_AUTH_MALFORMED`, before any storage call, to a request whose `x-bsv-auth-nonce`,
+  `x-bsv-auth-your-nonce` or handshake `initialNonce` is not base64 of at most 64 bytes (`NONCE_BYTES_LIMIT`), and to a
+  handshake whose body is over 1 MiB (`HANDSHAKE_BODY_BYTES_LIMIT`). Both hold for every message of
+  `/.well-known/auth`: the `nonce` and `yourNonce` of a certificate request or response, and a certificate response's
+  body, whose certificates are to fit in 1 MiB. The reference's client sends nonces of 48 bytes and less.
+- A request's signature is judged first, under the identity and the session the request names, and the session store is
+  asked only for one that verifies. A request whose signature does not verify is 401 `ERR_INVALID_AUTH` whatever session
+  it names, costs no storage call and leaves the session as it was; `ERR_SESSION_NOT_FOUND` is the answer to a request
+  whose signature verifies.
+- A general request with no `x-bsv-auth-nonce` is 401 `ERR_INVALID_AUTH` whatever session it names, live or not, before
+  any storage call.
+- The store is asked one thing a request: is the session live, is it that identity's, and is this its nonce's first use.
+  `SessionStorage::use_request_nonce`, additive, is a provided method that answers a `RequestUse`; a host's own store
+  compiles unchanged and is asked by `get_session`, then by `get_session_and_consume` where it has it, else by
+  `try_consume_nonce`.
+- Which store to choose: the Durable Object store takes exactly one of any uses of one nonce, however they arrive; the KV
+  store takes one of uses that arrive apart. The Durable Object store (`process_auth_do`) holds it by one object call a
+  request, answered in one atomic step, over the 1,024 nonces a session's object remembers, and a session past half its
+  life slides in the same call. The KV store holds it by the record a nonce's first use writes, which every location
+  reads within about 60 seconds and which lasts `session_ttl_seconds`.
+- In the Durable Object store a session that has ended stays ended: `update_session` of one is an `Err`,
+  `AuthCloudflareError::SessionNotFound`, and a session opened in KV is taken into its object once, for the rest of its
+  own life. An object that cannot read its cell, or take such a session, is a storage fault (`Err`, the host's 500). An
+  object is let go one minute after its session ends.
+- A session's cell in the Durable Object store holds at most 120 KiB (`storage::do_session::CELL_BYTES_LIMIT`). A request
+  whose nonce would pass it is 400 `ERR_AUTH_MALFORMED`, and the session goes on serving. `SessionCell::consume` answers
+  `false` for such a nonce, `DoSessionStorage::try_consume_nonce` an `Err`, and nothing is recorded.
+- `DoSessionStorage::get_session_and_consume` answers `Ok(None)` for a nonce past that bound, nothing recorded: a host
+  that calls or wraps the store reads it as no use of the nonce.
+- A call to the header service, by URL or by service binding, ends within 10 seconds (`HEADER_SERVICE_TIMEOUT`), and its
+  answer is read up to 16 KiB for one header (`HEADER_ANSWER_BYTES_LIMIT`) and 256 KiB for many
+  (`HEADERS_ANSWER_BYTES_LIMIT`). Past either, the root is unanswered: 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the payment
+  not judged, the quote kept. An answer whose body is not UTF-8 is one that cannot be read, answered the same.
+- The payment check answers not judged, 422 `ERR_NOT_JUDGED`, naming the transaction, to a refused transaction that the
+  payment's own proofs show is mined (cause `other`), and to one that pays a script hash and whose height can lie before
+  Genesis (cause `beforeGenesis`): present the same payment again with that transaction's own proof (core 0.5.4).
+- The payment example (`examples/basic_server.rs`) reads the wallet storage server's URL from the host's `STORAGE_URL`:
+  the server is the host's own choice.
+
+## Core 0.5.3 and adapter 0.8.4 - 2026-12-24
 
 The payment check asks the header service one question for a payment's heights. No public signature moves: a host takes
 this release by its locks alone.
@@ -20,7 +116,7 @@ this release by its locks alone.
 - `HeaderService::merkle_roots`, additive (core 0.5.3): a provided method. A host's own header service compiles
   unchanged and is read by `merkle_root`, each height once, up to its first `Err`.
 
-## Core 0.5.2 and adapter 0.8.3 (unreleased)
+## Core 0.5.2 and adapter 0.8.3 - 2026-12-24
 
 The exported payment check judges a payment's scripts under the node's word of the spend's era and settles an
 unproven coin's era (core 0.5.2, its changelog). No public signature moves. The adapter's own paying route,

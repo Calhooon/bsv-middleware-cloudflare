@@ -47,6 +47,7 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
         log::warn!("payment.not_judged code=ERR_PAYMENT_MEMORY resource={resource} txid={txid} input={at} payer={sender_identity_key}");
         // 422, before any catch-all arm; the description is the sentence above.
         let body = serde_json::json!({
+            "status": "error",
             "code": "ERR_PAYMENT_MEMORY",
             "description": reason.to_string(),
             "resource": resource,
@@ -94,6 +95,7 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
         let at = size.map_or_else(|| "none".to_string(), |s| s.to_string());
         log::warn!("payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size={at} budget={budget} payer={sender_identity_key}");
         let mut body = serde_json::json!({
+            "status": "error",
             "code": "ERR_PAYMENT_SIZE",
             "description": reason.to_string(),
             "budget": budget,
@@ -139,8 +141,8 @@ host times the read against `body_deadline` and answers a body that has not ende
 `BodyRefusal::TimedOut { held, waited_ms, deadline_ms }`.
 
 `BodyRefusal::status()` is 413 (`ERR_AUTH_BODY_TOO_LARGE`), 503 (`ERR_AUTH_BODIES_FULL`, with
-`retry_after_seconds()`, 2) or 408 (`ERR_AUTH_BODY_TIMEOUT`); `to_json()` is the answer's body (`code`,
-`description`, and for a 413 `budget` and `size` where a length was declared); `log_line()` is the one
+`retry_after_seconds()`, 2) or 408 (`ERR_AUTH_BODY_TIMEOUT`); `to_json()` is the answer's body (`status`,
+`code`, `description`, and for a 413 `budget` and `size` where a length was declared); `log_line()` is the one
 `auth.body_refused` line. The descriptions:
 
 - "This request's body is {size} bytes, and this host reads at most {budget} bytes of a request: a bound of this host."
@@ -256,7 +258,11 @@ header is asked. The check never rewrites a payer's bytes. The same holds at `ve
 4. the tip, only where it can move the spend's era or where a lock time or a coinbase's depth needs it;
 5. the scripts, under the node's standard word: a spend judged and refused is `SpendRefused { txid, input, .. }`; one
    not judged (this host's memory or work bound, a coin's era not settled, a parent the payment gives by its id
-   alone) is `MemoryNotJudged`, `WorkNotJudged` or `NotJudged`, never a refusal; all taken is `Verified`.
+   alone) is `MemoryNotJudged`, `WorkNotJudged` or `NotJudged`, never a refusal; all taken is `Verified`. A refused
+   transaction that the payment's own proofs show is mined, itself or by one that rests on it, is `NotJudged` (`other`);
+   one that pays a script hash is refused where every height it can have is at or past Genesis, else `NotJudged`
+   (`beforeGenesis`). Both name the transaction and no input: present the same payment again with that transaction's own
+   proof.
 
 `verify_brc29_payment_verified` answers the same with the subject's txid (`VerifiedPayment { satoshis, txid }`).
 

@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-middleware-cloudflare"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "base64",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-middleware-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "async-trait",
  "bsv-rs",
