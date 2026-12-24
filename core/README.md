@@ -258,7 +258,11 @@ header is asked. The check never rewrites a payer's bytes. The same holds at `ve
 4. the tip, only where it can move the spend's era or where a lock time or a coinbase's depth needs it;
 5. the scripts, under the node's standard word: a spend judged and refused is `SpendRefused { txid, input, .. }`; one
    not judged (this host's memory or work bound, a coin's era not settled, a parent the payment gives by its id
-   alone) is `MemoryNotJudged`, `WorkNotJudged` or `NotJudged`, never a refusal; all taken is `Verified`.
+   alone) is `MemoryNotJudged`, `WorkNotJudged` or `NotJudged`, never a refusal; all taken is `Verified`. A refused
+   transaction that the payment's own proofs show is mined, itself or by one that rests on it, is `NotJudged` (`other`);
+   one that pays a script hash is refused where every height it can have is at or past Genesis, else `NotJudged`
+   (`beforeGenesis`). Both name the transaction and no input: present the same payment again with that transaction's own
+   proof.
 
 `verify_brc29_payment_verified` answers the same with the subject's txid (`VerifiedPayment { satoshis, txid }`).
 

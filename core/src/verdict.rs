@@ -306,7 +306,11 @@ pub enum UnverifiableReason {
     /// interval the coin's era can lie in, reaches before Genesis),
     /// `coinEraUnsettled` (the coin's creator is not proven, and its
     /// readings across the eras its height can lie in differ), `memoryBudget`,
-    /// `workBudget`, `needsTip` or `other`. No verdict on the payment: a host
+    /// `workBudget`, `needsTip` or `other`. Two answers name a transaction
+    /// and no input, and the cure of both is that transaction's own proof: a
+    /// refused transaction the payment's own proofs show is mined (`other`),
+    /// and one that pays a script hash and whose height can lie before
+    /// Genesis (`beforeGenesis`). No verdict on the payment: a host
     /// does not refuse its buyer on it; it asks the wallet's door (the
     /// storage server's `internalizeAction`, which judges the payment
     /// whole). Never served, never server-side;
@@ -318,7 +322,7 @@ pub enum UnverifiableReason {
         offset: u64,
         /// The spending transaction (display hex).
         txid: String,
-        /// The input.
+        /// The input, when one input is named.
         input: Option<u32>,
         /// The cause's word on the wire.
         cause: &'static str,

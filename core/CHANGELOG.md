@@ -5,12 +5,18 @@ patch versions are additive unless a line below says otherwise.
 
 ## 0.5.4 (adapter 0.8.5) (unreleased)
 
-The wait a header service asks reaches the payment check's answer. No public signature moves.
+The wait a header service asks reaches the payment check's answer, and two of its answers are cured by a transaction's
+own proof. No public signature moves.
 
 - `ServiceError::with_retry_after_seconds` and `ServiceError::retry_after_seconds`, additive: the wait a header service
   asked before the next call, in seconds, carried as the last words of the reason (` (retry after 30 s)`).
 - `UnverifiableReason::retry_after_seconds`, additive: that wait, for a `HeaderLookupFailed` whose service asked one.
 - `BodyRefusal::to_json()` carries `"status": "error"` beside its other members.
+- A refused transaction that the payment's own proofs show is mined, itself or by one that rests on it, is `NotJudged`
+  (`other`), naming it and no input: present the same payment again with that transaction's own proof.
+- A transaction that pays a script hash is `SpendRefused` where every height it can have is at or past Genesis, and
+  `NotJudged` (`beforeGenesis`), with the same remedy, where its height can lie before Genesis.
+- The conformance kit's payments (`conformance::payment`) gain the group `own proof`: both answers and their neighbours.
 
 ## 0.5.3 (adapter 0.8.4) (unreleased)
 

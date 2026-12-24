@@ -39,7 +39,7 @@ pub use payment::{process_payment_with_storage, PaymentMiddlewareOptions, Paymen
 3. **For general requests with auth headers:**
    - Extracts `AuthMessage` from BRC-104 headers
    - Looks up session by identity key or nonce
-   - Verifies message signature using `ProtoWallet` (the `Request`/`Response`-free `judge_general_message`: the session, the identity binding, the signature, the single-use nonce; a refusal is an `AuthRefusal` value the door renders 401)
+   - Verifies message signature using `ProtoWallet` (the `Request`/`Response`-free `judge_general_message`: the nonces' shape, the session, the identity binding, the signature, the single-use nonce; a refusal is an `AuthRefusal` value the door renders 401, or 400 for a malformed one)
    - Updates session last activity timestamp only (peer_nonce is NOT updated for General messages — it is set once during handshake to match TS SDK behavior)
    - Captures raw request body bytes before auth consumes the body stream
 4. **For requests without auth headers:**
@@ -364,6 +364,7 @@ All error responses are JSON with this structure:
 | `UNAUTHORIZED` | 401 | auth | Request lacks auth headers when required (body field `message`, as the reference) |
 | `ERR_SESSION_NOT_FOUND` | 401 | auth | No session for the nonce or identity named |
 | `ERR_INVALID_AUTH` | 401 | auth | The header's identity is not the session's; the signature is missing or wrong; the session never completed its handshake; no per-request nonce; headers that do not form a message; a refused handshake message (0.4.1: a response, never an `Err`) |
+| `ERR_AUTH_MALFORMED` | 400 | auth | A nonce that is not base64 of at most 64 bytes or a handshake's body over 1 MiB, before any storage call; a nonce past the session cell's byte bound |
 | `ERR_REPLAYED_REQUEST` | 401 | auth | The per-request nonce was already used (hardening, not in the reference) |
 | `ERR_SERVER_MISCONFIGURED` | 500 | payment | Payment middleware called without prior auth |
 | `ERR_PAYMENT_REQUIRED` | 402 | payment | Payment needed for this resource |

@@ -256,6 +256,28 @@ here it is; the reference also refuses a malformed `Content-Length` (400, `rawRe
 `Content-Encoding` (415, `:35-40`), a body that differs from its declared length (400, `:94`) and captures past a
 count of pending ones (503, `:34`), and this layer adds none of those answers.
 
+### A malformed authentication request: 400, before any storage call
+
+The layer holds the shape of what a request names before it asks its session store anything:
+
+| Refusal | Status | Code |
+|---|---|---|
+| `x-bsv-auth-nonce` or `x-bsv-auth-your-nonce` is not base64 of at most 64 bytes | 400 | `ERR_AUTH_MALFORMED` |
+| a handshake's `initialNonce` or other nonce is not base64 of at most 64 bytes | 400 | `ERR_AUTH_MALFORMED` |
+| a handshake's body over 1 MiB, a certificate response's among them (a host whose `max_request_body_bytes` is less answers the 413 above) | 400 | `ERR_AUTH_MALFORMED` |
+| a request whose nonce would take its session past the Durable Object store's bound on one session's cell | 400 | `ERR_AUTH_MALFORMED` |
+
+Its body is `{"status":"error","code":"ERR_AUTH_MALFORMED","description":"The authentication request is malformed: ..."}`,
+unsigned, with the CORS headers; the code is the reference's. The figures are `NONCE_BYTES_LIMIT` and
+`HANDSHAKE_BODY_BYTES_LIMIT`. The reference's client sends nonces of 32 and 48 bytes, and a first handshake message of a
+few hundred bytes where the server asks no certificate. A session's cell is bounded at 120 KiB of its stored text
+(`storage::do_session::CELL_BYTES_LIMIT`), which a full session of 1,024 nonces of the longest form stays under; a
+client that meets the bound makes a new handshake or sends a shorter nonce.
+
+Every other authentication refusal is a 401. A request's nonce is used once its signature verifies, as the reference
+keeps it: a request refused at its signature leaves the session as it was, and a nonce used once is refused after
+(`ERR_REPLAYED_REQUEST`).
+
 ## Sources, multipart payments and work budgets
 
 Core callers add `work_limit: None` to `verify_brc29_payment` and
@@ -651,10 +673,10 @@ All error codes, HTTP statuses, and header names match the Express versions:
 
 | Concern | Express | Rust |
 |---|---|---|
-| Auth error codes | `UNAUTHORIZED`, `ERR_INVALID_AUTH`, `ERR_SESSION_NOT_FOUND` | identical |
+| Auth error codes | `UNAUTHORIZED`, `ERR_INVALID_AUTH`, `ERR_SESSION_NOT_FOUND`, `ERR_AUTH_MALFORMED` | identical |
 | Payment error codes | `ERR_PAYMENT_REQUIRED`, `ERR_MALFORMED_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_PAYMENT_FAILED` | identical |
 | Headers | `x-bsv-auth-*`, `x-bsv-payment-*` | identical |
-| HTTP statuses | 400 / 401 / 402 / 500 | claim-store faults: 503 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, `Retry-After: 5`, quote and prefix kept; plus, at the verifying doors (`verify_brc29_payment*`; never at the stock door, whose output check asks no header service), 503 `ERR_HEADER_SERVICE_UNAVAILABLE` when the header service cannot answer (the quote kept); a payment that cannot be verified for the payer's reason (invalid BEEF, a refused spend, no proof) is 400 `ERR_INVALID_PAYMENT` with the quote kept (0.5.0); every authentication refusal is a 401 `AuthResult::Response` (0.4.1), never an `Err` |
+| HTTP statuses | 400 / 401 / 402 / 500 | claim-store faults: 503 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, `Retry-After: 5`, quote and prefix kept; plus, at the verifying doors (`verify_brc29_payment*`; never at the stock door, whose output check asks no header service), 503 `ERR_HEADER_SERVICE_UNAVAILABLE` when the header service cannot answer (the quote kept); a payment that cannot be verified for the payer's reason (invalid BEEF, a refused spend, no proof) is 400 `ERR_INVALID_PAYMENT` with the quote kept (0.5.0); every authentication refusal is an `AuthResult::Response` (0.4.1), never an `Err`: 401, or 400 `ERR_AUTH_MALFORMED` for a nonce or a handshake past its shape |
 
 Known divergences (architectural, not bugs):
 - **Response signing is explicit.** Callers invoke `sign_json_response` rather than relying on `res.json` interception.
@@ -665,7 +687,7 @@ Known divergences (architectural, not bugs):
 
 Where this crate answers more strictly than the reference:
 - **Auth replay protection.** The TS stack (`@bsv/sdk` `Peer.processGeneralMessage`) never records consumed per-request nonces, so a byte-identical signed request replays successfully there for the whole session TTL. This crate consumes each `(session nonce, x-bsv-auth-nonce)` pair and rejects duplicates with `401 ERR_REPLAYED_REQUEST`. See `middleware::auth` docs for the exact residual window under eventually-consistent KV.
-- **Every authentication refusal is a 401 answer (0.4.1).** The reference answers `401 UNAUTHORIZED` only when no auth headers are present; a general message its SDK refuses (another identity's key over the session, a bad signature, a session that never completed its handshake) is swallowed by the `Peer` and never answered. Here each of those is `401 ERR_INVALID_AUTH` (`ERR_SESSION_NOT_FOUND` for an unknown session), from `process_auth*` as an `AuthResult::Response` with CORS, so `AuthFetch`-class clients re-handshake; an `Err` from `process_auth*` is a fault (storage, the server's key, the transport), the host's 500.
+- **Every authentication refusal is an answer (0.4.1), a 401 but for the [malformed request](#a-malformed-authentication-request-400-before-any-storage-call)'s 400.** The reference answers `401 UNAUTHORIZED` only when no auth headers are present; a general message its SDK refuses (another identity's key over the session, a bad signature, a session that never completed its handshake) is swallowed by the `Peer` and never answered. Here each of those is `401 ERR_INVALID_AUTH` (`ERR_SESSION_NOT_FOUND` for an unknown session), from `process_auth*` as an `AuthResult::Response` with CORS, so `AuthFetch`-class clients re-handshake; an `Err` from `process_auth*` is a fault (storage, the server's key, the transport), the host's 500.
 - **`accepted` gate.** As the reference's door (`payment-express-middleware/src/index.ts:166-175`, `:306-308`): a wallet result that is not newly accepted (`accepted` not `true`, or `isMerge` present and not `false`) is 409 `ERR_PAYMENT_REPLAYED`, never a new challenge, and never reaches the handler; its body also names the payment's `txid`, `derivationPrefix`, `derivationSuffix` and the payer's `senderIdentityKey`, and the door logs one line with the same four, for a payer or a host to settle it by hand. One answer is served instead: `accepted: true, isMerge: true` on a payment presented again after an attempt with it ended in a wallet error at a door of the same claim store (whichever door of that store released it: the claim does not read the door), where the claim store answers `PrefixClaim::Retaken` (`D1PrefixStore` does, `KvPrefixStore` does not) and every door that shares the wallet identity uses that store; the payment is then served once across every door of that store (`docs/REFERENCE-DIFFERENCES.md`). A wallet call that ends in an error is 400 `ERR_PAYMENT_FAILED` with the door's own sentence; the wallet's text is logged alone.
 - **The paying output's script.** `payment-express-middleware` 2.1.9 reads output 0's satoshis and refuses below the price with `400 ERR_INVALID_PAYMENT`, and leaves the script to its wallet's signer. Here the storage server is not a signer, so output 0 must also pay this server's BRC-29 derived key; a short or misdirected payment gets the reference's `400 ERR_INVALID_PAYMENT` with the quote kept (no fresh challenge, the prefix not consumed), before the storage is called (0.3.8 answered 402 with a fresh challenge; 400 since 0.4.0).
 - **M14 payment derivation prefixes.** Each prefix binds its first subject txid forever before any wallet call. Another txid is refused with 400 `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund. The same txid is refused while held or served, with the reference's 409 `ERR_PAYMENT_REPLAYED` ("This payment was already used."); an internalize error releases only its own attempt for an identical retry. Wallet rejection keeps the binding held. `process_payment` was removed in 0.7.0.
@@ -743,7 +765,8 @@ The check runs, in order:
 6. **The scripts**: every unproven transaction's inputs spend the outputs they name (each unlocking script is executed
    against the parent output the BEEF carries, under the node's word of the spend's era; no transaction creates
    value). A refused spend is `SpendRefused { txid, input, .. }`; a script past this host's memory or work bound is
-   not judged (422); a coin's era not settled, or a parent the payment gives by its id alone, is `NotJudged` (422).
+   not judged (422); a coin's era not settled, or a parent the payment gives by its id alone, is `NotJudged` (422). So
+   are the two answers a transaction's own proof cures ([below](#what-a-host-answers)).
 
 > **Warning: a header service URL is required.** The crate ships no header service and never skips SPV silently.
 > Pass the base URL of your own ChainTracks-compatible service as `header_url` (for example a ChainTracks deployment
@@ -780,6 +803,15 @@ fetch, an answer that cannot be read; at the single read, a height it does not h
 then is unanswered, and the payment is not judged: `Unverifiable` with `HeaderLookupFailed { height, .. }` for the lowest
 such height, 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept, the same payment sent again later. A root already
 answered with another root than the proof's is `RootMismatch`.
+
+Each call, by URL or by service binding, is bounded in time and in bytes, and past either it is a call the header service
+did not answer:
+
+| Bound | Figure | Constant |
+|---|---|---|
+| from the request to the last byte of the answer | 10 seconds | `HEADER_SERVICE_TIMEOUT` |
+| the answer of a route for one header (its largest is 362 bytes) | 16 KiB | `HEADER_ANSWER_BYTES_LIMIT` |
+| the answer of the route for many heights (1,000 heights are 191,030 bytes at most) | 256 KiB | `HEADERS_ANSWER_BYTES_LIMIT` |
 
 A host with a `HeaderService` of its own changes nothing: `merkle_root` is read once a height, up to its first `Err`. One
 that can answer many heights in one call implements `HeaderService::merkle_roots`.
@@ -858,6 +890,18 @@ is the one predicate the table needs.
 | `Unverifiable { reason }`, the payer's bytes (`NotAtomic`, `InvalidBeef`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`) | 400 | `ERR_PAYMENT_INVALID` | kept: present the same payment again once it is whole, in the form the reason names |
 | `Underpaid`, `WrongScript`, `RootMismatch` | 400 | `ERR_PAYMENT_INVALID` | kept |
 | `Ok(satoshis)` | serve | | |
+
+Two of the `NotJudged` answers name a transaction and no input, and are cured by that transaction's own proof. A refusal
+is of a transaction not yet mined, and these may be mined already:
+
+| the transaction | the answer |
+|---|---|
+| refused, and the payment's own proofs show it mined: a proof carries it, or carries one that rests on it | not judged, `data.cause` `other` |
+| pays a script hash, and its height can lie before Genesis (block 620,538): nothing it rests on is proven at Genesis or later | not judged, `data.cause` `beforeGenesis` |
+| pays a script hash, and rests on a transaction proven at Genesis or later | refused, `ERR_SPEND_REFUSED` |
+| either of the first two, given with its own proof | judged by that proof: its scripts are not run |
+
+The payer sends the same payment again with that transaction's own proof, and makes no new payment.
 
 `PaymentVerifyError::retry_after_seconds()` is the wait the header service asked: the `Retry-After` of the call it
 refused, in whole seconds; `None` where it asked none, or named a date. This crate's own 503 carries it as
@@ -967,7 +1011,7 @@ bsv-middleware-cloudflare = { version = "0.8.0", features = ["d1-claims"] }
 ## Session storage backends
 
 - **KV (default)** - `process_auth(req, &env, &options)`: sessions and the per-request nonce replay guard in the `AUTH_SESSIONS` KV namespace (a read, and a read + write, per authenticated request).
-- **Durable Objects (0.3.3, opt-in)** - `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`: one `AuthSessionStore` object per session nonce holds the session record and the consumed nonces, so a request costs two same-colo object round trips and no KV write; KV stays the cold path (the identity → session index written at the handshake, a KV-minted session migrated on first sight, the BRC-29 payment nonce scope). Bind the class and add a migration:
+- **Durable Objects (0.3.3, opt-in)** - `process_auth_do(req, &env, &options, "AUTH_SESSION_STORE")`: one `AuthSessionStore` object per session nonce holds the session record and the consumed nonces, so a request costs two same-colo object round trips (the session, then its nonce once the signature verifies) and no KV write; a session's cell is bounded at 120 KiB; KV stays the cold path (the identity → session index written at the handshake, a KV-minted session migrated on first sight, the BRC-29 payment nonce scope). Bind the class and add a migration:
 
 ```toml
 [[durable_objects.bindings]]

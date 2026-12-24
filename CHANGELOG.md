@@ -5,8 +5,9 @@ patch versions are additive unless a line below says otherwise.
 
 ## Core 0.5.4 and adapter 0.8.5 (unreleased)
 
-What the client signs of a refund a storage server builds, stated and held. No public signature moves: a host takes this
-release by its locks alone.
+What the client signs of a refund a storage server builds, what the auth door and the session store read of a request,
+how long a header service is waited on, and two answers of the payment check. No public signature moves: a host takes
+this release by its locks alone.
 
 - A refund from the server's own coins (`issue_refund`, `issue_refund_with_derivation`) is signed when every output of
   the action the storage server built is the refund asked, at its script and amount and there once, or change to a script
@@ -45,6 +46,22 @@ release by its locks alone.
 - The README states how long a refund the server answered `failed` stands, and what ends it: from the server's own coins,
   the server listing it as taken; from the payment, a second issue, which spends the same output.
 - The rules of `issue_refund_from_payment` (the output it spends, its fee, the template it signs) are unchanged.
+- The auth door answers 400 `ERR_AUTH_MALFORMED`, before any storage call, to a request whose `x-bsv-auth-nonce`,
+  `x-bsv-auth-your-nonce` or handshake `initialNonce` is not base64 of at most 64 bytes (`NONCE_BYTES_LIMIT`), and to a
+  handshake whose body is over 1 MiB (`HANDSHAKE_BODY_BYTES_LIMIT`). The reference's client sends nonces of 48 bytes and
+  less.
+- A request's nonce is used once its signature verifies, at every session store: a request refused at its signature
+  leaves the session as it was. `SessionStorage::consume_request_nonce`, additive, is a provided method that answers a
+  `NonceUse`; a host's own store compiles unchanged and is asked by `try_consume_nonce`.
+- A session's cell in the Durable Object store holds at most 120 KiB (`storage::do_session::CELL_BYTES_LIMIT`). A request
+  whose nonce would pass it is 400 `ERR_AUTH_MALFORMED`, and the session goes on serving.
+- A call to the header service, by URL or by service binding, ends within 10 seconds (`HEADER_SERVICE_TIMEOUT`), and its
+  answer is read up to 16 KiB for one header (`HEADER_ANSWER_BYTES_LIMIT`) and 256 KiB for many
+  (`HEADERS_ANSWER_BYTES_LIMIT`). Past either, the root is unanswered: 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the payment
+  not judged, the quote kept.
+- The payment check answers not judged, 422 `ERR_NOT_JUDGED`, naming the transaction, to a refused transaction that the
+  payment's own proofs show is mined (cause `other`), and to one that pays a script hash and whose height can lie before
+  Genesis (cause `beforeGenesis`): present the same payment again with that transaction's own proof (core 0.5.4).
 - The payment example (`examples/basic_server.rs`) reads the wallet storage server's URL from the host's `STORAGE_URL`:
   the server is the host's own choice.
 
