@@ -8,6 +8,10 @@ release laws included), a read-await-write store on the same D1 failing both
 concurrent prefix laws at every N, and N = 2, 8, 32 simultaneous requests per
 law.
 
+It also runs, in the isolate, the core's payment kit and the checks of the
+memory a script's run is allowed by default (`core/tests/support/script_memory.rs`,
+the ones `cargo test` runs natively).
+
     cargo install --locked worker-build@0.8.4   # once
     worker-build --release                      # in this directory; writes build/
     npm ci && node run.mjs                      # exits nonzero on any failed law

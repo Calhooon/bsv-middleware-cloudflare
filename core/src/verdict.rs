@@ -138,7 +138,7 @@ pub enum UnverifiableReason {
     /// is the interpreter's under THIS HOST's memory budget (one
     /// figure for all a script's run holds, refused before the step that
     /// would pass it): the budget the verifier was given,
-    /// [`DEFAULT_STACK_MEMORY_LIMIT`](crate::DEFAULT_STACK_MEMORY_LIMIT)
+    /// [`default_stack_memory_limit`](crate::default_stack_memory_limit)
     /// unless the host named another. The bound is a bound of this host, not
     /// a rule of the chain, so this is no verdict on the payment: the script
     /// was not judged. The reference verifier runs under no such ceiling and
@@ -161,7 +161,7 @@ pub enum UnverifiableReason {
         /// `AltStack` or `ElementSize`.
         resource: String,
         /// The budget in force at the door, in bytes: the figure the host
-        /// named, else [`DEFAULT_STACK_MEMORY_LIMIT`](crate::DEFAULT_STACK_MEMORY_LIMIT),
+        /// named, else [`default_stack_memory_limit`](crate::default_stack_memory_limit),
         /// whatever figure the interpreter's limit reports.
         budget: u64,
         /// The bytes the refused step would have needed.
@@ -501,7 +501,7 @@ impl fmt::Display for UnverifiableReason {
                 }
                 write!(
                     f,
-                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
+                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
                 )
             }
             Self::WorkNotJudged {
@@ -1181,7 +1181,7 @@ mod tests {
         assert!(!decline.is_server_side_unverifiable());
         assert_eq!(
             decline.to_string(),
-            "Payment not verified: Not judged: this host declined memory for the script of input 2 of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
+            "Payment not verified: Not judged: this host declined memory for the script of input 2 of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
         );
         // The input not known: "a script of transaction", nothing else moves.
         assert_eq!(
@@ -1194,7 +1194,7 @@ mod tests {
                 attempted: 1_000_002,
             }
             .to_string(),
-            "Not judged: this host declined memory for a script of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
+            "Not judged: this host declined memory for a script of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
         );
         assert!(!PaymentVerdict::Unverifiable {
             reason: lookup_failed()

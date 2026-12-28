@@ -14,9 +14,10 @@ The SDK requirement is bsv-rs 0.12.0 (caret: 0.12.0 or a later 0.12 patch), and 
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
-The crates set no work bound themselves; the run of every script is held to
-`DEFAULT_STACK_MEMORY_LIMIT` (3,000,000) bytes, one budget for all it holds, unless the
-host names another figure.
+The crates set no work bound themselves. The run of each script is allowed memory that grows with
+the payment's size, `default_stack_memory_limit(bytes)`: 2,000,000 bytes, and 19 more for each byte
+of the payment on wasm32 (35 on a 64-bit host). A host that serves scripts beyond that names a
+larger figure, fixed for every payment, with `verify_brc29_payment_stream_with_memory_limit`.
 
 A script this host declines memory for under that budget is **not judged**: the
 budget is the host's memory bound, not a rule of the chain, and the answer is no
@@ -31,9 +32,10 @@ the description to give the payer, with the way out:
 
 > Not judged: this host declined memory for the script of input 1 of transaction
 > \<txid\>, an unproven transaction in this payment's BEEF (the payment itself or one
-> of its ancestors). This host's memory bound is 3000000 bytes for one script's run: a
-> bound of this host, not a rule of the chain, and no verdict on the payment. Present this
-> payment again once transaction \<txid\> has its proof; do not pay a second time for it.
+> of its ancestors). This host's memory bound is 2019000 bytes for one script's run in a
+> payment of this size: a bound of this host, not a rule of the chain, and no verdict on
+> the payment. Present this payment again once transaction \<txid\> has its proof; do not
+> pay a second time for it.
 
 The adapter answers it 422 `ERR_PAYMENT_MEMORY`. The reference verifier runs under no
 such ceiling and names no budget here. A host on the core answers and counts these

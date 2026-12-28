@@ -28,6 +28,10 @@
 //!   the server's key and through the door that takes the expected script;
 //!   and answers each verdict beside the one wanted, and how many cases the
 //!   two doors answered alike.
+//! - `GET /script-memory` runs, in this isolate, the checks of the memory a
+//!   script's run is allowed by default (`core/tests/support/script_memory.rs`,
+//!   the ones the core's tests run natively), and answers each with its
+//!   figures and what the library counts for an instruction here.
 
 use std::cell::Cell;
 
@@ -46,6 +50,9 @@ use bsv_middleware_core::{
 };
 use serde_json::{json, Value};
 use worker::{event, Context, D1Database, Env, Request, Response, Result};
+
+#[path = "../../../core/tests/support/script_memory.rs"]
+mod script_memory;
 
 /// Routes to the good store, or to the same store over `BROKEN` while on.
 struct Switched<T> {
@@ -435,6 +442,16 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 }));
             }
             Response::from_json(&json!({ "cases": out, "doors": doors }))
+        }
+        "/script-memory" => {
+            let checks: Vec<Value> = script_memory::checks()
+                .await
+                .into_iter()
+                .map(|c| json!({ "name": c.name, "holds": c.holds, "detail": c.detail }))
+                .collect();
+            Response::from_json(
+                &json!({ "instruction": script_memory::INSTRUCTION, "checks": checks }),
+            )
         }
         _ => Response::error("not found", 404),
     }

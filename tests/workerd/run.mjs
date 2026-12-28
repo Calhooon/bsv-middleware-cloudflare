@@ -19,6 +19,8 @@
 //   5. A label ending in `#` and 32 lowercase hex characters is refused at
 //      the token-less take; one holding `#` elsewhere is taken, released
 //      by the release with no token, and taken again.
+//   6. The payment kit under the node's word, and the memory a script's run is
+//      allowed by default, on this target.
 // Nothing leaves this process; Miniflare is disposed on every exit path.
 //
 //   worker-build --release        (worker-build 0.8.4; writes build/)
@@ -141,6 +143,13 @@ try {
   lines.push(`node-word: ${word.cases.length} payments judged in the isolate, each as wanted`)
   assert.equal(word.doors, word.cases.length, `node-word: ${word.doors} of ${word.cases.length} cases answered alike by the key door and the script door`)
   lines.push(`script door: ${word.doors} cases answered in the isolate as the key door answers them`)
+
+  // 7. The memory a script's run is allowed by default, on wasm32.
+  const memory = await call('GET', '/script-memory')
+  assert.equal(memory.instruction, 16)
+  assert.equal(memory.checks.length, 16)
+  for (const c of memory.checks) assert.ok(c.holds, `script-memory ${c.name}: ${c.detail}`)
+  lines.push(`script-memory: ${memory.checks.length} checks hold in the isolate, an instruction counting ${memory.instruction} bytes`)
 } catch (e) {
   console.error('FAIL', e?.message ?? e)
   process.exitCode = 1

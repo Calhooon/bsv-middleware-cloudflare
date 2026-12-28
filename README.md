@@ -55,15 +55,11 @@ bsv-middleware-core = "0.5.0"
 ```
 
 Both crates require bsv-rs 0.12.0 or a later 0.12 patch (caret). The adapter needs Rust 1.91,
-the core Rust 1.89. Work limits are optional, default `None`. The run of every
-script of a payment is held to one memory budget, `DEFAULT_STACK_MEMORY_LIMIT` (3,000,000 bytes: both stacks, a step's
-working memory, the copies a signature check makes of the script, and the script's chunks; an ordinary payment's script
-holds about a kilobyte). An unproven
-spend of a coin that carries an inscription as large as a payment can have holds 1,843,243 bytes, 1,880,813 with the
-content in pushes of 520 bytes, or 2,457,175 where the script keeps the content on the stack through the signature
-check, and is judged under it. A host that
-needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit`
-or `verify_brc29_payment_source_with_memory_limit`.
+the core Rust 1.89. Work limits are optional, default `None`. The run of each
+script of a payment is allowed memory that grows with the payment's size, `default_stack_memory_limit(bytes)`: 2,000,000
+bytes, and 19 more for each byte of the payment on wasm32 (35 on a 64-bit host). A host that serves scripts beyond that
+names a larger figure, fixed for every payment, with `verify_brc29_payment_budgeted_with_memory_limit` or
+`verify_brc29_payment_source_with_memory_limit`.
 A script this host declines memory for under the budget is **not judged**: the budget is this host's memory bound, not
 a rule of the chain, and the answer is no verdict on the payment. The core's reason is `UnverifiableReason::MemoryNotJudged`
 (the unproven transaction whose script was running, which is the payment itself or one of its ancestors, and its input,
@@ -73,7 +69,7 @@ scripts of a transaction only when it carries no merkle path of its own, so a tr
 `PaymentVerifyError::memory_decline_body()`:
 
 ```json
-{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 3000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":3000000,"txid":"<txid>","input":1}
+{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 2019000 bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":2019000,"txid":"<txid>","input":1}
 ```
 
 The way out for the payer: present the same payment again once that transaction has its proof

@@ -405,7 +405,7 @@ pub fn build(shape: &[Tx], coin: usize, spend: &Spend) -> Built {
 #[must_use]
 pub fn past_the_budget_in_its_proofs_era() -> Built {
     let mut lock = vec![0x51, 0x8d];
-    for _ in 0..21 {
+    for _ in 0..20 {
         lock.extend_from_slice(&[0x76, 0x7e]);
     }
     lock.extend_from_slice(&[0x75, 0x51]);

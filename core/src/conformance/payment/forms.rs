@@ -49,7 +49,7 @@ use super::{
     CHRONICLE, GENESIS, MTP, NEWER_ONLY, NOW, OLDER_ONLY, PRICE, SATS,
 };
 use crate::coin_era::{self, Creator, Era};
-use crate::payment_verify::{SliceSource, DEFAULT_STACK_MEMORY_LIMIT};
+use crate::payment_verify::{default_stack_memory_limit, SliceSource};
 
 /// The property's seed by default, named so a run can be repeated.
 pub const EVERY_FORM_SEED: u64 = 0x0083_4C0F_0E5E_ED01;
@@ -975,7 +975,7 @@ async fn library_verdict(
 ) -> Verdict {
     let mut reader = AsyncStreamVerifier::new(None).with_chain_params(chain.clone());
     reader.set_work_limit(None);
-    reader.set_memory_limit(Some(DEFAULT_STACK_MEMORY_LIMIT));
+    reader.set_memory_limit(Some(default_stack_memory_limit(bytes.len())));
     reader
         .run(
             &mut SliceSource::new(bytes),
@@ -1071,7 +1071,7 @@ fn every_era_passes(
                     .word_for_input(Word::Standard, spend_word, Some(coin))
                     .map_err(|c| format!("transaction {k} input {vin} under {era:?}: {c:?}"))
                     .and_then(|word| InputRules::under(word).map_err(|e| e.to_string()))?
-                    .with_memory_limit(DEFAULT_STACK_MEMORY_LIMIT);
+                    .with_memory_limit(default_stack_memory_limit(w.bytes.len()));
                 if let Err(e) = verify_input(lock, sats, &w.raws[k], vin, &rules) {
                     return Err(format!("transaction {k} input {vin} under {era:?}: {e:?}"));
                 }

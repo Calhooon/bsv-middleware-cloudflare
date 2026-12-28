@@ -114,10 +114,11 @@ pub use header_service::{
 };
 pub use node_word::NodeAnswer;
 pub use payment_verify::{
-    verify_brc29_payment, verify_brc29_payment_stream, verify_brc29_payment_stream_with_limits,
-    verify_brc29_payment_stream_with_memory_limit, verify_brc29_payment_structural_only,
-    verify_brc29_payment_verified, verify_brc29_script_payment_stream_with_limits, AsyncByteSource,
-    SliceSource, DEFAULT_PAYMENT_BYTES_LIMIT, DEFAULT_STACK_MEMORY_LIMIT,
+    default_stack_memory_limit, verify_brc29_payment, verify_brc29_payment_stream,
+    verify_brc29_payment_stream_with_limits, verify_brc29_payment_stream_with_memory_limit,
+    verify_brc29_payment_structural_only, verify_brc29_payment_verified,
+    verify_brc29_script_payment_stream_with_limits, AsyncByteSource, SliceSource,
+    DEFAULT_PAYMENT_BYTES_LIMIT,
 };
 pub use spv::{check_roots, decide_root, RootDecision, RootsOutcome};
 #[allow(deprecated)]
