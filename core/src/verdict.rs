@@ -135,9 +135,9 @@ pub enum UnverifiableReason {
     /// subject), or an ancestor the BEEF carries without a proof. bsv-rs runs
     /// the scripts of a transaction only when it carries no merkle path of its
     /// own, so a transaction with its proof is never named here. The decline
-    /// is the interpreter's under THIS HOST's per-stack memory budget (a
-    /// stack, the alt stack, or one element, refused before the step that
-    /// would need it): the budget the verifier was given,
+    /// is the interpreter's under THIS HOST's memory budget (one
+    /// figure for all a script's run holds, refused before the step that
+    /// would pass it): the budget the verifier was given,
     /// [`DEFAULT_STACK_MEMORY_LIMIT`](crate::DEFAULT_STACK_MEMORY_LIMIT)
     /// unless the host named another. The bound is a bound of this host, not
     /// a rule of the chain, so this is no verdict on the payment: the script
@@ -501,7 +501,7 @@ impl fmt::Display for UnverifiableReason {
                 }
                 write!(
                     f,
-                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
+                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
                 )
             }
             Self::WorkNotJudged {
@@ -680,7 +680,7 @@ pub enum ReaderRefusal {
         /// tip. The check's answer is the same either way.
         tip: TipAnswer,
     },
-    /// The interpreter declined memory under this host's per-stack budget:
+    /// The interpreter declined memory under this host's budget for a script's run:
     /// [`UnverifiableReason::MemoryNotJudged`].
     Memory {
         /// The offset of the input.
@@ -1181,7 +1181,7 @@ mod tests {
         assert!(!decline.is_server_side_unverifiable());
         assert_eq!(
             decline.to_string(),
-            "Payment not verified: Not judged: this host declined memory for the script of input 2 of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
+            "Payment not verified: Not judged: this host declined memory for the script of input 2 of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
         );
         // The input not known: "a script of transaction", nothing else moves.
         assert_eq!(
@@ -1194,7 +1194,7 @@ mod tests {
                 attempted: 1_000_002,
             }
             .to_string(),
-            "Not judged: this host declined memory for a script of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
+            "Not judged: this host declined memory for a script of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof; do not pay a second time for it."
         );
         assert!(!PaymentVerdict::Unverifiable {
             reason: lookup_failed()

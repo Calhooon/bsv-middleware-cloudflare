@@ -54,10 +54,14 @@ bsv-middleware-cloudflare = "0.8.1"
 bsv-middleware-core = "0.5.0"
 ```
 
-Both crates require bsv-rs 0.12.0 or a later 0.12 patch (caret), and Rust 1.89. Work limits are optional, default `None`. Every script a
-payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
+Both crates require bsv-rs 0.12.0 or a later 0.12 patch (caret). The adapter needs Rust 1.91
+(`worker` 0.8.7's own floor), the core Rust 1.89. Work limits are optional, default `None`. The run of every
+script of a payment is held to one memory budget, `DEFAULT_STACK_MEMORY_LIMIT` (2,000,000 bytes: both stacks, a step's
+working memory, the copies a signature check makes of the script, and the script's chunks; bsv-rs advisory
 GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
-and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
+and its own state beside the verifier; an ordinary payment's script holds about a kilobyte). An unproven
+spend of a coin that carries an inscription as large as a payment can have holds 1,843,243 bytes, or 1,880,813 with the
+content in pushes of 520 bytes, and is judged under it. A host that
 needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit`
 or `verify_brc29_payment_source_with_memory_limit`.
 A script this host declines memory for under the budget is **not judged**: the budget is this host's memory bound, not
@@ -69,7 +73,7 @@ scripts of a transaction only when it carries no merkle path of its own, so a tr
 `PaymentVerifyError::memory_decline_body()`:
 
 ```json
-{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
+{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 2000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":2000000,"txid":"<txid>","input":1}
 ```
 
 The way out for the payer: present the same payment again once that transaction has its proof
@@ -294,7 +298,8 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs about 700.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 694.
+A host measures its own payments on this line before it sets a tighter one.
 A work decline is this host's, not the payer's: not judged, 422 `ERR_PAYMENT_WORK`
 (`WorkNotJudged`), with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds

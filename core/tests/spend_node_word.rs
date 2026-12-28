@@ -1,5 +1,5 @@
 //! The full check runs an unproven spend under the node's standard word of
-//! the spend's era (mainnet's parameters), with the door's per-stack memory
+//! the spend's era (mainnet's parameters), with the door's memory
 //! budget (`DEFAULT_STACK_MEMORY_LIMIT`) on the node's count: an unlocking
 //! script must be push-only at a transaction version of 1 or below alone
 //! (the Chronicle era relaxes it above); the Chronicle opcodes run for a

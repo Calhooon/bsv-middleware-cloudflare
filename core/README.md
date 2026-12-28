@@ -14,8 +14,8 @@ The SDK requirement is bsv-rs 0.12.0 (caret: 0.12.0 or a later 0.12 patch), and 
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
-The crates set no work bound themselves; every script is held to
-`DEFAULT_STACK_MEMORY_LIMIT` (1,000,000) bytes of stack memory per stack unless the
+The crates set no work bound themselves; the run of every script is held to
+`DEFAULT_STACK_MEMORY_LIMIT` (2,000,000) bytes, one budget for all it holds, unless the
 host names another figure; bsv-rs advisory GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB
 isolate is 8,000,000.
 
@@ -32,8 +32,8 @@ the description to give the payer, with the way out:
 
 > Not judged: this host declined memory for the script of input 1 of transaction
 > \<txid\>, an unproven transaction in this payment's BEEF (the payment itself or one
-> of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of
-> this host, not a rule of the chain, and no verdict on the payment. Present this
+> of its ancestors). This host's memory bound is 2000000 bytes for one script's run: a
+> bound of this host, not a rule of the chain, and no verdict on the payment. Present this
 > payment again once transaction \<txid\> has its proof; do not pay a second time for it.
 
 The adapter answers it 422 `ERR_PAYMENT_MEMORY`. The reference verifier runs under no
@@ -183,7 +183,8 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs about 700.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 694.
+A host measures its own payments on this line before it sets a tighter one.
 A resource decline is payer-side, 400 `ERR_PAYMENT_INVALID`, with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
 total request work (Paid defaults to 30 seconds); this release adds no request clock.
