@@ -1119,7 +1119,8 @@ where
 
 /// Property (i): every rule of [`node_word_rules`], its coin proven on both
 /// sides of each activation, the tip on both sides of Chronicle: where the
-/// coin's era is settled, the door's answer is the node's word.
+/// coin's era is settled, the door's answer is the node's word; a coin
+/// proven before Genesis is not judged.
 async fn settled_eras<D, F>(door: &mut D, report: &mut Report)
 where
     D: FnMut(Case) -> F,
@@ -1133,7 +1134,12 @@ where
                 let b = build(&[Tx::proven(coin)], 0, &d.spend);
                 // The spend is above the coin's proof: the node's tip is no
                 // lower than the coin's height.
-                let want = node_says(&node(&b, Some(coin), tip.max(coin)));
+                // A coin proven before Genesis is not judged at this check.
+                let want = if coin < GENESIS {
+                    "not judged (beforeGenesis)".into()
+                } else {
+                    node_says(&node(&b, Some(coin), tip.max(coin)))
+                };
                 let name = format!("{} coin {coin} tip {tip}", d.name);
                 let got = door(b.case(name.clone(), Some(tip))).await;
                 report.push("settled", name, got, want);

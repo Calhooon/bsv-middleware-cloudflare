@@ -10,7 +10,7 @@ rules to its runtime; `bsv-middleware-cloudflare` 0.8.0 is the Cloudflare Worker
 bsv-middleware-core = "0.5.0"
 ```
 
-The SDK requirement is bsv-rs 0.9.15 (caret: 0.9.15 or a later 0.9 patch, since core 0.5.2); core 0.4.0 provides a source API and an optional work limit.
+The SDK requirement is bsv-rs 0.12.0 (caret: 0.12.0 or a later 0.12 patch), and Rust 1.89; core 0.4.0 provides a source API and an optional work limit.
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
@@ -183,7 +183,7 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 490.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs about 700.
 A resource decline is payer-side, 400 `ERR_PAYMENT_INVALID`, with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
 total request work (Paid defaults to 30 seconds); this release adds no request clock.

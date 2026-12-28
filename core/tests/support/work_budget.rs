@@ -394,12 +394,16 @@ async fn vectors_keep_their_words_with_default_and_fleet_budget() {
 // accounting is read here, not missed.
 
 /// The honest one-input P2PKH payment's smallest work limit: the 25-byte
-/// scriptCode its one signature check builds is part of it.
-const HONEST_SMALLEST_LIMIT: u64 = 515;
+/// scriptCode its one signature check builds is part of it, and so is each
+/// byte its scripts push.
+const HONEST_SMALLEST_LIMIT: u64 = 694;
 /// The hostile body's decline text: the four opcodes before its opening
-/// signature check and the 360,002-byte scriptCode that check builds
-/// (measured, the same in each run).
-const HOSTILE_WORK_DONE: &str = "work_done: 360006 }";
+/// signature check, the 175 bytes they push and the 360,002-byte scriptCode
+/// that check builds (measured, the same in each run).
+const HOSTILE_WORK_DONE: &str = "work_done: 360181 }";
+
+/// A memory budget the hostile body's script fits in.
+const HOSTILE_MEMORY: Option<usize> = Some(8_000_000);
 
 #[tokio::test]
 async fn honest_p2pkh_verifies_at_its_smallest_limit_and_declines_one_under() {
@@ -412,10 +416,12 @@ async fn honest_p2pkh_verifies_at_its_smallest_limit_and_declines_one_under() {
     assert!(refused.to_string().contains("work resource bound"));
 }
 
-/// [`run`] at a door that names the most it reads of a payment.
+/// [`run`] at a door that names its memory budget and the most it reads of a
+/// payment.
 async fn run_reading(
     p: &Payment,
     limit: Option<u64>,
+    memory_limit: Option<usize>,
     payment_bytes_limit: Option<usize>,
 ) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
     let service = LookupFn(|height| {
@@ -432,7 +438,7 @@ async fn run_reading(
         p.required,
         Some(&service),
         limit,
-        None,
+        memory_limit,
         payment_bytes_limit,
     )
     .await
@@ -440,7 +446,8 @@ async fn run_reading(
 
 /// The hostile body is longer than the default figure (its subject alone
 /// is a megabyte): the default does not read it, and a door that names a
-/// figure above it reads it to the work decline.
+/// figure above it, and a memory budget its script fits in, reads it to the
+/// work decline.
 #[tokio::test]
 async fn hostile_body_declines_at_one_million() {
     let (p, _) = hostile(10_000);
@@ -451,10 +458,17 @@ async fn hostile_body_declines_at_one_million() {
         .unwrap_err()
         .is_size_decline());
     let figure = Some(2 * 1024 * 1024);
+    // The default memory budget counts the script's 30,002 chunks and the
+    // copies a signature check makes of it: it declines the body first.
+    assert!(run_reading(&p, Some(1_000_000), None, figure)
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_memory_decline());
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
         let start = std::time::Instant::now();
-        let word = run_reading(&p, Some(1_000_000), figure)
+        let word = run_reading(&p, Some(1_000_000), HOSTILE_MEMORY, figure)
             .await
             .unwrap()
             .unwrap_err();
@@ -486,7 +500,10 @@ async fn hostile_body_declines_at_one_million() {
 async fn hostile_body_default_has_no_budget_and_verifies() {
     let (p, _) = hostile(10_000);
     let figure = Some(2 * 1024 * 1024);
-    assert!(matches!(run_reading(&p, None, figure).await, Ok(Ok(_))));
+    assert!(matches!(
+        run_reading(&p, None, HOSTILE_MEMORY, figure).await,
+        Ok(Ok(_))
+    ));
 }
 
 struct TipService<'a> {
@@ -889,9 +906,10 @@ fn duplicating(element: u32) -> Payment {
     }
 }
 
-/// Peak `2 * (499_969 + 32) = 1_000_002` bytes on the node's count (each
-/// element's bytes and 32 bytes of its own): past the default by two.
-const OVER_THE_DEFAULT: u32 = 499_969;
+/// Peak `2 * (499_873 + 32) + 6 * 32 = 1_000_002` bytes on the budget's count
+/// (each element's bytes and 32 bytes of its own, and 32 bytes for each of
+/// the script's six chunks): past the default by two.
+const OVER_THE_DEFAULT: u32 = 499_873;
 
 async fn run_with_memory(
     p: &Payment,
@@ -1034,8 +1052,8 @@ async fn a_spend_past_the_default_memory_budget_is_declined_by_every_door() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies() {
-    // Peak 1,000,000 bytes on the node's count: at the budget, not past it.
-    let p = duplicating(499_968);
+    // Peak 1,000,000 bytes on the budget's count: at the budget, not past it.
+    let p = duplicating(499_872);
     assert!(verifies(&p, None).await);
 }
 
@@ -1094,7 +1112,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
     let attempted = match resource {
         "Stack" => {
             lock.write_opcode(0x00)
-                .write_number(499_969)
+                .write_number(499_873)
                 .write_opcode(0x80)
                 .write_opcode(0x76)
                 .write_opcode(0x6d);
@@ -1103,7 +1121,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
         "AltStack" => {
             for _ in 0..2 {
                 lock.write_opcode(0x00)
-                    .write_number(499_969)
+                    .write_number(499_825)
                     .write_opcode(0x80)
                     .write_opcode(0x6b);
             }
@@ -1114,8 +1132,9 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
                 .write_number(1_000_001)
                 .write_opcode(0x80)
                 .write_opcode(0x75);
-            // The node's count: the element's bytes and 32 of its own.
-            1_000_033
+            // The budget's count: the element's bytes and 32 of its own, and
+            // 32 for each of the script's five chunks.
+            1_000_193
         }
         "false" => {
             lock.write_opcode(0x00);
@@ -1263,9 +1282,10 @@ async fn each_memory_resource_is_not_judged_and_names_its_transaction_at_every_d
             .unwrap_err();
         assert_not_judged(&word, &txid, &resource, 999_999, attempted);
         // A budget that admits it runs the same spend to its proof.
-        // (On the node's count the alt stack's two elements and the final
-        // OP_1 are one budget: 1,000,035 bytes.)
-        let admitted = run_with_memory(&p, Some(1_000_100)).await.unwrap();
+        // (On the budget's count the alt stack's two elements, the chunks and
+        // the final OP_1 are one budget, 1,000,035 bytes; the one large
+        // element and its script's chunks are 1,000,193.)
+        let admitted = run_with_memory(&p, Some(1_000_200)).await.unwrap();
         assert!(admitted.is_ok(), "{resource}: {admitted:?}");
     }
 }

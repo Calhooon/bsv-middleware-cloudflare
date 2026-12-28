@@ -3,6 +3,22 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## Unreleased
+
+The crate moves to the key library's 0.12 line.
+
+- The crate asks `bsv-rs = "0.12.0"` (caret) and Rust 1.89. A host moves its own `bsv-rs` requirement to 0.12 with it:
+  the library's types are in the crate's public signatures.
+- A payment that spends a coin proven before Genesis is refused as not judged (`beforeGenesis`), naming the transaction
+  that spends it and the input.
+- `DEFAULT_STACK_MEMORY_LIMIT` stays 1,000,000 bytes. It is one budget for all a script's run holds: both stacks, a step's
+  working memory, the copies a signature check makes of the script, and 32 bytes for each of the script's chunks.
+- A work limit a host names stays the host's. Each byte a script pushes is charged to it, each signature check at least
+  188 units, `OP_ROLL` its depth and `OP_IFDUP` the bytes it reads: a one-input P2PKH spend is about 700 units. A host that
+  chose its figure by measure measures again.
+- A payment with an unproven confiscation transaction (its first output's script begins `00 6a 04 63 66 74 78`) is not
+  judged (`other`): present it again with that transaction's proof.
+
 ## 0.5.4 (adapter 0.8.5) - 2026-12-24
 
 The wait a header service asks reaches the payment check's answer, and two of its answers are cured by a transaction's

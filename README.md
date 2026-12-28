@@ -54,7 +54,7 @@ bsv-middleware-cloudflare = "0.8.1"
 bsv-middleware-core = "0.5.0"
 ```
 
-Both crates require bsv-rs 0.9.15 or a later 0.9 patch (caret). Work limits are optional, default `None`. Every script a
+Both crates require bsv-rs 0.12.0 or a later 0.12 patch (caret), and Rust 1.89. Work limits are optional, default `None`. Every script a
 payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
 GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
 and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
@@ -294,7 +294,7 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 490.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs about 700.
 A work decline is this host's, not the payer's: not judged, 422 `ERR_PAYMENT_WORK`
 (`WorkNotJudged`), with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds

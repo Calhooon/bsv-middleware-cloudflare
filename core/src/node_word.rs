@@ -59,9 +59,10 @@ use std::collections::{HashMap, HashSet};
 
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::script::{NotJudgedCause, ScriptResource, Word};
+use bsv_sdk::transaction::beef_stream::{BeefDecoder, Element, Hash32, SpendRefusal, Step};
 use bsv_sdk::transaction::{
     Beef, BeefParseBudget, InputRefusal, InputRules, SpendingTransaction, Transaction, Txid,
-    WorkBudget,
+    Verdict, WorkBudget,
 };
 
 use crate::coin_era::{self, Creator, Era};
@@ -422,6 +423,127 @@ impl Bundle {
         } else {
             None
         }
+    }
+
+    /// The verifier's answer, but where it met a coin proven before `genesis`
+    /// by the time it stopped: then that spend, NOT JUDGED
+    /// ([`NotJudgedCause::PreGenesisCoin`]), whatever the scripts gave. The
+    /// verifier judges such a coin; this check does not. `bytes` are the
+    /// bundle's own.
+    pub(crate) fn hold_before_genesis(
+        &self,
+        bytes: &[u8],
+        genesis: u32,
+        verdict: Verdict,
+    ) -> Verdict {
+        // Where it stopped: the transaction, and how many of its inputs'
+        // coins it had met.
+        let stop = match &verdict {
+            Verdict::Valid { .. } => None,
+            Verdict::SpendRefused {
+                txid, input, why, ..
+            } => Some((
+                *txid,
+                match (why, input) {
+                    (SpendRefusal::CreatesValue, _) => usize::MAX,
+                    (
+                        SpendRefusal::Script(_)
+                        | SpendRefusal::Resource(_)
+                        | SpendRefusal::NotJudged { .. },
+                        Some(input),
+                    ) => *input as usize + 1,
+                    _ => 0,
+                },
+            )),
+            Verdict::NotJudged {
+                cause: NotJudgedCause::Confiscation,
+                txid,
+                ..
+            }
+            | Verdict::Unverifiable { txid, .. } => Some((*txid, 0)),
+            Verdict::NotJudged { txid, input, .. } => Some((*txid, *input as usize + 1)),
+            _ => return verdict,
+        };
+        self.spend_before_genesis(bytes, genesis, stop)
+            .unwrap_or(verdict)
+    }
+
+    /// The first spend of a coin proven before `genesis`, creators first and
+    /// else in the bundle's written order, up to `stop`.
+    fn spend_before_genesis(
+        &self,
+        mut bytes: &[u8],
+        genesis: u32,
+        stop: Option<(Hash32, usize)>,
+    ) -> Option<Verdict> {
+        let before = |txid: &Hash32| {
+            self.0
+                .get(&Txid::from_wire_bytes(*txid))
+                .and_then(|held| held.proven)
+                .filter(|height| *height < genesis)
+        };
+        if !self
+            .0
+            .values()
+            .any(|h| h.proven.is_some_and(|p| p < genesis))
+        {
+            return None;
+        }
+        // Each unproven transaction's inputs: where each is written, and the
+        // transaction it spends.
+        let mut written: Vec<Hash32> = Vec::new();
+        let mut inputs: HashMap<Hash32, Vec<(u64, Hash32)>> = HashMap::new();
+        let mut decoder = BeefDecoder::new();
+        while let Ok(Step::Element(element)) = decoder.next(&mut bytes) {
+            let Element::Tx { txid, body, .. } = element else {
+                continue;
+            };
+            let unproven = self
+                .0
+                .get(&Txid::from_wire_bytes(txid))
+                .is_some_and(|held| held.proven.is_none());
+            if unproven && !inputs.contains_key(&txid) {
+                written.push(txid);
+                inputs.insert(txid, body.inputs.iter().map(|i| (i.at, i.prev)).collect());
+            }
+        }
+        let mut seen: HashSet<Hash32> = HashSet::new();
+        for start in written {
+            let mut stack = vec![(start, false)];
+            while let Some((txid, creators_done)) = stack.pop() {
+                let Some(spends) = inputs.get(&txid) else {
+                    continue;
+                };
+                if !creators_done {
+                    if seen.insert(txid) {
+                        stack.push((txid, true));
+                        stack.extend(spends.iter().rev().map(|(_, prev)| (*prev, false)));
+                    }
+                    continue;
+                }
+                let met = match stop {
+                    Some((stopped, met)) if stopped == txid => met,
+                    _ => usize::MAX,
+                };
+                for (vin, (at, prev)) in spends.iter().enumerate().take(met) {
+                    if let Some(height) = before(prev) {
+                        return Some(Verdict::NotJudged {
+                            offset: *at,
+                            txid,
+                            input: vin as u32,
+                            cause: NotJudgedCause::PreGenesisCoin {
+                                height,
+                                genesis_height: genesis,
+                            },
+                        });
+                    }
+                }
+                if stop.is_some_and(|(stopped, _)| stopped == txid) {
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     /// Each proof's height and root, lowest height first, to hold to the

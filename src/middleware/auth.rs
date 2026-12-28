@@ -415,7 +415,7 @@ fn is_nonce_shaped(text: &str) -> bool {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
         && digits.len() % 4 != 1
-        && (padding == 0 || (padding <= 2 && text.len() % 4 == 0))
+        && (padding == 0 || (padding <= 2 && text.len().is_multiple_of(4)))
         && digits.len() * 3 / 4 <= NONCE_BYTES_LIMIT
 }
 
