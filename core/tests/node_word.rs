@@ -458,3 +458,208 @@ fn the_rule_itself_on_every_row_of_the_stacks_coin_era_vectors() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A payment over a coin proven before Genesis is not judged, naming that
+/// spend, wherever the verifier stopped after it: at the coin's own script, at
+/// a later input, at a transaction that rests on it, at a lock time or at the
+/// host's work bound. A refusal the verifier met ahead of it stands.
+#[tokio::test]
+async fn a_payment_that_spends_a_coin_proven_before_genesis_is_not_judged() {
+    use bsv_middleware_core::{PaymentVerdict, ReaderRefusal};
+    use payment::{ANY_ERA, GENESIS, NOW};
+    const FALSE: &[u8] = &[0x00];
+    let old = Tx::proven(GENESIS - 1);
+    let at = |lock: &[u8], lock_time| Spend {
+        lock_time,
+        ..Spend::plain(lock)
+    };
+    // The payment, its work limit, and the place and input of the spend named;
+    // `None`: another answer, by its class.
+    type Row = (
+        &'static str,
+        payment::Built,
+        Option<u64>,
+        Result<(usize, u32), &'static str>,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "its script passes",
+            build(std::slice::from_ref(&old), 0, &at(&ANY_ERA, 0)),
+            None,
+            Ok((1, 0)),
+        ),
+        (
+            "its script fails",
+            build(std::slice::from_ref(&old), 0, &at(FALSE, 0)),
+            None,
+            Ok((1, 0)),
+        ),
+        (
+            "past the work bound",
+            build(
+                std::slice::from_ref(&old),
+                0,
+                &at(&[0x51, 0x51, 0x51, 0x6d], 0),
+            ),
+            Some(1),
+            Ok((1, 0)),
+        ),
+        (
+            "a later input fails",
+            over_two((GENESIS - 1, &ANY_ERA), (950_000, FALSE)),
+            None,
+            Ok((2, 0)),
+        ),
+        (
+            "a transaction over it fails",
+            build(&[old.clone(), Tx::over(&[0])], 1, &at(FALSE, 0)),
+            None,
+            Ok((1, 0)),
+        ),
+        (
+            "a transaction over it is not final",
+            build(&[old.clone(), Tx::over(&[0])], 1, &at(&ANY_ERA, NOW + 1)),
+            None,
+            Ok((1, 0)),
+        ),
+        (
+            "an input ahead of it fails",
+            over_two((950_000, FALSE), (GENESIS - 1, &ANY_ERA)),
+            None,
+            Err("refused"),
+        ),
+        (
+            "the spend itself is not final",
+            build(std::slice::from_ref(&old), 0, &at(&ANY_ERA, NOW + 1)),
+            None,
+            Err("ERR_NOT_FINAL"),
+        ),
+        (
+            "a coin at Genesis",
+            build(&[Tx::proven(GENESIS)], 0, &at(&ANY_ERA, 0)),
+            None,
+            Err("taken"),
+        ),
+    ];
+    for (name, built, work_limit, want) in rows {
+        let case = built.case(name, Some(NOW));
+        let headers = case.headers();
+        let answer = verify_brc29_script_payment_stream_with_limits(
+            &case.expected_script,
+            &mut SliceSource::new(&case.bytes),
+            0,
+            PRICE,
+            Some(&headers),
+            work_limit,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (place, input) = match want {
+            Ok(named) => named,
+            Err(class) => {
+                assert_eq!(
+                    class_of(&answer.map_err(|r| r.verdict)).to_string(),
+                    class,
+                    "{name}"
+                );
+                continue;
+            }
+        };
+        let refusal = answer.expect_err(name);
+        let PaymentVerdict::Unverifiable { reason } = &refusal.verdict else {
+            panic!("{name}: {refusal:?}");
+        };
+        let txid = hex::encode(txid_at(&case.bytes, place));
+        assert_eq!(
+            reason.node_answer().expect(name).data(),
+            serde_json::json!({
+                "code": "ERR_NOT_JUDGED", "cause": "beforeGenesis", "txid": txid, "input": input
+            }),
+            "{name}"
+        );
+        assert!(
+            matches!(&refusal.typed, Some(typed @ ReaderRefusal::NotJudged { .. })
+                if typed.reason() == *reason),
+            "{name}: {refusal:?}"
+        );
+    }
+}
+
+/// A payment with an unproven transaction whose first output's script is a
+/// confiscation transaction's is not judged, naming that transaction, through
+/// every door.
+#[tokio::test]
+async fn a_payment_with_an_unproven_confiscation_transaction_is_not_judged() {
+    use payment::NOW;
+    let confiscation = [0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78];
+    let built = build(
+        &[Tx::proven(950_000), Tx::over(&[0])],
+        1,
+        &Spend::plain(&confiscation),
+    );
+    let case = built.case("an unproven confiscation transaction", Some(NOW));
+    let named = hex::encode(txid_at(&case.bytes, 1));
+    let answer = every_door(&case.bytes, 0, PRICE, &case.roots, Ok(case.tip), None).await;
+    let Err(bsv_middleware_core::PaymentVerdict::Unverifiable { reason }) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(
+        reason.node_answer().expect("a spend's answer").data(),
+        serde_json::json!({
+            "code": "ERR_NOT_JUDGED", "cause": "other", "txid": named, "input": 0
+        })
+    );
+}
+
+/// A payment of two inputs, each a coin of its own transaction: the height
+/// that transaction is proven at and the coin's lock.
+fn over_two(first: (u32, &[u8]), second: (u32, &[u8])) -> payment::Built {
+    use bsv_sdk::primitives::{sha256d, to_var_int};
+    use payment::{raw_tx, server_script, ANY_ERA};
+    let (mut bumps, mut entries, mut inputs, mut roots) = (vec![], vec![], vec![], vec![]);
+    for (k, (height, lock)) in [first, second].into_iter().enumerate() {
+        // A second output keeps the transaction off 64 bytes.
+        let raw = raw_tx(
+            1,
+            &[([0xA0 + k as u8; 32], 0, vec![])],
+            &[(PRICE, lock.to_vec()), (0, ANY_ERA.to_vec())],
+        );
+        let id = sha256d(&raw);
+        bumps.extend(to_var_int(u64::from(height)));
+        bumps.extend([1, 1, 0, 2]);
+        bumps.extend(id);
+        entries.extend([1, k as u8]);
+        entries.extend(raw);
+        inputs.push((id, 0, vec![]));
+        let mut shown = id;
+        shown.reverse();
+        roots.push((height, hex::encode(shown)));
+    }
+    let subject = raw_tx(1, &inputs, &[(PRICE, server_script())]);
+    let bytes = [
+        &0x0101_0101u32.to_le_bytes()[..],
+        &sha256d(&subject),
+        &0xEFBE_0002u32.to_le_bytes(),
+        &[2],
+        &bumps,
+        &[3],
+        &entries,
+        &[0],
+        &subject,
+    ]
+    .concat();
+    payment::Built {
+        bytes,
+        subject,
+        lock: vec![],
+        roots,
+    }
+}
+
+/// The txid (display order) of the transaction written at `place`.
+fn txid_at(bytes: &[u8], place: usize) -> [u8; 32] {
+    let beef = bsv_sdk::transaction::Beef::from_binary(bytes).unwrap();
+    beef.txs()[place].txid().to_display_bytes()
+}
