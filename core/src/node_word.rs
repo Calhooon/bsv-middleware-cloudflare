@@ -55,7 +55,7 @@
 //! both.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bsv_sdk::block::ChainParams;
 use bsv_sdk::script::{NotJudgedCause, ScriptResource, Word};
@@ -468,8 +468,10 @@ impl Bundle {
             .unwrap_or(verdict)
     }
 
-    /// The first spend of a coin proven before `genesis`, creators first and
-    /// else in the bundle's written order, up to `stop`.
+    /// The first spend of a coin proven before `genesis`, up to `stop`, in the
+    /// order the verifier judges the transactions: as they are written, but
+    /// one written ahead of a creator, proven or not, once the last of its
+    /// creators is read, the earliest written first.
     fn spend_before_genesis(
         &self,
         mut bytes: &[u8],
@@ -489,42 +491,63 @@ impl Bundle {
         {
             return None;
         }
-        // Each unproven transaction's inputs: where each is written, and the
-        // transaction it spends.
-        let mut written: Vec<Hash32> = Vec::new();
-        let mut inputs: HashMap<Hash32, Vec<(u64, Hash32)>> = HashMap::new();
+        // The transactions read (`done`); each unproven one not judged yet,
+        // by where it is written, with how many of its inputs' creators are
+        // not read; who waits on each; and those that wait on none.
+        let mut done: HashSet<Hash32> = HashSet::new();
+        let mut held: HashMap<u64, (Hash32, Vec<(u64, Hash32)>, usize)> = HashMap::new();
+        let mut waiting: HashMap<Hash32, Vec<u64>> = HashMap::new();
+        let mut ready: BTreeSet<u64> = BTreeSet::new();
         let mut decoder = BeefDecoder::new();
         while let Ok(Step::Element(element)) = decoder.next(&mut bytes) {
-            let Element::Tx { txid, body, .. } = element else {
-                continue;
-            };
-            let unproven = self
-                .0
-                .get(&Txid::from_wire_bytes(txid))
-                .is_some_and(|held| held.proven.is_none());
-            if unproven && !inputs.contains_key(&txid) {
-                written.push(txid);
-                inputs.insert(txid, body.inputs.iter().map(|i| (i.at, i.prev)).collect());
-            }
-        }
-        let mut seen: HashSet<Hash32> = HashSet::new();
-        for start in written {
-            let mut stack = vec![(start, false)];
-            while let Some((txid, creators_done)) = stack.pop() {
-                let Some(spends) = inputs.get(&txid) else {
-                    continue;
-                };
-                if !creators_done {
-                    if seen.insert(txid) {
-                        stack.push((txid, true));
-                        stack.extend(spends.iter().rev().map(|(_, prev)| (*prev, false)));
+            let mut read = match element {
+                Element::Bump(_) => continue,
+                Element::TxidOnly { txid, .. } => Some(txid),
+                Element::Tx {
+                    offset,
+                    txid,
+                    bump_index,
+                    body,
+                } => {
+                    // A 64-byte transaction's path proves it not.
+                    let proven = bump_index.is_some() && body.raw.len() != 64;
+                    if proven || done.contains(&txid) {
+                        Some(txid)
+                    } else {
+                        let spends: Vec<_> = body.inputs.iter().map(|i| (i.at, i.prev)).collect();
+                        let mut missing = 0;
+                        for (_, prev) in spends.iter().filter(|(_, prev)| !done.contains(prev)) {
+                            waiting.entry(*prev).or_default().push(offset);
+                            missing += 1;
+                        }
+                        held.insert(offset, (txid, spends, missing));
+                        if missing == 0 {
+                            ready.insert(offset);
+                        }
+                        None
                     }
+                }
+            };
+            loop {
+                if let Some(txid) = read.take().filter(|txid| done.insert(*txid)) {
+                    for at in waiting.remove(&txid).unwrap_or_default() {
+                        if let Some((_, _, missing)) = held.get_mut(&at) {
+                            *missing -= 1;
+                            if *missing == 0 {
+                                ready.insert(at);
+                            }
+                        }
+                    }
+                }
+                let Some((txid, spends, _)) = ready.pop_first().and_then(|at| held.remove(&at))
+                else {
+                    break;
+                };
+                if done.contains(&txid) {
                     continue;
                 }
-                let met = match stop {
-                    Some((stopped, met)) if stopped == txid => met,
-                    _ => usize::MAX,
-                };
+                let stopped = stop.filter(|(stopped, _)| *stopped == txid);
+                let met = stopped.map_or(usize::MAX, |(_, met)| met);
                 for (vin, (at, prev)) in spends.iter().enumerate().take(met) {
                     if let Some(height) = before(prev) {
                         return Some(Verdict::NotJudged {
@@ -538,9 +561,10 @@ impl Bundle {
                         });
                     }
                 }
-                if stop.is_some_and(|(stopped, _)| stopped == txid) {
+                if stopped.is_some() {
                     return None;
                 }
+                read = Some(txid);
             }
         }
         None

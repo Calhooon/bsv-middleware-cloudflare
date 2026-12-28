@@ -613,6 +613,145 @@ async fn a_payment_with_an_unproven_confiscation_transaction_is_not_judged() {
     );
 }
 
+/// A payment that writes a transaction ahead of one it spends is judged in
+/// the order its creators are read, proven ones too: the first spend met,
+/// refused or of a coin proven before Genesis, is the answer.
+#[tokio::test]
+async fn a_payment_written_out_of_order_is_answered_at_the_first_spend_its_creators_allow() {
+    use payment::{ANY_ERA, GENESIS, NOW};
+    const FALSE: &[u8] = &[0x00];
+    const COINS: u64 = 10 * PRICE;
+    let proven = |height, lock| Written::proven(height, vec![(COINS, lock)]);
+    let over = |spends| Written::over(spends, vec![(2 * PRICE, &ANY_ERA[..])]);
+    // 0 is proven before Genesis, 1 holds a coin whose script fails, 2 one
+    // whose script passes.
+    let coins = [
+        proven(GENESIS - 1, &ANY_ERA[..]),
+        proven(950_000, FALSE),
+        proven(950_001, &ANY_ERA[..]),
+    ];
+    let with = |first, second| {
+        let mut txs = coins.to_vec();
+        txs.extend([
+            over(first),
+            over(second),
+            Written::over(vec![(3, 0), (4, 0)], vec![]),
+        ]);
+        // 3 is written ahead of 2, which it spends.
+        written(&txs, &[0, 1, 3, 4, 2, 5])
+    };
+    // 3 waits for 2 and fails; 4, over the coin before Genesis, is met first.
+    let case = with(vec![(1, 0), (2, 0)], vec![(0, 0)]).case("met first", Some(NOW));
+    let answer = every_door(&case.bytes, 0, PRICE, &case.roots, Ok(case.tip), None).await;
+    let Err(bsv_middleware_core::PaymentVerdict::Unverifiable { reason }) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(
+        reason.node_answer().expect("a spend's answer").data(),
+        serde_json::json!({
+            "code": "ERR_NOT_JUDGED", "cause": "beforeGenesis",
+            "txid": hex::encode(txid_at(&case.bytes, 3)), "input": 0
+        })
+    );
+    // 3, over the coin before Genesis, waits for 2; 4 fails and is met first.
+    let case = with(vec![(0, 0), (2, 0)], vec![(1, 0)]).case("met after", Some(NOW));
+    let named = hex::encode(txid_at(&case.bytes, 3));
+    let answer = every_door(&case.bytes, 0, PRICE, &case.roots, Ok(case.tip), None).await;
+    assert_eq!(class_of(&answer).to_string(), "refused");
+    let Err(bsv_middleware_core::PaymentVerdict::Unverifiable { reason }) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(
+        reason.node_answer().expect("a spend's answer").txid,
+        named,
+        "{answer:?}"
+    );
+}
+
+/// A transaction of a payment [`written`]: the height of its proof, if it
+/// carries one; the coins it spends, each a transaction of the payment and an
+/// output of it; and its outputs, none for the subject, which pays the server.
+#[derive(Clone)]
+struct Written {
+    proven: Option<u32>,
+    spends: Vec<(usize, u32)>,
+    outputs: Vec<(u64, Vec<u8>)>,
+}
+
+impl Written {
+    fn proven(height: u32, outputs: Vec<(u64, &[u8])>) -> Self {
+        Self {
+            proven: Some(height),
+            ..Self::over(vec![], outputs)
+        }
+    }
+    fn over(spends: Vec<(usize, u32)>, outputs: Vec<(u64, &[u8])>) -> Self {
+        let outputs = outputs.into_iter().map(|(v, l)| (v, l.to_vec()));
+        Self {
+            proven: None,
+            spends,
+            outputs: outputs.collect(),
+        }
+    }
+}
+
+/// The payment of `txs` (each after those it spends, the subject last), its
+/// transactions written in `order`.
+fn written(txs: &[Written], order: &[usize]) -> payment::Built {
+    use bsv_sdk::primitives::{sha256d, to_var_int};
+    use payment::{raw_tx, server_script, ANY_ERA};
+    let (mut bumps, mut roots) = (vec![], vec![]);
+    let (mut entries, mut ids) = (Vec::<Vec<u8>>::new(), Vec::<[u8; 32]>::new());
+    let mut subject = vec![];
+    for (k, tx) in txs.iter().enumerate() {
+        let inputs: Vec<_> = if tx.spends.is_empty() {
+            vec![([0xA0 + k as u8; 32], 0, vec![])]
+        } else {
+            let spent = tx.spends.iter();
+            spent.map(|(t, vout)| (ids[*t], *vout, vec![])).collect()
+        };
+        let outputs = if tx.outputs.is_empty() {
+            vec![(PRICE, server_script())]
+        } else {
+            // One output more keeps the transaction off 64 bytes.
+            let mut outputs = tx.outputs.clone();
+            outputs.push((0, ANY_ERA.to_vec()));
+            outputs
+        };
+        let raw = raw_tx(1, &inputs, &outputs);
+        let id = sha256d(&raw);
+        let mut entry = vec![0];
+        if let Some(height) = tx.proven {
+            entry = vec![1, roots.len() as u8];
+            bumps.extend(to_var_int(u64::from(height)));
+            bumps.extend([1, 1, 0, 2]);
+            bumps.extend(id);
+            let mut shown = id;
+            shown.reverse();
+            roots.push((height, hex::encode(shown)));
+        }
+        entry.extend(&raw);
+        entries.push(entry);
+        ids.push(id);
+        subject = raw;
+    }
+    let mut bytes = 0x0101_0101u32.to_le_bytes().to_vec();
+    bytes.extend(sha256d(&subject));
+    bytes.extend(0xEFBE_0002u32.to_le_bytes());
+    bytes.push(roots.len() as u8);
+    bytes.extend(bumps);
+    bytes.push(order.len() as u8);
+    for k in order {
+        bytes.extend(&entries[*k]);
+    }
+    payment::Built {
+        bytes,
+        subject,
+        lock: vec![],
+        roots,
+    }
+}
+
 /// A payment of two inputs, each a coin of its own transaction: the height
 /// that transaction is proven at and the coin's lock.
 fn over_two(first: (u32, &[u8]), second: (u32, &[u8])) -> payment::Built {
