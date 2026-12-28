@@ -15,7 +15,7 @@ Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes 
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
 The crates set no work bound themselves; the run of every script is held to
-`DEFAULT_STACK_MEMORY_LIMIT` (2,000,000) bytes, one budget for all it holds, unless the
+`DEFAULT_STACK_MEMORY_LIMIT` (3,000,000) bytes, one budget for all it holds, unless the
 host names another figure; bsv-rs advisory GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB
 isolate is 8,000,000.
 
@@ -32,7 +32,7 @@ the description to give the payer, with the way out:
 
 > Not judged: this host declined memory for the script of input 1 of transaction
 > \<txid\>, an unproven transaction in this payment's BEEF (the payment itself or one
-> of its ancestors). This host's memory bound is 2000000 bytes for one script's run: a
+> of its ancestors). This host's memory bound is 3000000 bytes for one script's run: a
 > bound of this host, not a rule of the chain, and no verdict on the payment. Present this
 > payment again once transaction \<txid\> has its proof; do not pay a second time for it.
 

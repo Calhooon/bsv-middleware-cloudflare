@@ -248,7 +248,7 @@ use bsv_sdk::block::BlockHeader;
 use serde::Deserialize;
 
 /// The memory budget every verifying function of this adapter
-/// holds the run of each script to unless the host names another: 2,000,000
+/// holds the run of each script to unless the host names another: 3,000,000
 /// bytes, well under the 8,000,000 that bsv-rs advisory GHSA-7vx5-cf5p-5c48
 /// names as the ceiling for a 128 MB Workers isolate (a sixteenth of its
 /// memory), since a Worker holds the request and its own state beside the

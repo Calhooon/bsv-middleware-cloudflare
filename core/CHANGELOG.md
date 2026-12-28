@@ -11,11 +11,12 @@ The crate moves to the key library's 0.12 line.
   the library's types are in the crate's public signatures.
 - A payment that spends a coin proven before Genesis is refused as not judged (`beforeGenesis`), naming the transaction
   that spends it and the input.
-- `DEFAULT_STACK_MEMORY_LIMIT` is 2,000,000 bytes. It is one budget for all a script's run holds: both stacks, a step's
+- `DEFAULT_STACK_MEMORY_LIMIT` is 3,000,000 bytes. It is one budget for all a script's run holds: both stacks, a step's
   working memory, the copies a signature check makes of the script, and 32 bytes for each of the script's chunks (16 on
   wasm32). An unproven spend of a coin that carries an inscription as large as a payment of 614,400 bytes can have is
-  judged under it, its content in one push or in pushes of 520 bytes. A decline's sentence says the figure is for one
-  script's run; its code and its fields stay.
+  judged under it, its content in one push or in pushes of 520 bytes, and so is one whose script keeps that content on
+  the stack through the signature check. A decline's sentence says the figure is for one script's run; its code and its
+  fields stay.
 - A work limit a host names stays the host's. Each byte a script pushes is charged to it, each signature check at least
   188 units, `OP_ROLL` its depth and `OP_IFDUP` the bytes it reads: a one-input P2PKH spend is 694 units. A host
   measures its own payments on this line before it sets a tighter figure.

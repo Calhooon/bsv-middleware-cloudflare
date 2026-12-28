@@ -405,6 +405,10 @@ const HOSTILE_WORK_DONE: &str = "work_done: 360181 }";
 /// A memory budget the hostile body's script fits in.
 const HOSTILE_MEMORY: Option<usize> = Some(8_000_000);
 
+/// The fewest checks at which the hostile body's script is past the default
+/// memory budget, by one byte: 3,000,001 bytes on the budget's count.
+const HOSTILE_OVER_THE_DEFAULT: usize = 14_702;
+
 #[tokio::test]
 async fn honest_p2pkh_verifies_at_its_smallest_limit_and_declines_one_under() {
     let n = HONEST_SMALLEST_LIMIT;
@@ -458,13 +462,25 @@ async fn hostile_body_declines_at_one_million() {
         .unwrap_err()
         .is_size_decline());
     let figure = Some(2 * 1024 * 1024);
-    // The default memory budget counts the script's 30,002 chunks and the
-    // copies a signature check makes of it: it declines the body first.
-    assert!(run_reading(&p, Some(1_000_000), None, figure)
-        .await
-        .unwrap()
-        .unwrap_err()
-        .is_memory_decline());
+    // The default memory budget counts the script's chunks and the copies a
+    // signature check makes of it: it declines the longer body first, and one
+    // check fewer is within it, read to the work decline.
+    for (checks, memory) in [
+        (HOSTILE_OVER_THE_DEFAULT, true),
+        (HOSTILE_OVER_THE_DEFAULT - 1, false),
+    ] {
+        let (p, _) = hostile(checks);
+        let word = run_reading(&p, Some(1_000_000), None, figure)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(word.is_memory_decline(), memory, "{checks}: {word:?}");
+        assert!(
+            memory
+                || matches!(&word, PaymentVerdict::Unverifiable { reason } if reason.is_work_decline()),
+            "{checks}: {word:?}"
+        );
+    }
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
         let start = std::time::Instant::now();
@@ -910,12 +926,22 @@ fn duplicating(element: u32) -> Payment {
 /// `before`: an `OP_0 OP_IF .. OP_ENDIF` envelope of one push, then the
 /// P2PKH; `after`: the P2PKH, then the envelope; `pushes`: the envelope
 /// first, its content in pushes of 520 bytes; `dropped`: the content pushed
-/// and dropped, then the P2PKH.
+/// and dropped, then the P2PKH. One more, [`HELD`], keeps the content on the
+/// stack through the signature check and drops it last.
 const INSCRIPTIONS: [&str; 4] = ["before", "after", "pushes", "dropped"];
+const HELD: &str = "held";
 
 fn inscription_lock(form: &str, content: usize, pubkey: &[u8]) -> Vec<u8> {
     let content = vec![0x61; content];
     let mut data = Script::new();
+    if form == HELD {
+        // The content under the signature and the key (OP_ROT twice), the
+        // P2PKH, then OP_NIP.
+        data.write_bin(&content)
+            .write_opcode(0x7b)
+            .write_opcode(0x7b);
+        return [data.to_binary(), p2pkh(pubkey), vec![0x77]].concat();
+    }
     if form == "dropped" {
         data.write_bin(&content).write_opcode(0x75);
     } else {
@@ -1005,10 +1031,10 @@ fn inscribed(form: &str, len: usize) -> Payment {
     panic!("{form}: no payment of {len} bytes");
 }
 
-/// Peak `2 * (999_873 + 32) + 6 * 32 = 2_000_002` bytes on the budget's count
+/// Peak `2 * (1_499_873 + 32) + 6 * 32 = 3_000_002` bytes on the budget's count
 /// (each element's bytes and 32 bytes of its own, and 32 bytes for each of
 /// the script's six chunks): past the default by two.
-const OVER_THE_DEFAULT: u32 = 999_873;
+const OVER_THE_DEFAULT: u32 = 1_499_873;
 
 async fn run_with_memory(
     p: &Payment,
@@ -1040,8 +1066,8 @@ fn assert_memory_decline(word: &PaymentVerdict) {
             PaymentVerdict::Unverifiable {
                 reason: bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
                     input: Some(0),
-                    budget: 2_000_000,
-                    attempted: 2_000_002,
+                    budget: 3_000_000,
+                    attempted: 3_000_002,
                     ..
                 }
             }
@@ -1054,7 +1080,7 @@ fn assert_memory_decline(word: &PaymentVerdict) {
     assert!(
         reason.contains(
             "Not judged: this host declined memory for the script of input 0 of transaction "
-        ) && reason.contains("This host's memory bound is 2000000 bytes for one script's run"),
+        ) && reason.contains("This host's memory bound is 3000000 bytes for one script's run"),
         "{reason}"
     );
 }
@@ -1108,8 +1134,8 @@ fn assert_not_judged(
 }
 
 #[test]
-fn the_default_stack_memory_limit_is_two_million_bytes() {
-    assert_eq!(bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT, 2_000_000);
+fn the_default_stack_memory_limit_is_three_million_bytes() {
+    assert_eq!(bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT, 3_000_000);
 }
 
 #[tokio::test]
@@ -1151,19 +1177,19 @@ async fn a_spend_past_the_default_memory_budget_is_declined_by_every_door() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies() {
-    // Peak 2,000,000 bytes on the budget's count: at the budget, not past it.
-    let p = duplicating(999_872);
+    // Peak 3,000,000 bytes on the budget's count: at the budget, not past it.
+    let p = duplicating(1_499_872);
     assert!(verifies(&p, None).await);
 }
 
 #[tokio::test]
 async fn a_budget_the_host_names_larger_admits_the_same_spend() {
     let p = duplicating(OVER_THE_DEFAULT);
-    for limit in [2_000_002, 8_000_000, 32_000_000] {
+    for limit in [3_000_002, 8_000_000, 32_000_000] {
         let verified = run_with_memory(&p, Some(limit)).await.unwrap().unwrap();
         assert_eq!(verified.satoshis, p.required);
     }
-    let word = run_with_memory(&p, Some(2_000_001))
+    let word = run_with_memory(&p, Some(3_000_001))
         .await
         .unwrap()
         .unwrap_err();
@@ -1172,7 +1198,7 @@ async fn a_budget_the_host_names_larger_admits_the_same_spend() {
             word,
             PaymentVerdict::Unverifiable {
                 reason: bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
-                    budget: 2_000_001,
+                    budget: 3_000_001,
                     ..
                 }
             }
@@ -1210,11 +1236,21 @@ async fn an_unproven_spend_of_the_largest_inscription_is_judged_at_the_default()
     }
 }
 
+/// A payment of the largest size whose script keeps its content on the stack
+/// through the signature check is judged at the default memory budget.
+#[tokio::test]
+async fn the_largest_payment_whose_script_holds_its_content_through_the_signature_check_is_judged_at_the_default(
+) {
+    let p = inscribed(HELD, bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT);
+    let verified = run(&p, None).await.unwrap();
+    assert_eq!(verified.unwrap().satoshis, p.required);
+}
+
 /// The locks of the three memory resources, each past the default budget by
 /// a byte or two, and of a script that judges false. `Stack`: one element of
-/// 999,873 bytes and its copy (2,000,002 on the budget's count). `AltStack`:
-/// two elements of 999,825 bytes, each moved to the alt stack (2,000,002).
-/// `ElementSize`: one element of 2,000,001 bytes, declined before it is
+/// 1,499,873 bytes and its copy (3,000,002 on the budget's count). `AltStack`:
+/// two elements of 1,499,825 bytes, each moved to the alt stack (3,000,002).
+/// `ElementSize`: one element of 3,000,001 bytes, declined before it is
 /// built. `false`: `OP_0`, a script that runs and
 /// judges false.
 fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
@@ -1222,29 +1258,29 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
     let attempted = match resource {
         "Stack" => {
             lock.write_opcode(0x00)
-                .write_number(999_873)
+                .write_number(1_499_873)
                 .write_opcode(0x80)
                 .write_opcode(0x76)
                 .write_opcode(0x6d);
-            2_000_002
+            3_000_002
         }
         "AltStack" => {
             for _ in 0..2 {
                 lock.write_opcode(0x00)
-                    .write_number(999_825)
+                    .write_number(1_499_825)
                     .write_opcode(0x80)
                     .write_opcode(0x6b);
             }
-            2_000_002
+            3_000_002
         }
         "ElementSize" => {
             lock.write_opcode(0x00)
-                .write_number(2_000_001)
+                .write_number(3_000_001)
                 .write_opcode(0x80)
                 .write_opcode(0x75);
             // The budget's count: the element's bytes and 32 of its own, and
             // 32 for each of the script's five chunks.
-            2_000_193
+            3_000_193
         }
         "false" => {
             lock.write_opcode(0x00);
@@ -1383,19 +1419,19 @@ async fn each_memory_resource_is_not_judged_and_names_its_transaction_at_every_d
             .unwrap(),
         ];
         for word in &words {
-            assert_not_judged(word, &txid, &resource, 2_000_000, attempted);
+            assert_not_judged(word, &txid, &resource, 3_000_000, attempted);
         }
         // The budget in force is the one the host names.
-        let word = run_with_memory(&p, Some(1_999_999))
+        let word = run_with_memory(&p, Some(2_999_999))
             .await
             .unwrap()
             .unwrap_err();
-        assert_not_judged(&word, &txid, &resource, 1_999_999, attempted);
+        assert_not_judged(&word, &txid, &resource, 2_999_999, attempted);
         // A budget that admits it runs the same spend to its proof.
         // (On the budget's count the alt stack's two elements, the chunks and
-        // the final OP_1 are one budget, 2,000,035 bytes; the one large
-        // element and its script's chunks are 2,000,193.)
-        let admitted = run_with_memory(&p, Some(2_000_200)).await.unwrap();
+        // the final OP_1 are one budget, 3,000,035 bytes; the one large
+        // element and its script's chunks are 3,000,193.)
+        let admitted = run_with_memory(&p, Some(3_000_200)).await.unwrap();
         assert!(admitted.is_ok(), "{resource}: {admitted:?}");
     }
 }
