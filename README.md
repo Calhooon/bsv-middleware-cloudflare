@@ -291,7 +291,8 @@ refused after (`ERR_REPLAYED_REQUEST`). What each store holds of that is under
 Core callers add `work_limit: None` to `verify_brc29_payment` and
 `verify_brc29_payment_verified`. `verify_brc29_payment_stream` takes an
 `AsyncByteSource`; `SliceSource` is the bounded-chunk slice wrapper.
-Implement `HeaderService::mining_tip` for finality and coinbase maturity.
+Implement `HeaderService::mining_tip` for finality and the maturity of a coin of a coinbase or a
+confiscation transaction.
 Missing context is a server-side `MiningContextUnavailable`, never a guessed verdict.
 
 The adapter keeps its existing verify signatures with no budget. Read

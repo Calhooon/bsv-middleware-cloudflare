@@ -22,8 +22,10 @@ Both crates move to the key library's 0.12 line.
   188 units, `OP_ROLL` its depth and `OP_IFDUP` the bytes it reads: a one-input P2PKH spend is 694 units. A host
   measures its own payments on this line before it sets a tighter figure.
 - A payment with an unproven confiscation transaction (its first output's script begins `00 6a 04 63 66 74 78`) is not
-  judged (`other`, 422 `ERR_NOT_JUDGED` at the adapter): present it again with that transaction's proof. A spend of a
-  proven one's coin under 1,000 blocks deep is answered the same, and 503 where the header service gives no tip.
+  judged (`other`, 422 `ERR_NOT_JUDGED` at the adapter): present it again with that transaction's proof. A coin
+  of a proven one is judged by its script once it is 1,000 blocks deep, by the tip the check asks the header service for.
+  One less deep is not judged (`other`, 422): present the payment again when it is. With no tip from the header service
+  the answer is 503 `ERR_HEADER_SERVICE_UNAVAILABLE`.
 
 ## Core 0.5.4 and adapter 0.8.5 - 2026-12-24
 

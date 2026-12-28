@@ -175,7 +175,8 @@ the other differences.
 Core callers add `work_limit: None` to `verify_brc29_payment` and
 `verify_brc29_payment_verified`. `verify_brc29_payment_stream` takes an
 `AsyncByteSource`; `SliceSource` is the bounded-chunk slice wrapper.
-Implement `HeaderService::mining_tip` for finality and coinbase maturity.
+Implement `HeaderService::mining_tip` for finality and the maturity of a coin of a coinbase or a
+confiscation transaction.
 Missing context is a server-side `MiningContextUnavailable`, never a guessed verdict.
 
 The adapter keeps its existing verify signatures with no budget. Read
@@ -256,7 +257,7 @@ header is asked. The check never rewrites a payer's bytes. The same holds at `ve
    that differs from its header is `RootMismatch`; one the service could not answer is `Unverifiable` with
    `HeaderLookupFailed { height, .. }`, a refusal (fail closed, by the rule adopted 2026-10-08: an unchecked root is
    not evidence);
-4. the tip, only where it can move the spend's era or where a lock time or a coinbase's depth needs it;
+4. the tip, only where it can move the spend's era or where a lock time or a coin's depth needs it;
 5. the scripts, under the node's standard word: a spend judged and refused is `SpendRefused { txid, input, .. }`; one
    not judged (this host's memory or work bound, a coin's era not settled, a parent the payment gives by its id
    alone) is `MemoryNotJudged`, `WorkNotJudged` or `NotJudged`, never a refusal; all taken is `Verified`. A refused

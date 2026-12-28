@@ -1702,7 +1702,7 @@ where
 ///   2. every merkle root, lowest height first, matches the block header the
 ///      service answers;
 ///   3. the tip, only where it can move the spend's era or where a lock time
-///      or a coinbase's depth needs it;
+///      or a coin's depth needs it;
 ///   4. the scripts: every unproven transaction spends the parent outputs the
 ///      BEEF carries, under the node's standard word.
 ///

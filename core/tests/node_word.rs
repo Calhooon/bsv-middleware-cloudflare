@@ -613,6 +613,56 @@ async fn a_payment_with_an_unproven_confiscation_transaction_is_not_judged() {
     );
 }
 
+/// A coin of a proven confiscation transaction matures 1,000 blocks deep, and
+/// the check asks the header service for the tip that settles it: a coin that
+/// deep is judged by its script; one less deep is not judged, naming the
+/// spend; with no tip to be had the answer is the header service's.
+#[tokio::test]
+async fn a_coin_of_a_proven_confiscation_transaction_is_judged_by_the_tip() {
+    use bsv_middleware_core::PaymentVerdict;
+    const CONFISCATION: &[u8] = &[0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78];
+    const TRUE: &[u8] = &payment::ANY_ERA;
+    const FALSE: &[u8] = &[0x00];
+    for height in [800_000, 950_000] {
+        // The confiscation transaction, and the subject over its output 1.
+        let spends = |lock| {
+            let txs = [
+                Written::proven(height, vec![(0, CONFISCATION), (PRICE, lock)]),
+                Written::over(vec![(0, 1)], vec![]),
+            ];
+            written(&txs, &[0, 1])
+        };
+        let ask = |built: payment::Built, tip| async move {
+            let case = built.case("a confiscation transaction's coin", None);
+            every_door(&case.bytes, 0, PRICE, &case.roots, tip, None).await
+        };
+        // The next block is the coin's 1,000th.
+        let deep = height + 999;
+        let class = |answer| class_of(&answer).to_string();
+        assert_eq!(class(ask(spends(TRUE), Ok(Some(deep))).await), "taken");
+        assert_eq!(class(ask(spends(FALSE), Ok(Some(deep))).await), "refused");
+        let named = hex::encode(txid_at(&spends(TRUE).bytes, 1));
+        for (tip, cause, server_side) in [
+            (Ok(Some(deep - 1)), "other", false),
+            (Ok(None), "needsTip", true),
+            (Err(()), "needsTip", true),
+        ] {
+            let answer = ask(spends(TRUE), tip).await;
+            let Err(PaymentVerdict::Unverifiable { reason }) = &answer else {
+                panic!("{height} {tip:?}: {answer:?}");
+            };
+            assert_eq!(
+                reason.node_answer().expect("a spend's answer").data(),
+                serde_json::json!({
+                    "code": "ERR_NOT_JUDGED", "cause": cause, "txid": named, "input": 0
+                }),
+                "{height} {tip:?}"
+            );
+            assert_eq!(reason.is_server_side(), server_side, "{height} {tip:?}");
+        }
+    }
+}
+
 /// A payment that writes a transaction ahead of one it spends is judged in
 /// the order its creators are read, proven ones too: the first spend met,
 /// refused or of a coin proven before Genesis, is the answer.

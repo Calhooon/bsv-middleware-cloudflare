@@ -85,7 +85,7 @@ pub const BEFORE_GENESIS: &str = "beforeGenesis";
 pub const WORK_BUDGET: &str = "workBudget";
 /// `data.cause`: a run past the memory budget.
 pub const MEMORY_BUDGET: &str = "memoryBudget";
-/// `data.cause`: a lock time or a coinbase's depth that only a tip settles,
+/// `data.cause`: a lock time or a coin's depth that only a tip settles,
 /// with no tip.
 pub const NEEDS_TIP: &str = "needsTip";
 /// `data.cause`: anything else this check did not judge.
@@ -603,21 +603,23 @@ impl Bundle {
     }
 
     /// Whether only a tip settles something here: an unproven transaction
-    /// with a lock time in force, or a proven coinbase beside an unproven
-    /// transaction.
+    /// with a lock time in force, or a proven transaction whose coins mature
+    /// by depth (a coinbase, a confiscation transaction) beside an unproven
+    /// one.
     pub(crate) fn needs_tip(&self) -> bool {
-        let coinbase = self.0.values().any(|h| {
+        let matures = self.0.values().any(|h| {
             h.proven.is_some()
-                && h.tx.inputs().len() == 1
-                && h.tx.inputs()[0].source_output_index == u32::MAX
-                && h.tx.inputs()[0].source_txid.is_none_or(|t| t.is_null())
+                && (is_confiscation(&h.tx)
+                    || h.tx.inputs().len() == 1
+                        && h.tx.inputs()[0].source_output_index == u32::MAX
+                        && h.tx.inputs()[0].source_txid.is_none_or(|t| t.is_null()))
         });
         let timed = self.0.values().any(|h| {
             h.proven.is_none()
                 && h.tx.lock_time() != 0
                 && h.tx.inputs().iter().any(|i| i.sequence != u32::MAX)
         });
-        timed || (coinbase && self.has_unproven())
+        timed || (matures && self.has_unproven())
     }
 
     /// Every transaction's creator: proven at its proof's height, or
@@ -658,6 +660,17 @@ impl Bundle {
         }
         done
     }
+}
+
+/// Whether `tx` is a confiscation transaction: its first output's script
+/// begins `OP_FALSE OP_RETURN "cftx"`, the reader's own rule.
+fn is_confiscation(tx: &Transaction) -> bool {
+    tx.outputs().first().is_some_and(|output| {
+        output
+            .locking_script
+            .to_binary()
+            .starts_with(&[0x00, 0x6a, 0x04, b'c', b'f', b't', b'x'])
+    })
 }
 
 /// The rule's answer on one input.

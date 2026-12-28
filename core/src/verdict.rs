@@ -83,7 +83,7 @@ pub enum PaymentVerdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UnverifiableReason {
-    /// Header context needed for finality or coinbase maturity was unavailable.
+    /// Header context needed for finality or a coin's maturity was unavailable.
     /// The host must supply a tip; the same payment may be retried. Server-side.
     MiningContextUnavailable {
         /// Byte offset of the contextual check.
@@ -92,7 +92,7 @@ pub enum UnverifiableReason {
         txid: String,
         /// Input if the check names one.
         input: Option<u32>,
-        /// Finality or CoinbaseMaturity.
+        /// Finality, CoinbaseMaturity or ConfiscationMaturity.
         check: String,
     },
     /// The BEEF's bytes are invalid: the stream offset of the byte and one
@@ -454,7 +454,7 @@ impl UnverifiableReason {
                 txid, input, check, ..
             } => {
                 let cause = match check.as_str() {
-                    "Finality" | "CoinbaseMaturity" => w::NEEDS_TIP,
+                    "Finality" | "CoinbaseMaturity" | "ConfiscationMaturity" => w::NEEDS_TIP,
                     _ => w::OTHER,
                 };
                 answer(w::NOT_JUDGED_CODE, Some(cause), txid, input)

@@ -796,10 +796,10 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
         answer.unwrap_or(None)
     };
     let tip = match &bundle {
-        // A lock time or a coinbase's depth: the tip and its median time.
+        // A lock time or a coin's depth: the tip and its median time.
         b if b.needs_tip() => no_older_than(heard(service.mining_tip().await), highest),
         // Only the spend's era: the tip's height alone decides it. No lock
-        // time is in force and no proven coinbase is spent here (the bundle
+        // time is in force and no coin that matures is spent here (the bundle
         // says so, by the reader's own rule), so the reader never reads a
         // median time; it is set to 0, under which a time lock would read as
         // not yet final: a refusal, never a taking.
