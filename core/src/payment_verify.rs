@@ -388,19 +388,12 @@ fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
 /// The memory budget, in bytes, the run of every script at this door is held
 /// to unless the host names another: 3,000,000 bytes.
 ///
-/// bsv-rs advisory GHSA-7vx5-cf5p-5c48 asks a host for a budget at or below a
-/// sixteenth of its memory ceiling (8,000,000 bytes for a 128 MB Workers
-/// isolate), because a script's heaviest arithmetic step momentarily holds
-/// about 13 times the bytes on its stack. A Worker holds the request and its
-/// own state beside the verifier, so this door names a figure well under that
-/// ceiling. An ordinary payment's script holds about a kilobyte. The figure
+/// An ordinary payment's script holds about a kilobyte. The figure
 /// admits an unproven spend of a coin that carries an inscription as large as
 /// a payment of [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes can have, as one push or
 /// in pushes of 520 bytes, and of one whose script keeps that content on the
-/// stack through the signature check: the check holds three times the script
-/// beside what is on the stack.
-/// This door never leaves the budget to bsv-rs's own default. It is one figure for everything a script's
-/// run holds: both stacks, a step's working memory, the copies a signature
+/// stack through the signature check. It is one figure for everything a
+/// script's run holds: both stacks, a step's working memory, the copies a signature
 /// check makes of the script, and 32 bytes for each of the script's chunks (16
 /// on wasm32). An input whose script the interpreter declines
 /// memory for under the budget is not judged:
@@ -450,10 +443,8 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
 
 /// [`verify_brc29_payment_stream`] with the memory budget named by
 /// the host, for a host that needs another figure: `Some(n)` holds every
-/// script's run to `n` bytes (the advisory asks for a figure at or below
-/// a sixteenth of the host's memory ceiling; `n` is passed to bsv-rs as
-/// given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
-/// own default. A decline under the budget is
+/// script's run to `n` bytes (`n` is passed to bsv-rs as given); `None` means
+/// [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's own default. A decline under the budget is
 /// [`Unverifiable`](PaymentVerdict::Unverifiable) with
 /// [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged)
 /// ([`PaymentVerdict::is_memory_decline`]): not judged at this host's bound,

@@ -7,9 +7,8 @@ patch versions are additive unless a line below says otherwise.
 
 Both crates move to the key library's 0.12 line.
 
-- Both crates ask `bsv-rs = "0.12.0"` (caret). The core asks Rust 1.89, the adapter Rust 1.91, the floor of `worker`
-  0.8.7, which its `worker = "0.8"` resolves to. A host moves its own `bsv-rs` requirement to 0.12 with them:
-  the library's types are in the crates' public signatures.
+- Both crates ask `bsv-rs = "0.12.0"` (caret). The core asks Rust 1.89, the adapter Rust 1.91. A host moves its own
+  `bsv-rs` requirement to 0.12 with them: the library's types are in the crates' public signatures.
 - A payment that spends a coin proven before Genesis is refused as not judged (`beforeGenesis`), naming the transaction
   that spends it and the input.
 - `DEFAULT_STACK_MEMORY_LIMIT` is 3,000,000 bytes. It is one budget for all a script's run holds: both stacks, a step's

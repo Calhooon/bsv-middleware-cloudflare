@@ -54,12 +54,11 @@ bsv-middleware-cloudflare = "0.8.1"
 bsv-middleware-core = "0.5.0"
 ```
 
-Both crates require bsv-rs 0.12.0 or a later 0.12 patch (caret). The adapter needs Rust 1.91
-(`worker` 0.8.7's own floor), the core Rust 1.89. Work limits are optional, default `None`. The run of every
+Both crates require bsv-rs 0.12.0 or a later 0.12 patch (caret). The adapter needs Rust 1.91,
+the core Rust 1.89. Work limits are optional, default `None`. The run of every
 script of a payment is held to one memory budget, `DEFAULT_STACK_MEMORY_LIMIT` (3,000,000 bytes: both stacks, a step's
-working memory, the copies a signature check makes of the script, and the script's chunks; bsv-rs advisory
-GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
-and its own state beside the verifier; an ordinary payment's script holds about a kilobyte). An unproven
+working memory, the copies a signature check makes of the script, and the script's chunks; an ordinary payment's script
+holds about a kilobyte). An unproven
 spend of a coin that carries an inscription as large as a payment can have holds 1,843,243 bytes, 1,880,813 with the
 content in pushes of 520 bytes, or 2,457,175 where the script keeps the content on the stack through the signature
 check, and is judged under it. A host that

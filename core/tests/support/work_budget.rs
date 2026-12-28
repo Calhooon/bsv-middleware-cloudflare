@@ -399,7 +399,7 @@ async fn vectors_keep_their_words_with_default_and_fleet_budget() {
 const HONEST_SMALLEST_LIMIT: u64 = 694;
 /// The hostile body's decline text: the four opcodes before its opening
 /// signature check, the 175 bytes they push and the 360,002-byte scriptCode
-/// that check builds (measured, the same in each run).
+/// that check builds.
 const HOSTILE_WORK_DONE: &str = "work_done: 360181 }";
 
 /// A memory budget the hostile body's script fits in.

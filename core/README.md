@@ -16,8 +16,7 @@ A script declined under a work bound the host names is the host's `Unverifiable`
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
 The crates set no work bound themselves; the run of every script is held to
 `DEFAULT_STACK_MEMORY_LIMIT` (3,000,000) bytes, one budget for all it holds, unless the
-host names another figure; bsv-rs advisory GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB
-isolate is 8,000,000.
+host names another figure.
 
 A script this host declines memory for under that budget is **not judged**: the
 budget is the host's memory bound, not a rule of the chain, and the answer is no
