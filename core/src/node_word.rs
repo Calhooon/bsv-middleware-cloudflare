@@ -491,11 +491,18 @@ impl Bundle {
         {
             return None;
         }
-        // The transactions read (`done`); each unproven one not judged yet,
-        // by where it is written, with how many of its inputs' creators are
-        // not read; who waits on each; and those that wait on none.
+        /// An unproven transaction not judged yet: its inputs, each by where
+        /// it is written and the transaction it spends, and how many of those
+        /// are not read.
+        struct Unjudged {
+            txid: Hash32,
+            spends: Vec<(u64, Hash32)>,
+            missing: usize,
+        }
+        // The transactions read (`done`); those not judged, by where each is
+        // written; who waits on each; and those that wait on none.
         let mut done: HashSet<Hash32> = HashSet::new();
-        let mut held: HashMap<u64, (Hash32, Vec<(u64, Hash32)>, usize)> = HashMap::new();
+        let mut held: HashMap<u64, Unjudged> = HashMap::new();
         let mut waiting: HashMap<Hash32, Vec<u64>> = HashMap::new();
         let mut ready: BTreeSet<u64> = BTreeSet::new();
         let mut decoder = BeefDecoder::new();
@@ -520,7 +527,14 @@ impl Bundle {
                             waiting.entry(*prev).or_default().push(offset);
                             missing += 1;
                         }
-                        held.insert(offset, (txid, spends, missing));
+                        held.insert(
+                            offset,
+                            Unjudged {
+                                txid,
+                                spends,
+                                missing,
+                            },
+                        );
                         if missing == 0 {
                             ready.insert(offset);
                         }
@@ -531,15 +545,16 @@ impl Bundle {
             loop {
                 if let Some(txid) = read.take().filter(|txid| done.insert(*txid)) {
                     for at in waiting.remove(&txid).unwrap_or_default() {
-                        if let Some((_, _, missing)) = held.get_mut(&at) {
-                            *missing -= 1;
-                            if *missing == 0 {
+                        if let Some(tx) = held.get_mut(&at) {
+                            tx.missing -= 1;
+                            if tx.missing == 0 {
                                 ready.insert(at);
                             }
                         }
                     }
                 }
-                let Some((txid, spends, _)) = ready.pop_first().and_then(|at| held.remove(&at))
+                let Some(Unjudged { txid, spends, .. }) =
+                    ready.pop_first().and_then(|at| held.remove(&at))
                 else {
                     break;
                 };
