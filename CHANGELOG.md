@@ -26,6 +26,9 @@ Both crates move to the key library's 0.12 line.
   of a proven one is judged by its script once it is 1,000 blocks deep, by the tip the check asks the header service for.
   One less deep is not judged (`other`, 422): present the payment again when it is. With no tip from the header service
   the answer is 503 `ERR_HEADER_SERVICE_UNAVAILABLE`.
+- A handshake message at `/.well-known/auth`, and a storage server's reply to one, may carry `signature` and `payload` as
+  an object of numbered members (`{"0":48,"1":69}`, JSON's form of a `Uint8Array`) as well as an array. The signature is
+  verified over the same bytes.
 
 ## Core 0.5.4 and adapter 0.8.5 - 2026-12-24
 

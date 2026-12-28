@@ -3701,6 +3701,54 @@ mod tests {
         );
     }
 
+    /// A handshake message whose `signature` or `payload` is written as an
+    /// object of numbered members (what JSON makes of a `Uint8Array`) is read
+    /// as the array of the same bytes is: with a right signature it is taken,
+    /// with a wrong one it gets the array form's refusal.
+    #[tokio::test]
+    async fn a_handshake_message_with_its_bytes_as_numbered_members_is_read_as_the_array_is() {
+        use serde_json::{json, Value};
+        let numbered = |bytes: &Value| {
+            let members = bytes.as_array().unwrap().iter().enumerate();
+            Value::Object(members.map(|(i, b)| (i.to_string(), b.clone())).collect())
+        };
+        let text = certificate_response_from_a_peer(client_certificate(None)).await;
+        let sent = serde_json::from_str::<Value>(&text).unwrap()["signature"].clone();
+        // The certificates' text is signed: the members are written in place.
+        let array = format!("\"signature\":{sent}");
+        assert_eq!(text.matches(&array).count(), 1, "{text}");
+        let with =
+            |signature: &Value| text.replacen(&array, &format!("\"signature\":{signature}"), 1);
+        assert!(matches!(
+            door_reads_certificate_response(&with(&numbered(&sent))).await,
+            Ok(CertificateJudgement::Received { .. })
+        ));
+        let mut wrong = sent.clone();
+        let last = wrong.as_array().unwrap().len() - 1;
+        wrong[last] = json!(wrong[last].as_u64().unwrap() ^ 1);
+        let refusals = [
+            door_reads_certificate_response(&with(&wrong)).await,
+            door_reads_certificate_response(&with(&numbered(&wrong))).await,
+        ]
+        .map(|answer| match answer {
+            Err(refusal @ AuthCloudflareError::InvalidAuthentication(_)) => refusal.to_string(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(
+            !refusals[0].contains("Invalid auth message"),
+            "{refusals:?}"
+        );
+        // `payload`, in both forms.
+        let read = |payload: Value| {
+            let text = format!("{},\"payload\":{payload}}}", &text[..text.len() - 1]);
+            serde_json::from_str::<AuthMessage>(&text).unwrap().payload
+        };
+        let payload = json!([7, 0, 255]);
+        assert_eq!(read(payload.clone()), Some(vec![7, 0, 255]));
+        assert_eq!(read(numbered(&payload)), Some(vec![7, 0, 255]));
+    }
+
     #[tokio::test]
     async fn a_multipart_request_signed_by_its_media_type_alone_authenticates() {
         // A client that signs a multipart content type by its media type
