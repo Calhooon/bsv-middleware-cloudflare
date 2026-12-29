@@ -26,3 +26,7 @@ getrandom = { version = "0.2", features = ["js"] }
 opt-level = "s"
 
 [workspace]
+
+# The key library by its commit; this section goes when the release is on the registry.
+[patch.crates-io]
+bsv-rs = { git = "https://github.com/Calhooon/bsv-rs", rev = "22b9b9a60bba1a00340b1be92511b9dbd9b35edc" }
