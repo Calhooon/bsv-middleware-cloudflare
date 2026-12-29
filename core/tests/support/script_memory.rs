@@ -1,16 +1,15 @@
 //! The memory a script's run is allowed by default
-//! (`default_stack_memory_limit`), checked by payments built here: which
-//! scripts it admits at the largest payment a door reads, where it declines,
-//! and the two counts of the library it is made of. One set of checks for
-//! both targets: `core/tests/script_memory.rs` runs it natively and
-//! `tests/workerd` in an isolate.
+//! (`DEFAULT_STACK_MEMORY_LIMIT`), checked by payments built here: which
+//! scripts it admits, up to the largest payment a door reads, and where it
+//! declines. One set of checks for both targets: `core/tests/script_memory.rs`
+//! runs it natively and `tests/workerd` in an isolate.
 
 use bsv_middleware_core::conformance::payment::{
     raw_tx, sender, server_script, Built, NOW, PREFIX, PRICE, SERVER_KEY, SUFFIX,
 };
 use bsv_middleware_core::{
-    default_stack_memory_limit, verify_brc29_payment_stream_with_limits, PaymentVerdict,
-    SliceSource, UnverifiableReason, VerifiedPayment, DEFAULT_PAYMENT_BYTES_LIMIT,
+    verify_brc29_payment_stream_with_limits, PaymentVerdict, SliceSource, UnverifiableReason,
+    VerifiedPayment, DEFAULT_PAYMENT_BYTES_LIMIT, DEFAULT_STACK_MEMORY_LIMIT,
 };
 use bsv_sdk::primitives::bsv::sighash::{
     compute_sighash_dispatched_for_signing, SighashParams, TxInput, TxOutput, SIGHASH_ALL,
@@ -151,20 +150,6 @@ pub async fn judge(p: &Built, memory: Option<usize>) -> Result<VerifiedPayment, 
     .expect("a slice is no fault")
 }
 
-/// The least budget `p` is not declined memory under: what the library counts
-/// at its peak.
-pub async fn counted(p: &Built) -> usize {
-    let (mut under, mut enough) = (0, 128_000_000);
-    while enough - under > 1 {
-        let middle = (under + enough) / 2;
-        match judge(p, Some(middle)).await {
-            Err(word) if word.is_memory_decline() => under = middle,
-            _ => enough = middle,
-        }
-    }
-    enough
-}
-
 /// A form's name, its lock around `n` bytes of content, and whether its spend
 /// is signed.
 pub type Form = (&'static str, fn(usize) -> Vec<u8>, bool);
@@ -195,7 +180,7 @@ fn single_byte_opcodes(n: usize) -> Vec<u8> {
 
 /// Scripts whose spend is taken by default at the largest payment a door
 /// reads.
-pub const FORMS: [Form; 9] = [
+pub const FORMS: [Form; 11] = [
     (
         "an inscription in one push, then P2PKH",
         |n| [envelope(n, n), p2pkh()].concat(),
@@ -257,12 +242,101 @@ pub const FORMS: [Form; 9] = [
         },
         true,
     ),
+    (
+        "two elements of 480,000 bytes held through P2PKH, after single-byte opcodes",
+        |n| [single_byte_opcodes(n), held_through(480_000)].concat(),
+        true,
+    ),
+    (
+        "31,234 empty elements over both stacks, then two of 499,800 bytes held through P2PKH",
+        |n| {
+            let alt = [
+                empties(10_410),
+                vec![0x6b; 31_234],
+                [0x6c, 0x75].repeat(31_234),
+            ]
+            .concat();
+            [
+                single_byte_opcodes(n - alt.len()),
+                alt,
+                held_through(499_800),
+            ]
+            .concat()
+        },
+        true,
+    ),
 ];
 
+/// `OP_0` padded to `n` bytes.
+fn padded(n: usize) -> Vec<u8> {
+    let mut s = Script::new();
+    s.write_opcode(0x00)
+        .write_number(i64::try_from(n).expect("a script number"))
+        .write_opcode(0x80);
+    s.to_binary()
+}
+
+/// Four empty elements, then three more for each of `n` `OP_3DUP`.
+fn empties(n: usize) -> Vec<u8> {
+    [vec![0x00, 0x76, 0x6e], vec![0x6f; n]].concat()
+}
+
+/// An element of `n` bytes and its copy under the signature and the key by
+/// `OP_2SWAP`, the P2PKH check, and the two dropped.
+fn held_through(n: usize) -> Vec<u8> {
+    [padded(n), vec![0x76, 0x72], p2pkh(), vec![0x77, 0x77]].concat()
+}
+
+/// Scripts of a few bytes or a few kilobytes whose spend is taken by default.
+pub fn small() -> Vec<(&'static str, Built)> {
+    let mut number = Script::new();
+    number.write_opcode(0x51).write_number(700_000);
+    let locks = [
+        (
+            "a number padded to 700,000 bytes and read back",
+            [number.to_binary(), vec![0x80, 0x81]].concat(),
+        ),
+        (
+            "27,601 empty elements moved to the alt stack",
+            [empties(9_199), vec![0x6b; 27_601], vec![0x51]].concat(),
+        ),
+        (
+            "31,249 empty elements dropped, then an element of 499,900 bytes joined to its copy",
+            [
+                empties(10_415),
+                vec![0x6d; 15_624],
+                vec![0x75],
+                padded(499_900),
+                vec![0x76, 0x7e, 0x75, 0x51],
+            ]
+            .concat(),
+        ),
+        ("19 doublings of an element", doubled(19)),
+    ];
+    locks
+        .into_iter()
+        .map(|(name, lock)| (name, spend(&lock, 1_000, false, 1).0))
+        .collect()
+}
+
 /// `OP_2` doubled `n` times by `OP_DUP OP_CAT`.
+fn doubled(n: usize) -> Vec<u8> {
+    [&[0x52][..], &[0x76, 0x7e].repeat(n), &[0x75, 0x51]].concat()
+}
+
+/// The payment over a coin locked by [`doubled`].
 pub fn doublings(n: usize) -> Built {
-    let lock = [&[0x52][..], &[0x76, 0x7e].repeat(n), &[0x75, 0x51]].concat();
-    spend(&lock, 1_000, false, 1).0
+    spend(&doubled(n), 1_000, false, 1).0
+}
+
+/// The largest payment a door reads, its script's run counting `peak` bytes at
+/// its peak: one element beside the instructions of all the payment's length.
+pub fn at_the_largest(peak: usize) -> Built {
+    let lock = |n: usize| {
+        let element = peak - ELEMENT - (n + 5) * INSTRUCTION;
+        [padded(element), vec![0x75], vec![0x61; n], vec![0x51]].concat()
+    };
+    filled(lock, DEFAULT_PAYMENT_BYTES_LIMIT, false)
 }
 
 /// A lock whose peak is one element of `element` bytes held `times` times
@@ -313,26 +387,6 @@ pub async fn checks() -> Vec<Check> {
         });
     };
 
-    // The rule is made of two counts of the library's.
-    const NOPS: usize = 10_000;
-    let nops = [vec![0x61; NOPS], vec![0x51]].concat();
-    let count = counted(&spend(&nops, 1_000, false, 1).0).await;
-    let want = (NOPS + 1) * INSTRUCTION + 1 + ELEMENT;
-    check(
-        "default_stack_memory_limit: an instruction counts size_of::<ScriptChunk>()".into(),
-        count == want,
-        format!("counted {count}, wanted {want}"),
-    );
-    let (_, dropped, _) = FORMS[4];
-    let short = counted(&filled(dropped, 200_000, true)).await;
-    let long = counted(&filled(dropped, 300_000, true)).await;
-    check(
-        "default_stack_memory_limit: a signature check counts three bytes a byte of its script"
-            .into(),
-        long - short == 3 * 100_000,
-        format!("counted {short} and {long} for 100000 bytes more"),
-    );
-
     // What it admits at the largest payment.
     for (name, lock, signed) in FORMS {
         let p = filled(lock, DEFAULT_PAYMENT_BYTES_LIMIT, signed);
@@ -344,8 +398,22 @@ pub async fn checks() -> Vec<Check> {
         );
     }
 
+    for (name, p) in small() {
+        let word = judge(&p, None).await;
+        check(format!("judged: {name}"), word.is_ok(), format!("{word:?}"));
+    }
+
     // Where it declines.
-    for (n, taken) in [(19, true), (20, false)] {
+    let budget = DEFAULT_STACK_MEMORY_LIMIT;
+    let named = |word: &Result<VerifiedPayment, PaymentVerdict>| {
+        matches!(
+            word,
+            Err(PaymentVerdict::Unverifiable {
+                reason: UnverifiableReason::MemoryNotJudged { budget: b, .. },
+            }) if *b == budget as u64
+        )
+    };
+    for (n, taken) in [(23, true), (24, false)] {
         let word = judge(&doublings(n), None).await;
         let declined = matches!(&word, Err(w) if w.is_memory_decline());
         check(
@@ -359,12 +427,10 @@ pub async fn checks() -> Vec<Check> {
         "two elements of the alt stack",
         "one element",
     ] {
-        // Every element here is written in three bytes: one length, one budget.
         let of = |element: usize| {
             let (lock, count) = holding(how, element);
             (spend(&lock, 1_000, false, 1).0, count)
         };
-        let budget = default_stack_memory_limit(of(1_000_000).0.bytes.len());
         let held = |element: usize| of(element).1;
         // The largest element the budget holds.
         let times = held(1_000_001) - held(1_000_000);
@@ -373,17 +439,18 @@ pub async fn checks() -> Vec<Check> {
         let (over, count_over) = of(most + 1);
         let taken = judge(&at, None).await;
         let word = judge(&over, None).await;
-        let named = matches!(
-            &word,
-            Err(PaymentVerdict::Unverifiable {
-                reason: UnverifiableReason::MemoryNotJudged { budget: b, .. },
-            }) if *b == budget as u64
-        );
         check(
             format!("{how}: judged at the budget, declined just over it"),
-            count_at <= budget && budget < count_over && taken.is_ok() && named,
+            count_at <= budget && budget < count_over && taken.is_ok() && named(&word),
             format!("budget {budget}, counts {count_at} and {count_over}: {taken:?}, {word:?}"),
         );
     }
+    let taken = judge(&at_the_largest(budget), None).await;
+    let word = judge(&at_the_largest(budget + 1), None).await;
+    check(
+        "the largest payment: judged at the budget, declined just over it".into(),
+        taken.is_ok() && named(&word),
+        format!("{taken:?}, {word:?}"),
+    );
     checks
 }

@@ -96,7 +96,7 @@
 //! ## A script this host declines memory for: not judged
 //!
 //! Every verifying door holds each script it runs to one memory
-//! budget ([`default_stack_memory_limit`] unless the host names another). A
+//! budget ([`DEFAULT_STACK_MEMORY_LIMIT`] unless the host names another). A
 //! script the host declines memory for under it is NOT JUDGED: the bound is
 //! this host's, not a rule of the chain, and the answer is no verdict on the
 //! payment. The core names it [`UnverifiableReason::MemoryNotJudged`], with
@@ -112,7 +112,7 @@
 //! > Not judged: this host declined memory for the script of input {input}
 //! > of transaction {txid}, an unproven transaction in this payment's BEEF
 //! > (the payment itself or one of its ancestors). This host's memory bound
-//! > is {budget} bytes for one script's run in a payment of this size: a bound of this host, not a rule of the
+//! > is {budget} bytes for one script's run: a bound of this host, not a rule of the
 //! > chain, and no verdict on the payment. Present this payment again once
 //! > transaction {txid} has its proof; do not pay a second time for it.
 //!
@@ -248,9 +248,9 @@ use bsv_sdk::block::BlockHeader;
 use serde::Deserialize;
 
 /// The memory a script's run is allowed at every verifying function of this
-/// adapter unless the host names another figure: it grows with the payment's
-/// length. The core's function, re-exported.
-pub use bsv_middleware_core::default_stack_memory_limit;
+/// adapter unless the host names another figure: 32,000,000 bytes, the key
+/// library's own default. The core's constant, re-exported.
+pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
 
 /// The code of the one answer to a script this host declines memory for
 /// (HTTP 422): not judged, never a verdict on the payment
@@ -478,7 +478,7 @@ impl PaymentVerifyError {
     /// host declined memory for the script of input {input} of transaction
     /// {txid}, an unproven transaction in this payment's BEEF (the payment
     /// itself or one of its ancestors). This host's memory bound is {budget}
-    /// bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no
+    /// bytes for one script's run: a bound of this host, not a rule of the chain, and no
     /// verdict on the payment. Present this payment again once transaction
     /// {txid} has its proof; do not pay a second time for it." (With the input
     /// not known, "for a script of transaction {txid}".)
@@ -1787,7 +1787,7 @@ pub async fn verify_brc29_payment_verified(
 
 /// Full slice verification with an optional work limit per unproven input.
 /// Read the host var once with [`crate::env::payment_work_limit`] and pass it here.
-/// Every script's run is held to [`default_stack_memory_limit`];
+/// Every script's run is held to [`DEFAULT_STACK_MEMORY_LIMIT`];
 /// a host names another with [`verify_brc29_payment_budgeted_with_memory_limit`].
 /// A payment longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`] is refused before
 /// any reader is built ([`verify_brc29_payment_budgeted_with_limits`]).
@@ -1820,7 +1820,7 @@ pub async fn verify_brc29_payment_budgeted(
 }
 
 /// Full source verification, including multipart base64 decoded in bounded chunks.
-/// Every script's run is held to [`default_stack_memory_limit`],
+/// Every script's run is held to [`DEFAULT_STACK_MEMORY_LIMIT`],
 /// and the source is read no further than [`DEFAULT_PAYMENT_BYTES_LIMIT`]
 /// plus one byte ([`verify_brc29_payment_source_with_limits`]).
 #[allow(clippy::too_many_arguments)]
@@ -1853,7 +1853,7 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
 /// [`verify_brc29_payment_budgeted`] with the memory budget named
 /// by the host, for a host that needs another figure: `Some(n)` holds every
 /// script's run to `n` bytes, whatever the payment's length; `None` means
-/// [`default_stack_memory_limit`]. A spend declined under the budget is
+/// [`DEFAULT_STACK_MEMORY_LIMIT`]. A spend declined under the budget is
 /// [`PaymentVerifyError::Unverifiable`] with
 /// [`UnverifiableReason::MemoryNotJudged`]: not judged at this host's bound,
 /// answered 422 [`ERR_PAYMENT_MEMORY`]
@@ -1942,7 +1942,7 @@ pub async fn verify_brc29_payment_budgeted_with_limits(
 }
 
 /// [`verify_brc29_payment_source`] with the memory budget named by
-/// the host; `None` means [`default_stack_memory_limit`] (see
+/// the host; `None` means [`DEFAULT_STACK_MEMORY_LIMIT`] (see
 /// [`verify_brc29_payment_budgeted_with_memory_limit`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_source_with_memory_limit<
@@ -2950,7 +2950,7 @@ mod tests {
             assert_eq!(
                 description,
                 format!(
-                    "Not judged: this host declined memory for the script of input 1 of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof; do not pay a second time for it.",
+                    "Not judged: this host declined memory for the script of input 1 of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof; do not pay a second time for it.",
                     t = "ab".repeat(32)
                 )
             );
@@ -2979,7 +2979,7 @@ mod tests {
         assert_eq!(
             memory_decline("Stack", None).memory_decline_body().unwrap()["description"],
             format!(
-                "Not judged: this host declined memory for a script of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof; do not pay a second time for it.",
+                "Not judged: this host declined memory for a script of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof; do not pay a second time for it.",
                 t = "ab".repeat(32)
             )
         );

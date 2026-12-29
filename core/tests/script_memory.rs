@@ -9,7 +9,7 @@ mod script_memory;
 #[tokio::test]
 async fn the_default_memory_of_a_scripts_run() {
     let checks = script_memory::checks().await;
-    assert_eq!(checks.len(), 16);
+    assert_eq!(checks.len(), 21);
     for check in &checks {
         assert!(check.holds, "{}: {}", check.name, check.detail);
     }

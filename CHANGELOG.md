@@ -11,12 +11,10 @@ Both crates move to the key library's 0.12 line.
   `bsv-rs` requirement to 0.12 with them: the library's types are in the crates' public signatures.
 - A coin made before Genesis is not judged, by the key library's setting, whatever the host's `chain_params` say of it: a
   payment that spends one is refused (`beforeGenesis`), naming the transaction that spends it and the input.
-- The memory a script's run is allowed by default grows with the payment's size: 2,000,000 bytes, and 19 more for each
-  byte of the payment on wasm32 (35 on a 64-bit host). `default_stack_memory_limit(payment_bytes)` gives the figure and
-  takes the place of the constant `DEFAULT_STACK_MEMORY_LIMIT`. It is one budget for all the run holds. A host that
-  serves scripts beyond it names a larger figure, fixed for every payment (the `_with_memory_limit` functions).
-  A decline keeps its code and its fields; `budget` is the figure for that payment, and the sentence says so. The sizes
-  at which the tests' `Stack`, `AltStack` and `ElementSize` scripts are just over the budget moved with the default.
+- The memory a script's run is allowed is the constant `DEFAULT_STACK_MEMORY_LIMIT`, the key library's own default:
+  32,000,000 bytes, one budget for all the run holds. A run that stays within it is judged. A host may name its own figure
+  (the `_with_memory_limit` functions). A decline keeps its code and its fields; its sentence reads "bytes for one
+  script's run".
 - A work limit a host names stays the host's. Each byte a script pushes is charged to it, each signature check at least
   188 units, `OP_ROLL` its depth and `OP_IFDUP` the bytes it reads: a one-input P2PKH spend is 694 units. A host
   measures its own payments on this line before it sets a tighter figure.

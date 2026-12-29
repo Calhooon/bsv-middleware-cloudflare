@@ -968,24 +968,13 @@ fn inscribed(form: &str, len: usize) -> Payment {
 /// What the budget counts for one instruction of a script.
 const INSTRUCTION: usize = size_of::<bsv_sdk::script::ScriptChunk>();
 
-/// The memory budget in force for `p` where the host names none.
-fn default_budget(p: &Payment) -> usize {
-    bsv_middleware_cloudflare::default_stack_memory_limit(p.beef.len())
-}
+/// The memory budget in force where the host names none.
+const DEFAULT_BUDGET: usize = bsv_middleware_cloudflare::DEFAULT_STACK_MEMORY_LIMIT;
 
-/// The element of the first [`duplicating`] payment past its default budget:
+/// The element of the first [`duplicating`] payment past the default budget:
 /// each element counts its bytes and 32 of its own, and the script has six
-/// instructions. Every element here is written in three bytes, so the
-/// payment has one length and one budget.
-fn over_the_default() -> u32 {
-    let budget = default_budget(&duplicating(1_000_000));
-    let element = (budget - 6 * INSTRUCTION) / 2 - 32 + 1;
-    u32::try_from(element).unwrap()
-}
-
-/// An element whose copy is past the default budget of the longest payment
-/// a door reads.
-const OVER_THE_LARGEST_DEFAULT: u32 = 12_000_000;
+/// instructions.
+const OVER_THE_DEFAULT: u32 = ((DEFAULT_BUDGET - 6 * INSTRUCTION) / 2 - 32 + 1) as u32;
 
 const HEADERS: Option<&str> = Some("https://headers.example.com");
 
@@ -1143,10 +1132,10 @@ async fn adapter_doors(
 
 #[tokio::test]
 async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_the_service_doors() {
-    let p = duplicating(over_the_default());
-    let default = default_budget(&p) as u64;
-    assert_eq!(default, 2_000_000 + 35 * p.beef.len() as u64);
-    let counted = 2 * (u64::from(over_the_default()) + 32) + 6 * INSTRUCTION as u64;
+    let p = duplicating(OVER_THE_DEFAULT);
+    let default = DEFAULT_BUDGET as u64;
+    assert_eq!(default, 32_000_000);
+    let counted = 2 * (u64::from(OVER_THE_DEFAULT) + 32) + 6 * INSTRUCTION as u64;
     // Every door asks each proof's root before a script runs: the doors
     // that take a service or a lookup answer it here; a URL door asks its
     // header service over `fetch`, which a native test does not reach.
@@ -1237,7 +1226,7 @@ fn assert_not_judged_422(
 async fn each_memory_resource_is_not_judged_422_with_its_body_at_the_service_doors() {
     let mut shown = false;
     for (resource, p, txid, attempted) in memory_declines() {
-        let default = default_budget(&p) as u64;
+        let default = DEFAULT_BUDGET as u64;
         // Every door asks each proof's root before a script runs: the doors
         // that take a service or a lookup answer it here; a URL door asks its
         // header service over `fetch`, which a native test does not reach.
@@ -1260,7 +1249,7 @@ async fn each_memory_resource_is_not_judged_422_with_its_body_at_the_service_doo
 /// The decline's one description, word for word, with this door's values.
 fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
     format!(
-        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
+        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
     )
 }
 
@@ -1271,7 +1260,7 @@ fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
 async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ancestor() {
     for ancestor in [false, true] {
         let (p, txid, attempted) = past_the_default("Stack", ancestor);
-        let default = default_budget(&p) as u64;
+        let default = DEFAULT_BUDGET as u64;
         let case = if ancestor {
             "an unproven ancestor"
         } else {
@@ -1339,9 +1328,9 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
     // alone, before any root is asked or any script run, whatever the
     // budget; at the quote, a spend the budget declines is answered at the
     // decline and one it admits runs to the end.
-    let mut p = duplicating(over_the_default());
+    let mut p = duplicating(OVER_THE_DEFAULT);
     p.required += 1;
-    for limit in [default_budget(&p) + 2, 8_000_000] {
+    for limit in [DEFAULT_BUDGET + 2, 40_000_000] {
         let error = bsv_middleware_cloudflare::verify_brc29_payment_budgeted_with_memory_limit(
             &p.server_key,
             &p.sender,
@@ -1410,7 +1399,7 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
         p.required,
         Some(&service),
         None,
-        Some(8_000_000),
+        Some(40_000_000),
     )
     .await
     .unwrap()
@@ -1421,7 +1410,7 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door() {
     // One byte less an element than the first past the budget.
-    let p = duplicating(over_the_default() - 1);
+    let p = duplicating(OVER_THE_DEFAULT - 1);
     let lookup = |height: u32| {
         let answer = p
             .roots
@@ -1603,15 +1592,11 @@ fn declining(lock: Vec<u8>, ancestor: bool) -> (Payment, String) {
     )
 }
 
-/// A payment past its own default budget by `resource` ([`memory_lock`]), its
+/// A payment past the default budget by `resource` ([`memory_lock`]), its
 /// transaction and what the budget counts at the decline.
 fn past_the_default(resource: &str, ancestor: bool) -> (Payment, String, u64) {
-    // An element's length is written in three bytes: one length, one budget.
-    let (lock, _) = memory_lock(resource, 2_000_000);
-    let budget = default_budget(&declining(lock, ancestor).0);
-    let (lock, attempted) = memory_lock(resource, budget);
+    let (lock, attempted) = memory_lock(resource, DEFAULT_BUDGET);
     let (p, txid) = declining(lock, ancestor);
-    assert_eq!(default_budget(&p), budget);
     (p, txid, attempted)
 }
 
@@ -1980,7 +1965,7 @@ async fn over_the_limit_no_reader_is_built_at_any_adapter_door() {
     garbage.beef = vec![0xff; LIMIT + 1];
     let mut lock = Script::new();
     lock.write_opcode(0x00)
-        .write_number(i64::from(OVER_THE_LARGEST_DEFAULT))
+        .write_number(i64::from(OVER_THE_DEFAULT))
         .write_opcode(0x80)
         .write_opcode(0x76)
         .write_opcode(0x6d)
@@ -2150,7 +2135,7 @@ async fn every_other_answer_is_unchanged_at_the_adapter() {
     use bsv_middleware_cloudflare::PaymentVerifyError;
     let mut lock = Script::new();
     lock.write_opcode(0x00)
-        .write_number(i64::from(OVER_THE_LARGEST_DEFAULT))
+        .write_number(i64::from(OVER_THE_DEFAULT))
         .write_opcode(0x80)
         .write_opcode(0x76)
         .write_opcode(0x6d)

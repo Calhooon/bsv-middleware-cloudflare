@@ -1,14 +1,14 @@
 //! The full check runs an unproven spend under the node's standard word of
 //! the spend's era (mainnet's parameters), with the door's memory
-//! budget (`default_stack_memory_limit`) on the node's count: an unlocking
+//! budget (`DEFAULT_STACK_MEMORY_LIMIT`) on the node's count: an unlocking
 //! script must be push-only at a transaction version of 1 or below alone
 //! (the Chronicle era relaxes it above); the Chronicle opcodes run for a
 //! coin created after Chronicle, at every version, and not for an older
 //! one; an arithmetic operand is held to the standard number length; an
 //! element's storage counts against the budget.
 use bsv_middleware_core::{
-    default_stack_memory_limit, expected_locking_script, verify_brc29_payment_verified, LookupFn,
-    MerkleRoot, PaymentVerdict, UnverifiableReason,
+    expected_locking_script, verify_brc29_payment_verified, LookupFn, MerkleRoot, PaymentVerdict,
+    UnverifiableReason, DEFAULT_STACK_MEMORY_LIMIT,
 };
 use bsv_sdk::primitives::{sha256d, to_var_int, PrivateKey};
 use bsv_sdk::wallet::ProtoWallet;
@@ -156,13 +156,13 @@ async fn arithmetic_is_held_to_the_standard_number_length_and_storage_to_the_bud
     let word = verify(&bytes, root).await.unwrap_err();
     assert!(spend_refused(&word).contains("number overflow"), "{word:?}");
     // An element's storage past the budget is declined: not judged.
-    let (bytes, root) = payment(doubling(20, &[0x75, 0x51]), 1, vec![]);
+    let (bytes, root) = payment(doubling(24, &[0x75, 0x51]), 1, vec![]);
     let word = verify(&bytes, root).await.unwrap_err();
     assert!(word.is_memory_decline(), "{word:?}");
     assert!(matches!(
         word,
         PaymentVerdict::Unverifiable {
             reason: UnverifiableReason::MemoryNotJudged { budget, attempted, .. },
-        } if budget == default_stack_memory_limit(bytes.len()) as u64 && attempted > budget
+        } if budget == DEFAULT_STACK_MEMORY_LIMIT as u64 && attempted > budget
     ));
 }

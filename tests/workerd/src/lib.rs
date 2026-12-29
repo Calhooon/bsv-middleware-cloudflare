@@ -31,7 +31,9 @@
 //! - `GET /script-memory` runs, in this isolate, the checks of the memory a
 //!   script's run is allowed by default (`core/tests/support/script_memory.rs`,
 //!   the ones the core's tests run natively), and answers each with its
-//!   figures and what the library counts for an instruction here.
+//!   figures, what the library counts for an instruction here, and the bytes
+//!   of the isolate's linear memory after them (it never shrinks: the most
+//!   they held).
 //! - `GET /before-genesis` runs, in this isolate, the payments over a coin made
 //!   before Genesis and the coins nearest it
 //!   (`core/tests/support/before_genesis.rs`), and answers each beside the
@@ -455,9 +457,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 .into_iter()
                 .map(|c| json!({ "name": c.name, "holds": c.holds, "detail": c.detail }))
                 .collect();
-            Response::from_json(
-                &json!({ "instruction": script_memory::INSTRUCTION, "checks": checks }),
-            )
+            Response::from_json(&json!({
+                "instruction": script_memory::INSTRUCTION,
+                "linearMemory": core::arch::wasm32::memory_size(0) * 65_536,
+                "checks": checks,
+            }))
         }
         "/before-genesis" => {
             let answers: Vec<Value> = before_genesis::answers()

@@ -56,9 +56,8 @@ bsv-middleware-core = "0.5.0"
 
 Both crates require bsv-rs 0.12.0 or a later 0.12 patch (caret). The adapter needs Rust 1.91,
 the core Rust 1.89. Work limits are optional, default `None`. The run of each
-script of a payment is allowed memory that grows with the payment's size, `default_stack_memory_limit(bytes)`: 2,000,000
-bytes, and 19 more for each byte of the payment on wasm32 (35 on a 64-bit host). A host that serves scripts beyond that
-names a larger figure, fixed for every payment, with `verify_brc29_payment_budgeted_with_memory_limit` or
+script of a payment is allowed `DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 32,000,000, the key library's own default. A
+host that needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit` or
 `verify_brc29_payment_source_with_memory_limit`.
 A script this host declines memory for under the budget is **not judged**: the budget is this host's memory bound, not
 a rule of the chain, and the answer is no verdict on the payment. The core's reason is `UnverifiableReason::MemoryNotJudged`
@@ -69,7 +68,7 @@ scripts of a transaction only when it carries no merkle path of its own, so a tr
 `PaymentVerifyError::memory_decline_body()`:
 
 ```json
-{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 2019000 bytes for one script's run in a payment of this size: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":2019000,"txid":"<txid>","input":1}
+{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 32000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":32000000,"txid":"<txid>","input":1}
 ```
 
 The way out for the payer: present the same payment again once that transaction has its proof
