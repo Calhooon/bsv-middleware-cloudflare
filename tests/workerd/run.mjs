@@ -20,7 +20,8 @@
 //      the token-less take; one holding `#` elsewhere is taken, released
 //      by the release with no token, and taken again.
 //   6. The payment kit under the node's word, and the memory a script's run is
-//      allowed by default, on this target.
+//      allowed by default, on this target; and payments over a coin made before
+//      Genesis.
 // Nothing leaves this process; Miniflare is disposed on every exit path.
 //
 //   worker-build --release        (worker-build 0.8.4; writes build/)
@@ -150,6 +151,12 @@ try {
   assert.equal(memory.checks.length, 16)
   for (const c of memory.checks) assert.ok(c.holds, `script-memory ${c.name}: ${c.detail}`)
   lines.push(`script-memory: ${memory.checks.length} checks hold in the isolate, an instruction counting ${memory.instruction} bytes`)
+
+  // 8. A coin made before Genesis, and the coins nearest it.
+  const genesis = await call('GET', '/before-genesis')
+  assert.equal(genesis.answers.length, 18)
+  for (const a of genesis.answers) assert.equal(a.got, a.want, `before-genesis ${a.name}`)
+  lines.push(`before-genesis: ${genesis.answers.length} payments answered in the isolate, each as wanted`)
 } catch (e) {
   console.error('FAIL', e?.message ?? e)
   process.exitCode = 1

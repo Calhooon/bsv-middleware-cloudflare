@@ -49,6 +49,7 @@ use super::{
     CHRONICLE, GENESIS, MTP, NEWER_ONLY, NOW, OLDER_ONLY, PRICE, SATS,
 };
 use crate::coin_era::{self, Creator, Era};
+use crate::node_word::judging;
 use crate::payment_verify::{default_stack_memory_limit, SliceSource};
 
 /// The property's seed by default, named so a run can be repeated.
@@ -1154,7 +1155,7 @@ where
     D: FnMut(Case) -> F,
     F: Future<Output = Class>,
 {
-    let chain = ChainParams::mainnet();
+    let chain = judging(ChainParams::mainnet());
     let mut r = Rng(seed);
     let mut report = FormReport {
         count,

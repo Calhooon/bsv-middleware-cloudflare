@@ -32,6 +32,10 @@
 //!   script's run is allowed by default (`core/tests/support/script_memory.rs`,
 //!   the ones the core's tests run natively), and answers each with its
 //!   figures and what the library counts for an instruction here.
+//! - `GET /before-genesis` runs, in this isolate, the payments over a coin made
+//!   before Genesis and the coins nearest it
+//!   (`core/tests/support/before_genesis.rs`), and answers each beside the
+//!   answer wanted.
 
 use std::cell::Cell;
 
@@ -51,6 +55,8 @@ use bsv_middleware_core::{
 use serde_json::{json, Value};
 use worker::{event, Context, D1Database, Env, Request, Response, Result};
 
+#[path = "../../../core/tests/support/before_genesis.rs"]
+mod before_genesis;
 #[path = "../../../core/tests/support/script_memory.rs"]
 mod script_memory;
 
@@ -452,6 +458,14 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             Response::from_json(
                 &json!({ "instruction": script_memory::INSTRUCTION, "checks": checks }),
             )
+        }
+        "/before-genesis" => {
+            let answers: Vec<Value> = before_genesis::answers()
+                .await
+                .into_iter()
+                .map(|(name, got, want)| json!({ "name": name, "got": got, "want": want }))
+                .collect();
+            Response::from_json(&json!({ "answers": answers }))
         }
         _ => Response::error("not found", 404),
     }

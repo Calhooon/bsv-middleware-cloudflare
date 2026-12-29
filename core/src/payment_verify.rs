@@ -762,7 +762,7 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
     // The tip is asked where it can move the spend's era or where only a
     // tip settles a check; it is never below a height the payment's proofs
     // give, so the spend has one height for the whole judgment.
-    let chain = service.chain_params();
+    let chain = node_word::judging(service.chain_params());
     let highest = bundle.highest();
     let latest = chain.genesis_height.max(chain.chronicle_height);
     // No header is asked for the era of a payment whose output already
@@ -842,9 +842,6 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
         )
         .await
         .map_err(|e| PaymentFault::Source(e.to_string()))?;
-    // A coin proven before Genesis is not judged at this check, whatever the
-    // verifier says of it: the height is asked here.
-    let verdict = bundle.hold_before_genesis(tx_bytes, judgment.chain.genesis_height, verdict);
     // An input the verifier refused, or whose coin's era it did not settle:
     // refused only where every era the coin's height can lie in refuses it,
     // and before Genesis where the interval reaches before Genesis (the

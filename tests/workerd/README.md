@@ -10,7 +10,8 @@ law.
 
 It also runs, in the isolate, the core's payment kit and the checks of the
 memory a script's run is allowed by default (`core/tests/support/script_memory.rs`,
-the ones `cargo test` runs natively).
+the ones `cargo test` runs natively), and the payments over a coin made before
+Genesis (`core/tests/support/before_genesis.rs`).
 
     cargo install --locked worker-build@0.8.4   # once
     worker-build --release                      # in this directory; writes build/

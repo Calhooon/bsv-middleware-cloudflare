@@ -9,8 +9,8 @@ The crate moves to the key library's 0.12 line.
 
 - The crate asks `bsv-rs = "0.12.0"` (caret) and Rust 1.89. A host moves its own `bsv-rs` requirement to 0.12 with it:
   the library's types are in the crate's public signatures.
-- A payment that spends a coin proven before Genesis is refused as not judged (`beforeGenesis`), naming the transaction
-  that spends it and the input.
+- A coin made before Genesis is not judged, by the key library's setting, whatever the host's `chain_params` say of it: a
+  payment that spends one is refused (`beforeGenesis`), naming the transaction that spends it and the input.
 - The memory a script's run is allowed by default grows with the payment's size: 2,000,000 bytes, and 19 more for each
   byte of the payment on wasm32 (35 on a 64-bit host). `default_stack_memory_limit(payment_bytes)` gives the figure and
   takes the place of the constant `DEFAULT_STACK_MEMORY_LIMIT`. It is one budget for all the run holds. A host that
