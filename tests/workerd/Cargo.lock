@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-middleware-cloudflare"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-middleware-core"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bsv-rs",
@@ -144,8 +144,9 @@ dependencies = [
 
 [[package]]
 name = "bsv-rs"
-version = "0.12.0"
-source = "git+https://github.com/Calhooon/bsv-rs?rev=22b9b9a60bba1a00340b1be92511b9dbd9b35edc#22b9b9a60bba1a00340b1be92511b9dbd9b35edc"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "337ac46a5f4f437d87c170841ccf1c524643a22ab11b78f2928e2d4924bbee0c"
 dependencies = [
  "aes",
  "aes-gcm",
