@@ -7,16 +7,23 @@ rules to its runtime; `bsv-middleware-cloudflare` 0.8.0 is the Cloudflare Worker
 ## Install
 
 ```toml
-bsv-middleware-core = "0.5.0"
+bsv-middleware-core = "0.6.0"
 ```
 
-The SDK requirement is bsv-rs 0.12.0 (caret: 0.12.0 or a later 0.12 patch), and Rust 1.89; core 0.4.0 provides a source API and an optional work limit.
+The SDK requirement is bsv-rs 0.12.2 (caret: 0.12.2 or a later 0.12 patch), and Rust 1.89; core 0.4.0 provides a source API and an optional work limit.
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
 The crates set no work bound themselves. The run of each script is allowed
 `DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 32,000,000, the key library's own default. A host
 that needs another figure names it with `verify_brc29_payment_stream_with_memory_limit`.
+
+- A larger payment goes with a named memory figure: the figure covers a script's instructions and the copies a signature
+  check makes of it, so a host that raises `payment_bytes_limit` names `memory_limit` in the same call.
+- A figure named on an earlier line covers more on this one (it bounded each stack; it is now one budget for all a run
+  holds): measure your own payments again before you keep a figure or raise a size.
+- The default is a count for one script's run, not a share of the process. Beside it stand the payment as read, every
+  other payment held at that moment and the host's own state: leave room past the figure, in a 128 MB Worker above all.
 
 A script this host declines memory for under that budget is **not judged**: the
 budget is the host's memory bound, not a rule of the chain, and the answer is no
@@ -70,7 +77,8 @@ before any reader is built; `verify_brc29_payment_stream` counts the bytes as it
 them from the source and pulls no further once it holds one byte past the figure, so no
 reader and no tap sees a byte past it. A host that needs another figure names it with
 `verify_brc29_payment_stream_with_limits` (`verify_brc29_payment_stream_with_memory_limit`
-with a last `payment_bytes_limit: Option<usize>`; `None` means the default).
+with a last `payment_bytes_limit: Option<usize>`; `None` means the default), and names
+`memory_limit` with a larger one.
 
 The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's. An ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
 
@@ -334,7 +342,7 @@ waiting. The kit can show that a store races; it cannot show that a store never 
 and runs it in its own tests:
 
 ```rust,ignore
-// [dev-dependencies] bsv-middleware-core = { version = "0.5.0", features = ["conformance"] }
+// [dev-dependencies] bsv-middleware-core = { version = "0.6.0", features = ["conformance"] }
 let fail = |on: bool| store.fail(on); // the store's fault switch, if it has one
 conformance::prefix_store(&store, "run-1").fault(&fail).run().await.unwrap();
 ```

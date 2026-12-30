@@ -7,7 +7,7 @@ adapted for the Workers runtime (KV for state, async everywhere, explicit respon
 **Detailed module-level docs are in `src/CLAUDE.md`.** This file is a quick orientation.
 
 Since 0.4.0 this is a two-crate workspace: `core/` is `bsv-middleware-core` (the runtime-free rules: no worker,
-no fetch, no KV/DO/D1, no clock; 0.5.4), and the root crate is the Workers adapter over it (0.8.5). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
+no fetch, no KV/DO/D1, no clock; 0.6.0), and the root crate is the Workers adapter over it (0.9.0). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
 Since 0.5.0 the payment is read through bsv-rs 0.4's streaming reader with the scripts run, and nothing is refused
 for its counts. Since 0.7.7 (core 0.4.6) every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400) bytes of a
 payment, measured on the decoded transaction (the BEEF or transaction bytes, not the header's value or the multipart
@@ -17,7 +17,7 @@ Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no in
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.8.5 and core 0.5.4, on `bsv-rs = "0.9.15"`; main asks `bsv-rs = "0.12.0"` (caret, so a later 0.12 patch resolves), Rust 1.89 for the core and 1.91 for the adapter.
+Current release: adapter 0.9.0 and core 0.6.0, both on `bsv-rs = "0.12.2"` (caret, so a later 0.12 patch resolves), Rust 1.89 for the core and 1.91 for the adapter.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build
@@ -234,7 +234,7 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 |---|---|
 | Express auth middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/auth-express-middleware/` |
 | Express payment middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/payment-express-middleware/` |
-| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.12.0"` (both crates) |
+| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.12.2"` (both crates) |
 
 ## The Durable Object session backend (0.3.3)
 

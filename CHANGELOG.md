@@ -3,11 +3,11 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Unreleased
+## Core 0.6.0 and adapter 0.9.0 - 2026-12-30
 
 Both crates move to the key library's 0.12 line.
 
-- Both crates ask `bsv-rs = "0.12.0"` (caret). The core asks Rust 1.89, the adapter Rust 1.91. A host moves its own
+- Both crates ask `bsv-rs = "0.12.2"` (caret). The core asks Rust 1.89, the adapter Rust 1.91. A host moves its own
   `bsv-rs` requirement to 0.12 with them: the library's types are in the crates' public signatures.
 - A coin made before Genesis is not judged, by the key library's setting, whatever the host's `chain_params` say of it: a
   payment that spends one is refused (`beforeGenesis`), naming the transaction that spends it and the input.
@@ -15,6 +15,14 @@ Both crates move to the key library's 0.12 line.
   32,000,000 bytes, one budget for all the run holds. A run that stays within it is judged. A host may name its own figure
   (the `_with_memory_limit` functions). A decline keeps its code and its fields; its sentence reads "bytes for one
   script's run".
+- A host that admits a larger payment names a memory figure with it: the figure covers a script's instructions and a
+  signature check's copies of the script. A figure named on an earlier line covers more on this one: a host measures its
+  own payments again before it keeps a figure or raises a size. The default is a count for one script's run: in a Worker's
+  128 MB it stands beside the payment as read, every other payment held at that moment and the host's own state, so a host
+  leaves room past it.
+- A coin is spent by one input of a payment, whatever proofs its transactions carry. A payment whose transactions spend
+  one twice is not taken: refused, or not judged (`other`) where the transaction that spends it again is one a proof carries.
+- Where two proofs of a payment carry one transaction, its coins are judged at the height of the last.
 - A work limit a host names stays the host's. Each byte a script pushes is charged to it, each signature check at least
   188 units, `OP_ROLL` its depth and `OP_IFDUP` the bytes it reads: a one-input P2PKH spend is 694 units. A host
   measures its own payments on this line before it sets a tighter figure.

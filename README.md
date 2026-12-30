@@ -49,16 +49,27 @@ Where the payment door answers a situation otherwise than the reference's paymen
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.8.1"
+bsv-middleware-cloudflare = "0.9.0"
 # Runtime-free hosts:
-bsv-middleware-core = "0.5.0"
+bsv-middleware-core = "0.6.0"
 ```
 
-Both crates require bsv-rs 0.12.0 or a later 0.12 patch (caret). The adapter needs Rust 1.91,
+Both crates require bsv-rs 0.12.2 or a later 0.12 patch (caret). The adapter needs Rust 1.91,
 the core Rust 1.89. Work limits are optional, default `None`. The run of each
 script of a payment is allowed `DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 32,000,000, the key library's own default. A
 host that needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit` or
 `verify_brc29_payment_source_with_memory_limit`.
+
+- **A larger payment goes with a named memory figure.** The figure covers a script's instructions and the copies a
+  signature check makes of it, so it is used up by a script's length: a host that raises `payment_bytes_limit` names
+  `memory_limit` in the same call.
+- **A figure named on an earlier line covers more on this one.** It is one budget for both stacks, a step's working
+  memory, both scripts' instructions and those copies, where it bounded each stack: measure your own payments again before
+  you keep a figure or raise a size.
+- **The default is a count for one script's run, not a share of the isolate.** In a Worker's 128 MB it stands beside the
+  payment as read (614,400 bytes by default, several times that in memory), every other payment held at that moment and the
+  host's own state: leave room past the figure, and more of it before you raise either figure or admit many payments at once.
+
 A script this host declines memory for under the budget is **not judged**: the budget is this host's memory bound, not
 a rule of the chain, and the answer is no verdict on the payment. The core's reason is `UnverifiableReason::MemoryNotJudged`
 (the unproven transaction whose script was running, which is the payment itself or one of its ancestors, and its input,
@@ -154,7 +165,7 @@ Each door logs one line per such decline, for a host to count them: `payment.not
 resource=Size size=<bytes or none> budget=<bytes> payer=<the sender's public identity key>`. A host that needs another
 figure names it with `verify_brc29_payment_budgeted_with_limits` (a slice) or `verify_brc29_payment_source_with_limits`
 (a source), each the `_with_memory_limit` function with a last `payment_bytes_limit: Option<usize>`; `None` means the
-default.
+default. A host that names a larger size names `memory_limit` with it ([Install](#install)).
 
 ### A request body larger than this host reads: 413; 503 while it holds as many as it reads at once; 408 when it does not arrive in time
 
