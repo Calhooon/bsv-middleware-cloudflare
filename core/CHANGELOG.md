@@ -12,7 +12,8 @@ The crate moves to the key library's 0.12 line.
 - A coin made before Genesis is not judged, by the key library's setting, whatever the host's `chain_params` say of it: a
   payment that spends one is refused (`beforeGenesis`), naming the transaction that spends it and the input.
 - The memory a script's run is allowed is the constant `DEFAULT_STACK_MEMORY_LIMIT`, the key library's own default:
-  32,000,000 bytes, one budget for all the run holds. A run that stays within it is judged. A host may name its own figure
+  32,000,000 bytes, one budget for both stacks, a step's working memory, both scripts' instructions and a signature check's
+  copies of the script. A run that stays within it is judged. A host may name its own figure
   (`verify_brc29_payment_stream_with_memory_limit`). A decline keeps its code and its fields; its sentence reads "bytes
   for one script's run".
 - A host that admits a larger payment names a memory figure with it: the figure covers a script's instructions and a

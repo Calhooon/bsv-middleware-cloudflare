@@ -67,7 +67,7 @@ host that needs another figure names it with `verify_brc29_payment_budgeted_with
   memory, both scripts' instructions and those copies, where it bounded each stack: measure your own payments again before
   you keep a figure or raise a size.
 - **The default is a count for one script's run, not a share of the isolate.** In a Worker's 128 MB it stands beside the
-  payment as read (614,400 bytes by default, several times that in memory), every other payment held at that moment and the
+  payment as read (614,400 bytes by default, many times that in memory), every other payment held at that moment and the
   host's own state: leave room past the figure, and more of it before you raise either figure or admit many payments at once.
 
 A script this host declines memory for under the budget is **not judged**: the budget is this host's memory bound, not

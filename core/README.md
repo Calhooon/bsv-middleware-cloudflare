@@ -20,8 +20,9 @@ that needs another figure names it with `verify_brc29_payment_stream_with_memory
 
 - A larger payment goes with a named memory figure: the figure covers a script's instructions and the copies a signature
   check makes of it, so a host that raises `payment_bytes_limit` names `memory_limit` in the same call.
-- A figure named on an earlier line covers more on this one (it bounded each stack; it is now one budget for all a run
-  holds): measure your own payments again before you keep a figure or raise a size.
+- A figure named on an earlier line covers more on this one (it bounded each stack; it is now one budget for both
+  stacks, a step's working memory, both scripts' instructions and those copies): measure your own payments again before you
+  keep a figure or raise a size.
 - The default is a count for one script's run, not a share of the process. Beside it stand the payment as read, every
   other payment held at that moment and the host's own state: leave room past the figure, in a 128 MB Worker above all.
 
