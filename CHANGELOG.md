@@ -20,8 +20,12 @@ Both crates move to the key library's 0.12 line.
   own payments again before it keeps a figure or raises a size. The default is a count for one script's run: in a Worker's
   128 MB it stands beside the payment as read, every other payment held at that moment and the host's own state, so a host
   leaves room past it.
-- A coin is spent by one input of a payment, whatever proofs its transactions carry. A payment whose transactions spend
-  one twice is not taken: refused, or not judged (`other`) where the transaction that spends it again is one a proof carries.
+- A coin is spent by one input of a payment, whatever proofs its transactions carry. The check that runs a payment's
+  scripts (`verify_brc29_payment` and its forms) does not take a payment whose transactions spend one twice, and answers
+  the first fault it meets: 400 `ERR_PAYMENT_INVALID` (`ERR_SPEND_REFUSED`) for the transaction that spends the coin
+  again; 422 `ERR_NOT_JUDGED` (`other`) where the payment shows that transaction mined, by a proof of it or of one that
+  rests on it; 422 `ERR_PAYMENT_MEMORY` where a script past the memory budget is met first, or 422 `ERR_PAYMENT_WORK`
+  where one past a work limit the host names is. Another fault met first keeps its own answer.
 - Where two proofs of a payment carry one transaction, its coins are judged at the height of the last.
 - A work limit a host names stays the host's. Each byte a script pushes is charged to it, each signature check at least
   188 units, `OP_ROLL` its depth and `OP_IFDUP` the bytes it reads: a one-input P2PKH spend is 694 units. A host

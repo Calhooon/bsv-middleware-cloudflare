@@ -2,7 +2,7 @@
 
 The runtime-free rules of BSV BRC-103/104 authentication and BRC-29 payment verification: what a server must
 compute and decide, with no transport, no store, no clock and no network of its own. A host crate adapts these
-rules to its runtime; `bsv-middleware-cloudflare` 0.8.0 is the Cloudflare Workers host.
+rules to its runtime; `bsv-middleware-cloudflare` 0.9.0 is the Cloudflare Workers host.
 
 ## Install
 
@@ -272,7 +272,9 @@ header is asked. The check never rewrites a payer's bytes. The same holds at `ve
    transaction that the payment's own proofs show is mined, itself or by one that rests on it, is `NotJudged` (`other`);
    one that pays a script hash is refused where every height it can have is at or past Genesis, else `NotJudged`
    (`beforeGenesis`). Both name the transaction and no input: present the same payment again with that transaction's own
-   proof.
+   proof. A payment whose transactions spend one coin twice is not taken, and no proof cures it: it is answered by the
+   first fault met, `SpendRefused` or `NotJudged` (`other`) of the transaction that spends the coin again, or the word of
+   a fault met before it.
 
 `verify_brc29_payment_verified` answers the same with the subject's txid (`VerifiedPayment { satoshis, txid }`).
 

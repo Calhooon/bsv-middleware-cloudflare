@@ -927,8 +927,8 @@ is the one predicate the table needs.
 | `Underpaid`, `WrongScript`, `RootMismatch` | 400 | `ERR_PAYMENT_INVALID` | kept |
 | `Ok(satoshis)` | serve | | |
 
-Two of the `NotJudged` answers name a transaction and no input, and are cured by that transaction's own proof. A refusal
-is of a transaction not yet mined, and these may be mined already:
+Two of the `NotJudged` answers name a transaction and no input, and are cured by that transaction's own proof, save where
+the payment spends a coin twice (below). A refusal is of a transaction not yet mined, and these may be mined already:
 
 | the transaction | the answer |
 |---|---|
@@ -938,6 +938,12 @@ is of a transaction not yet mined, and these may be mined already:
 | either of the first two, given with its own proof | judged by that proof: its scripts are not run |
 
 The payer sends the same payment again with that transaction's own proof, and makes no new payment.
+
+A payment whose transactions spend one coin twice is not taken, and no proof cures it. It is answered by the first fault
+the check meets: 400 `ERR_PAYMENT_INVALID` (`data.code` `ERR_SPEND_REFUSED`) for the transaction that spends the coin
+again; 422 `ERR_NOT_JUDGED` (`other`) where the payment shows that transaction mined; 422 `ERR_PAYMENT_MEMORY`, or 422
+`ERR_PAYMENT_WORK` under a work limit the host names, where a script past that bound is met first. Another fault met first
+keeps its own answer.
 
 `PaymentVerifyError::retry_after_seconds()` is the wait the header service asked: the `Retry-After` of the call it
 refused, in whole seconds; `None` where it asked none, or named a date. This crate's own 503 carries it as
@@ -1041,7 +1047,7 @@ and a write at one edge reaches the others after about 60 seconds.
 A DO auth backend does not change the payment backend; select D1 separately.
 
 ```toml
-bsv-middleware-cloudflare = { version = "0.8.0", features = ["d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.9.0", features = ["d1-claims"] }
 ```
 
 ## Session storage backends

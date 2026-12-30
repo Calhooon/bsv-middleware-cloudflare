@@ -136,8 +136,9 @@ pub enum UnverifiableReason {
     /// the scripts of a transaction only when it carries no merkle path of its
     /// own, so a transaction with its proof is never named here. The decline
     /// is the interpreter's under THIS HOST's memory budget (one
-    /// figure for all a script's run holds, refused before the step that
-    /// would pass it): the budget the verifier was given,
+    /// figure for both stacks, a step's working memory, both scripts'
+    /// instructions and a signature check's copies of the script, refused
+    /// before the step that would pass it): the budget the verifier was given,
     /// [`DEFAULT_STACK_MEMORY_LIMIT`](crate::DEFAULT_STACK_MEMORY_LIMIT)
     /// unless the host named another. The bound is a bound of this host, not
     /// a rule of the chain, so this is no verdict on the payment: the script
@@ -310,10 +311,11 @@ pub enum UnverifiableReason {
     /// and no input, and the cure of both is that transaction's own proof: a
     /// refused transaction the payment's own proofs show is mined (`other`),
     /// and one that pays a script hash and whose height can lie before
-    /// Genesis (`beforeGenesis`). No verdict on the payment: a host
-    /// does not refuse its buyer on it; it asks the wallet's door (the
-    /// storage server's `internalizeAction`, which judges the payment
-    /// whole). Never served, never server-side;
+    /// Genesis (`beforeGenesis`). A payment whose transactions spend one coin
+    /// twice is not cured so: no proof makes it one this check takes. No
+    /// verdict on the payment: a host does not refuse its buyer on it; it
+    /// asks the wallet's door (the storage server's `internalizeAction`,
+    /// which judges the payment whole). Never served, never server-side;
     /// [`is_not_judged`](Self::is_not_judged) names it, and
     /// [`node_answer`](Self::node_answer) carries its wire.
     NotJudged {

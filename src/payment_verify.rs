@@ -1860,6 +1860,8 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
 /// ([`PaymentVerifyError::memory_decline_body`]). A work-limit decline is
 /// [`UnverifiableReason::WorkNotJudged`]: not judged at this host's bound,
 /// answered 422 [`ERR_PAYMENT_WORK`] ([`PaymentVerifyError::response_class`]).
+/// A figure named on an earlier line covers more on this one: a host measures
+/// its own payments again before it keeps one.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_budgeted_with_memory_limit(
     server_key: &str,
@@ -1900,6 +1902,9 @@ pub async fn verify_brc29_payment_budgeted_with_memory_limit(
 /// line logged. A misconfigured `header_url` is still `NoHeaderService`
 /// first. `memory_limit` is the budget for a script's run, as in
 /// [`verify_brc29_payment_budgeted_with_memory_limit`].
+/// The memory budget covers a script's instructions and a signature check's
+/// copies of the script, so a host that names a larger payment size names a
+/// `memory_limit` with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_budgeted_with_limits(
     server_key: &str,
@@ -1987,6 +1992,9 @@ pub async fn verify_brc29_payment_source_with_memory_limit<
 /// `payment.not_judged` line logged. For the multipart transport the source
 /// is the payment part alone ([`PaymentPart::transaction`](crate::middleware::multipart::PaymentPart::transaction)):
 /// the request's other parts keep whatever the host allows.
+/// The memory budget covers a script's instructions and a signature check's
+/// copies of the script, so a host that names a larger payment size names a
+/// `memory_limit` with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_source_with_limits<S: bsv_middleware_core::AsyncByteSource>(
     server_key: &str,

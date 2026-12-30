@@ -389,9 +389,9 @@ fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
 /// another figure: the key library's own default for a script's run,
 /// 32,000,000, whatever the payment's length.
 ///
-/// The figure is one budget for everything a script's run holds: both stacks,
-/// a step's working memory, the copies a signature check makes of the script,
-/// and the instructions of its two scripts. An input whose script the
+/// The figure is one budget for what is counted of a script's run: both
+/// stacks, a step's working memory, the copies a signature check makes of the
+/// script, and the instructions of its two scripts. An input whose script the
 /// interpreter declines memory for under the budget is not judged:
 /// [`UnverifiableReason::MemoryNotJudged`], naming the unproven transaction
 /// (the payment itself or one of its ancestors), the input and the budget. The
@@ -447,6 +447,8 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
 /// with the transaction, the input, the resource and the budget; never
 /// served, never server-side. A decline under the work bound is
 /// [`WorkNotJudged`](UnverifiableReason::WorkNotJudged), not judged as well.
+/// A figure named on an earlier line covers more on this one: a host measures
+/// its own payments again before it keeps one.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_stream_with_memory_limit<
     S: AsyncByteSource,
@@ -492,6 +494,9 @@ pub async fn verify_brc29_payment_stream_with_memory_limit<
 /// hand (at most the figure's bytes) and read through the streaming reader.
 /// `memory_limit` is the budget for a script's run, as in
 /// [`verify_brc29_payment_stream_with_memory_limit`].
+/// The memory budget covers a script's instructions and a signature check's
+/// copies of the script, so a host that names a larger payment size names a
+/// `memory_limit` with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_stream_with_limits<
     S: AsyncByteSource,

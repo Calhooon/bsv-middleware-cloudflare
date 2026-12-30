@@ -46,7 +46,8 @@
 //! the transaction's height can lie before Genesis (`beforeGenesis`): no
 //! transaction its inputs reach, each line ended at the first a proof
 //! carries, is proven at Genesis or later. Neither is ever a taking, and the
-//! cure of both is that transaction with its own proof.
+//! cure of both is that transaction with its own proof, save for a payment
+//! whose transactions spend one coin twice, which no proof cures.
 //!
 //! NOT JUDGED here is no verdict on the payment: a host asks the wallet's
 //! door (the storage server's `internalizeAction`, which judges the payment
