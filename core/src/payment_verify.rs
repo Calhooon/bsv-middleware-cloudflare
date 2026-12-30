@@ -1724,7 +1724,13 @@ mod tests {
     /// A parent proven at `PROOF_HEIGHT`, locked to `lock`, paying `amount`;
     /// its root (= its txid).
     fn proven_parent(lock: Vec<u8>, amount: u64) -> Transaction {
-        spending(&rootless(&[(1, vec![0x52])]), &[(amount, lock)])
+        proven_parent_of(1, lock, amount)
+    }
+
+    /// [`proven_parent`] spending output 0 of the outside transaction that
+    /// pays `outside`: another amount is another outside coin.
+    fn proven_parent_of(outside: u64, lock: Vec<u8>, amount: u64) -> Transaction {
+        spending(&rootless(&[(outside, vec![0x52])]), &[(amount, lock)])
     }
 
     /// `tx` as the decoder hands a raw transaction to the tap, built by
@@ -3166,8 +3172,9 @@ mod tests {
     /// the header does not carry is a mismatch, whichever is asked first.
     #[tokio::test]
     async fn two_roots_at_one_height_are_two_questions() {
-        let honest = proven_parent(OP_TRUE.to_vec(), 600);
-        let forged = proven_parent(OP_TRUE.to_vec(), 500);
+        // Each parent spends a coin of its own.
+        let honest = proven_parent_of(1, OP_TRUE.to_vec(), 600);
+        let forged = proven_parent_of(2, OP_TRUE.to_vec(), 500);
         let mut subject = spending(&honest, &[(1000, our_script_bytes())]);
         let mut second = bsv_sdk::transaction::TransactionInput::new(forged.txid(), 0);
         second.unlocking_script = Some(bsv_sdk::script::UnlockingScript::new());
