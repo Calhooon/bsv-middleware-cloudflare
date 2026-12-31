@@ -27,6 +27,16 @@ pub const INSTRUCTION: usize = size_of::<ScriptChunk>();
 /// What the library counts for one element beside its bytes.
 const ELEMENT: usize = 32;
 
+/// What the key library allocates at most between a call that runs a script and
+/// its return, by its changelog's `[0.12.3]`: "at most `3 * B + 2 * S + 17 * T +
+/// 160 KiB` of heap on 64-bit targets, where `S` is the bytes of script and `T`
+/// the bytes of the transaction(s) handed in", `B` the memory budget. It gives no
+/// figure for wasm32, where the same bound is held to.
+fn allocated_at_most(budget: usize, payment: usize) -> usize {
+    let (a_budget, a_script, a_transaction, fixed) = (3, 2, 17, 163_840);
+    a_budget * budget + (a_script + a_transaction) * payment + fixed
+}
+
 /// One check: what it says, whether it holds, and the figures it read.
 pub struct Check {
     pub name: String,
@@ -413,7 +423,9 @@ pub async fn checks() -> Vec<Check> {
             }) if *b == budget as u64
         )
     };
-    for (n, taken) in [(23, true), (24, false)] {
+    // The last that is judged: each doubling needs twice the one before.
+    let last = if INSTRUCTION == 16 { 22 } else { 23 };
+    for (n, taken) in [(last, true), (last + 1, false)] {
         let word = judge(&doublings(n), None).await;
         let declined = matches!(&word, Err(w) if w.is_memory_decline());
         check(
@@ -451,6 +463,27 @@ pub async fn checks() -> Vec<Check> {
         "the largest payment: judged at the budget, declined just over it".into(),
         taken.is_ok() && named(&word),
         format!("{taken:?}, {word:?}"),
+    );
+
+    // The figures of the READMEs: a run at the default beside the largest
+    // payment, what a byte more of either adds, and the rest of an isolate.
+    let most = allocated_at_most(budget, DEFAULT_PAYMENT_BYTES_LIMIT);
+    let (figure, holds) = if INSTRUCTION == 16 {
+        (
+            16_000_000,
+            most == 59_837_440 && most < 64_000_000 && 128_000_000 - most == 68_162_560,
+        )
+    } else {
+        (32_000_000, most == 107_837_440)
+    };
+    let of_a_byte = (
+        allocated_at_most(budget + 1, DEFAULT_PAYMENT_BYTES_LIMIT) - most,
+        allocated_at_most(budget, DEFAULT_PAYMENT_BYTES_LIMIT + 1) - most,
+    );
+    check(
+        "the default, and what one run allocates at most beside the largest payment".into(),
+        budget == figure && holds && of_a_byte == (3, 19),
+        format!("{budget}, {most}, {of_a_byte:?}"),
     );
     checks
 }

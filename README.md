@@ -56,8 +56,8 @@ bsv-middleware-core = "0.6.0"
 
 Both crates require bsv-rs 0.12.3 or a later 0.12 patch (caret). The adapter needs Rust 1.91,
 the core Rust 1.89. Work limits are optional, default `None`. The run of each
-script of a payment is allowed `DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 32,000,000, the key library's own default. A
-host that needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit` or
+script of a payment is allowed `DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 16,000,000 in a Worker (wasm32), 32,000,000 on a
+64-bit host. A host that needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit` or
 `verify_brc29_payment_source_with_memory_limit`.
 
 - **A larger payment goes with a named memory figure.** The figure covers a script's instructions and the copies a
@@ -66,9 +66,15 @@ host that needs another figure names it with `verify_brc29_payment_budgeted_with
 - **A figure named on an earlier line covers more on this one.** It is one budget for both stacks, a step's working
   memory, both scripts' instructions and those copies, where it bounded each stack: measure your own payments again before
   you keep a figure or raise a size.
-- **The default is a count for one script's run, not a share of the isolate.** In a Worker's 128 MB it stands beside the
-  payment as read (614,400 bytes by default, many times that in memory), every other payment held at that moment and the
-  host's own state: leave room past the figure, and more of it before you raise either figure or admit many payments at once.
+- **What one run allocates.** By the key library's own bound, at most three times the memory figure, twice the scripts'
+  bytes, 17 times the transaction's bytes and 163,840 bytes more. At the default and the largest payment read by default
+  (614,400 bytes) that is 59,837,440 bytes in a Worker and 107,837,440 on a 64-bit host. The library states the bound for
+  64-bit targets and gives no figure for wasm32: the 64-bit bound is the one that holds there.
+- **Either figure raised raises that sum.** A byte more of `memory_limit` adds 3 bytes to it, a byte more of
+  `payment_bytes_limit` 19.
+- **What is left is for everything else.** Of an isolate's 128,000,000 bytes that sum leaves 68,162,560 for the payment as
+  the door itself reads it, every other payment held at that moment and the host's own state: measure your own payments
+  before you raise either figure or admit many at once.
 
 A script this host declines memory for under the budget is **not judged**: the budget is this host's memory bound, not
 a rule of the chain, and the answer is no verdict on the payment. The core's reason is `UnverifiableReason::MemoryNotJudged`
@@ -79,7 +85,7 @@ scripts of a transaction only when it carries no merkle path of its own, so a tr
 `PaymentVerifyError::memory_decline_body()`:
 
 ```json
-{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 32000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":32000000,"txid":"<txid>","input":1}
+{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 16000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":16000000,"txid":"<txid>","input":1}
 ```
 
 The way out for the payer: present the same payment again once that transaction has its proof

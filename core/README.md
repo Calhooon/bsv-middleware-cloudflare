@@ -15,7 +15,7 @@ Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes 
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
 The crates set no work bound themselves. The run of each script is allowed
-`DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 32,000,000, the key library's own default. A host
+`DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 16,000,000 on wasm32, 32,000,000 on a 64-bit target. A host
 that needs another figure names it with `verify_brc29_payment_stream_with_memory_limit`.
 
 - A larger payment goes with a named memory figure: the figure covers a script's instructions and the copies a signature
@@ -23,8 +23,15 @@ that needs another figure names it with `verify_brc29_payment_stream_with_memory
 - A figure named on an earlier line covers more on this one (it bounded each stack; it is now one budget for both
   stacks, a step's working memory, both scripts' instructions and those copies): measure your own payments again before you
   keep a figure or raise a size.
-- The default is a count for one script's run, not a share of the process. Beside it stand the payment as read, every
-  other payment held at that moment and the host's own state: leave room past the figure, in a 128 MB Worker above all.
+- What one run allocates. By the key library's own bound, at most three times the memory figure, twice the scripts'
+  bytes, 17 times the transaction's bytes and 163,840 bytes more. At the default and the largest payment read by
+  default (614,400 bytes) that is 59,837,440 bytes in a Worker and 107,837,440 on a 64-bit host. The library states the
+  bound for 64-bit targets and gives no figure for wasm32: the 64-bit bound is the one that holds there.
+- Either figure raised raises that sum. A byte more of `memory_limit` adds 3 bytes to it, a byte more of
+  `payment_bytes_limit` 19.
+- What is left is for everything else. Of an isolate's 128,000,000 bytes that sum leaves 68,162,560 for the payment as
+  the door itself reads it, every other payment held at that moment and the host's own state: measure your own payments
+  before you raise either figure or admit many at once.
 
 A script this host declines memory for under that budget is **not judged**: the
 budget is the host's memory bound, not a rule of the chain, and the answer is no

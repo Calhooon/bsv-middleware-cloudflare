@@ -11,16 +11,20 @@ The crate moves to the key library's 0.12 line.
   the library's types are in the crate's public signatures.
 - A coin made before Genesis is not judged, by the key library's setting, whatever the host's `chain_params` say of it: a
   payment that spends one is refused (`beforeGenesis`), naming the transaction that spends it and the input.
-- The memory a script's run is allowed is the constant `DEFAULT_STACK_MEMORY_LIMIT`, the key library's own default:
-  32,000,000 bytes, one budget for both stacks, a step's working memory, both scripts' instructions and a signature check's
-  copies of the script. A run that stays within it is judged. A host may name its own figure
-  (`verify_brc29_payment_stream_with_memory_limit`). A decline keeps its code and its fields; its sentence reads "bytes
-  for one script's run".
+- The memory a script's run is allowed is the constant `DEFAULT_STACK_MEMORY_LIMIT`: 16,000,000 bytes on wasm32, a
+  Worker's target, and 32,000,000 on a 64-bit one. It is one budget for both stacks, a step's working memory, both
+  scripts' instructions and a signature check's copies of the script. A run that stays within it is judged. A host may
+  name its own figure (`verify_brc29_payment_stream_with_memory_limit`). A decline keeps its code and its fields; its
+  sentence reads "bytes for one script's run".
 - A host that admits a larger payment names a memory figure with it: the figure covers a script's instructions and a
   signature check's copies of the script. A figure named on an earlier line covers more on this one: a host measures its
-  own payments again before it keeps a figure or raises a size. The default is a count for one script's run: in a Worker's
-  128 MB it stands beside the payment as read, every other payment held at that moment and the host's own state, so a host
-  leaves room past it.
+  own payments again before it keeps a figure or raises a size.
+- What one run allocates, by the key library's own bound: at most three times the memory figure, twice the scripts' bytes,
+  17 times the transaction's bytes and 163,840 bytes more. At the default and the largest payment read by default
+  (614,400 bytes) that is 59,837,440 bytes in a Worker and 107,837,440 on a 64-bit host. The library states the bound for
+  64-bit targets and gives no figure for wasm32: the 64-bit bound is the one that holds there. A byte more of the memory
+  figure adds 3, a byte more of the payment's figure 19. Of an isolate's 128,000,000 bytes it leaves 68,162,560 for the payment as the door itself reads it, every
+  other payment held at that moment and the host's own state: a host measures before it raises either figure.
 - A coin is spent by one input of a payment, whatever proofs its transactions carry. The check that runs a payment's
   scripts (`verify_brc29_payment` and its forms) does not take a payment whose transactions spend one twice, and answers
   the first fault it meets: `SpendRefused` (400 `ERR_PAYMENT_INVALID` in the adapter) for the transaction that spends the

@@ -148,7 +148,7 @@ try {
   // 7. The memory a script's run is allowed by default, on wasm32.
   const memory = await call('GET', '/script-memory')
   assert.equal(memory.instruction, 16)
-  assert.equal(memory.checks.length, 21)
+  assert.equal(memory.checks.length, 22)
   for (const c of memory.checks) assert.ok(c.holds, `script-memory ${c.name}: ${c.detail}`)
   lines.push(`script-memory: ${memory.checks.length} checks hold in the isolate, an instruction counting ${memory.instruction} bytes, in ${memory.linearMemory} bytes of linear memory`)
 

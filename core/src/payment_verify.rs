@@ -386,8 +386,9 @@ fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
 }
 
 /// The memory, in bytes, a script's run is allowed unless the host names
-/// another figure: the key library's own default for a script's run,
-/// 32,000,000, whatever the payment's length.
+/// another figure, whatever the payment's length: what the key library counts
+/// for a million instructions. That is 16,000,000 on wasm32, a Worker's target,
+/// and 32,000,000 on a 64-bit one.
 ///
 /// The figure is one budget for what is counted of a script's run: both
 /// stacks, a step's working memory, the copies a signature check makes of the
@@ -401,7 +402,7 @@ fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
 /// Every verifying function of this crate applies it; a host that needs
 /// another figure names it with
 /// [`verify_brc29_payment_stream_with_memory_limit`].
-pub const DEFAULT_STACK_MEMORY_LIMIT: usize = bsv_sdk::script::LEGACY_DEFAULT_MEMORY_LIMIT;
+pub const DEFAULT_STACK_MEMORY_LIMIT: usize = 1_000_000 * size_of::<bsv_sdk::script::ScriptChunk>();
 
 /// Verify a source with an optional local work bound per unproven input.
 /// Source failures are host faults. Missing mining context is server-side,

@@ -248,8 +248,9 @@ use bsv_sdk::block::BlockHeader;
 use serde::Deserialize;
 
 /// The memory a script's run is allowed at every verifying function of this
-/// adapter unless the host names another figure: 32,000,000 bytes, the key
-/// library's own default. The core's constant, re-exported.
+/// adapter unless the host names another figure: 16,000,000 bytes in a
+/// Worker (wasm32), 32,000,000 on a 64-bit host. The core's constant,
+/// re-exported.
 pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
 
 /// The code of the one answer to a script this host declines memory for
