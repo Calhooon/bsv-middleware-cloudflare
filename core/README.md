@@ -10,7 +10,7 @@ rules to its runtime; `bsv-middleware-cloudflare` 0.9.0 is the Cloudflare Worker
 bsv-middleware-core = "0.6.0"
 ```
 
-The SDK requirement is bsv-rs 0.12.2 (caret: 0.12.2 or a later 0.12 patch), and Rust 1.89; core 0.4.0 provides a source API and an optional work limit.
+The SDK requirement is bsv-rs 0.12.3 (caret: 0.12.3 or a later 0.12 patch), and Rust 1.89; core 0.4.0 provides a source API and an optional work limit.
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).

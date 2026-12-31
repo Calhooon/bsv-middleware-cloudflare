@@ -3,11 +3,11 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
-## Core 0.6.0 and adapter 0.9.0 - 2026-12-30
+## Core 0.6.0 and adapter 0.9.0 - 2026-12-31
 
 Both crates move to the key library's 0.12 line.
 
-- Both crates ask `bsv-rs = "0.12.2"` (caret). The core asks Rust 1.89, the adapter Rust 1.91. A host moves its own
+- Both crates ask `bsv-rs = "0.12.3"` (caret). The core asks Rust 1.89, the adapter Rust 1.91. A host moves its own
   `bsv-rs` requirement to 0.12 with them: the library's types are in the crates' public signatures.
 - A coin made before Genesis is not judged, by the key library's setting, whatever the host's `chain_params` say of it: a
   payment that spends one is refused (`beforeGenesis`), naming the transaction that spends it and the input.

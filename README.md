@@ -54,7 +54,7 @@ bsv-middleware-cloudflare = "0.9.0"
 bsv-middleware-core = "0.6.0"
 ```
 
-Both crates require bsv-rs 0.12.2 or a later 0.12 patch (caret). The adapter needs Rust 1.91,
+Both crates require bsv-rs 0.12.3 or a later 0.12 patch (caret). The adapter needs Rust 1.91,
 the core Rust 1.89. Work limits are optional, default `None`. The run of each
 script of a payment is allowed `DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 32,000,000, the key library's own default. A
 host that needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit` or
