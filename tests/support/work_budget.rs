@@ -409,12 +409,13 @@ async fn vectors_keep_their_words_with_default_and_fleet_budget() {
 // accounting is read here, not missed.
 
 /// The honest one-input P2PKH payment's smallest work limit: the 25-byte
-/// scriptCode its one signature check builds is part of it.
-const HONEST_SMALLEST_LIMIT: u64 = 515;
+/// scriptCode its one signature check builds is part of it, and so is each
+/// byte its scripts push.
+const HONEST_SMALLEST_LIMIT: u64 = 694;
 /// The hostile body's decline text: the four opcodes before its opening
-/// signature check and the 360,002-byte scriptCode that check builds
-/// (measured, the same in each run).
-const HOSTILE_WORK_DONE: &str = "work_done: 360006 }";
+/// signature check, the 175 bytes they push and the 360,002-byte scriptCode
+/// that check builds.
+const HOSTILE_WORK_DONE: &str = "work_done: 360181 }";
 
 #[tokio::test]
 async fn honest_p2pkh_verifies_at_its_smallest_limit_and_declines_one_under() {
@@ -487,7 +488,7 @@ async fn hostile_body_declines_at_one_million() {
                 && reason.contains(HOSTILE_WORK_DONE),
             "{reason}"
         );
-        // Under the budget named the decline is the host's work decline.
+        // Under the default memory budget the decline is the host's work decline.
         assert!(
             matches!(&word, PaymentVerdict::Unverifiable { reason } if reason.is_work_decline()),
             "{word:?}"
@@ -855,9 +856,125 @@ fn duplicating(element: u32) -> Payment {
     }
 }
 
-/// Peak `2 * (499_969 + 32) = 1_000_002` bytes on the node's count (each
-/// element's bytes and 32 bytes of its own): past the default by two.
-const OVER_THE_DEFAULT: u32 = 499_969;
+/// The forms of a coin that carries an inscription beside its P2PKH script.
+/// `before`: an `OP_0 OP_IF .. OP_ENDIF` envelope of one push, then the
+/// P2PKH; `after`: the P2PKH, then the envelope; `pushes`: the envelope
+/// first, its content in pushes of 520 bytes; `dropped`: the content pushed
+/// and dropped, then the P2PKH. One more, [`HELD`], keeps the content on the
+/// stack through the signature check and drops it last.
+const INSCRIPTIONS: [&str; 4] = ["before", "after", "pushes", "dropped"];
+const HELD: &str = "held";
+
+fn inscription_lock(form: &str, content: usize, pubkey: &[u8]) -> Vec<u8> {
+    let content = vec![0x61; content];
+    let mut data = Script::new();
+    if form == HELD {
+        // The content under the signature and the key (OP_ROT twice), the
+        // P2PKH, then OP_NIP.
+        data.write_bin(&content)
+            .write_opcode(0x7b)
+            .write_opcode(0x7b);
+        return [data.to_binary(), p2pkh(pubkey), vec![0x77]].concat();
+    }
+    if form == "dropped" {
+        data.write_bin(&content).write_opcode(0x75);
+    } else {
+        data.write_opcode(0x00)
+            .write_opcode(0x63)
+            .write_bin(b"ord")
+            .write_opcode(0x51)
+            .write_bin(b"text/plain")
+            .write_opcode(0x00);
+        let push = if form == "pushes" { 520 } else { content.len() };
+        for part in content.chunks(push) {
+            data.write_bin(part);
+        }
+        data.write_opcode(0x68);
+    }
+    let (data, key) = (data.to_binary(), p2pkh(pubkey));
+    if form == "after" {
+        [key, data].concat()
+    } else {
+        [data, key].concat()
+    }
+}
+
+/// A payment of exactly `len` bytes whose one unproven input spends, with a
+/// wallet's signature, a proven coin whose lock carries an inscription: all
+/// the payment's bytes but its frame are the inscription's.
+fn inscribed(form: &str, len: usize) -> Payment {
+    const REQUIRED: u64 = 1000;
+    let (server_key, sender, prefix, suffix, derived) = derivation();
+    let key = PrivateKey::from_hex(&format!("{:064x}", 7)).unwrap();
+    let pubkey = key.public_key().to_compressed();
+    let scope = SIGHASH_ALL | SIGHASH_FORKID;
+    let phantom = |txid, unlock: Vec<u8>, outputs: &[TxOutput]| {
+        let input = TxInput {
+            txid,
+            output_index: 0,
+            script: vec![],
+            sequence: u32::MAX,
+        };
+        serialize(2, &[input], &[unlock], outputs, 0)
+    };
+    let mut content = len - 1_000;
+    // A signature is a byte longer or shorter from one digest to the next:
+    // the coin's amount moves with each try, so the length is met.
+    for extra in 100..200 {
+        let coin = TxOutput {
+            satoshis: REQUIRED + extra,
+            script: inscription_lock(form, content, &pubkey),
+        };
+        let parent = phantom([0xaa; 32], vec![], std::slice::from_ref(&coin));
+        let root = sha256d(&parent);
+        let input = TxInput {
+            txid: root,
+            output_index: 0,
+            script: vec![],
+            sequence: u32::MAX,
+        };
+        let paid = TxOutput {
+            satoshis: REQUIRED,
+            script: derived.clone(),
+        };
+        let digest = TxSighashCache::new(2, vec![input], vec![paid.clone()], 0)
+            .sighash_dispatched_for_signing(0, &coin.script, coin.satoshis, scope);
+        let sig =
+            TransactionSignature::new(key.sign(&digest).unwrap(), scope).to_checksig_format();
+        let mut unlock = Script::new();
+        unlock.write_bin(&sig).write_bin(&pubkey);
+        let raw = phantom(root, unlock.to_binary(), &[paid]);
+        let bytes = beef(&parent, &[raw], 800_000, &root);
+        if bytes.len() != len {
+            content = content + len - bytes.len();
+            continue;
+        }
+        let mut shown = root;
+        shown.reverse();
+        return Payment {
+            server_key,
+            sender,
+            prefix,
+            suffix,
+            beef: bytes,
+            output_index: 0,
+            required: REQUIRED,
+            roots: HashMap::from([(800_000, to_hex(&shown))]),
+        };
+    }
+    panic!("{form}: no payment of {len} bytes");
+}
+
+/// What the budget counts for one instruction of a script.
+const INSTRUCTION: usize = size_of::<bsv_sdk::script::ScriptChunk>();
+
+/// The memory budget in force where the host names none.
+const DEFAULT_BUDGET: usize = bsv_middleware_cloudflare::DEFAULT_STACK_MEMORY_LIMIT;
+
+/// The element of the first [`duplicating`] payment past the default budget:
+/// each element counts its bytes and 32 of its own, and the script has six
+/// instructions.
+const OVER_THE_DEFAULT: u32 = ((DEFAULT_BUDGET - 6 * INSTRUCTION) / 2 - 32 + 1) as u32;
 
 const HEADERS: Option<&str> = Some("https://headers.example.com");
 
@@ -1015,11 +1132,10 @@ async fn adapter_doors(
 
 #[tokio::test]
 async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_the_service_doors() {
-    assert_eq!(
-        bsv_middleware_cloudflare::DEFAULT_STACK_MEMORY_LIMIT,
-        1_000_000
-    );
     let p = duplicating(OVER_THE_DEFAULT);
+    let default = DEFAULT_BUDGET as u64;
+    assert_eq!(default, 32_000_000);
+    let counted = 2 * (u64::from(OVER_THE_DEFAULT) + 32) + 6 * INSTRUCTION as u64;
     // Every door asks each proof's root before a script runs: the doors
     // that take a service or a lookup answer it here; a URL door asks its
     // header service over `fetch`, which a native test does not reach.
@@ -1031,11 +1147,11 @@ async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_the_service
                 bsv_middleware_cloudflare::PaymentVerifyError::Unverifiable {
                     reason: bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
                         input: Some(0),
-                        budget: 1_000_000,
-                        attempted: 1_000_002,
+                        budget,
+                        attempted,
                         ..
                     }
-                }
+                } if budget == default && attempted == counted
             ),
             "{door}: {error:?}"
         );
@@ -1055,6 +1171,7 @@ fn assert_not_judged_422(
     error: &bsv_middleware_cloudflare::PaymentVerifyError,
     txid: &str,
     resource: &str,
+    default: u64,
     attempted: u64,
 ) {
     let bsv_middleware_cloudflare::PaymentVerifyError::Unverifiable {
@@ -1073,7 +1190,7 @@ fn assert_not_judged_422(
     };
     assert_eq!(
         (t.as_str(), *input, r.as_str(), *budget, *a),
-        (txid, Some(1), resource, 1_000_000, attempted),
+        (txid, Some(1), resource, default, attempted),
         "{door} {resource}"
     );
     assert!(
@@ -1089,14 +1206,14 @@ fn assert_not_judged_422(
     assert_eq!(body["status"], "error", "{door}");
     assert_eq!(body["code"], "ERR_PAYMENT_MEMORY", "{door}");
     assert_eq!(body["resource"], resource, "{door}");
-    assert_eq!(body["budget"], 1_000_000, "{door}");
+    assert_eq!(body["budget"], default, "{door}");
     assert_eq!(body["txid"], txid, "{door}");
     assert_eq!(body["input"], 1, "{door}");
     assert_eq!(body.as_object().unwrap().len(), 7, "{door}: {body}");
     let description = body["description"].as_str().unwrap();
     assert_eq!(
         description,
-        not_judged_description(txid, 1, 1_000_000),
+        not_judged_description(txid, 1, default),
         "{door}"
     );
     let lower = description.to_lowercase();
@@ -1109,6 +1226,7 @@ fn assert_not_judged_422(
 async fn each_memory_resource_is_not_judged_422_with_its_body_at_the_service_doors() {
     let mut shown = false;
     for (resource, p, txid, attempted) in memory_declines() {
+        let default = DEFAULT_BUDGET as u64;
         // Every door asks each proof's root before a script runs: the doors
         // that take a service or a lookup answer it here; a URL door asks its
         // header service over `fetch`, which a native test does not reach.
@@ -1116,7 +1234,7 @@ async fn each_memory_resource_is_not_judged_422_with_its_body_at_the_service_doo
         assert_eq!(doors.len(), 2);
         for (door, answer) in doors {
             let error = answer.expect_err(door);
-            assert_not_judged_422(door, &error, &txid, &resource, attempted);
+            assert_not_judged_422(door, &error, &txid, &resource, default, attempted);
             if !shown {
                 println!(
                     "ERR_PAYMENT_MEMORY body: {}",
@@ -1131,7 +1249,7 @@ async fn each_memory_resource_is_not_judged_422_with_its_body_at_the_service_doo
 /// The decline's one description, word for word, with this door's values.
 fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
     format!(
-        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
+        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
     )
 }
 
@@ -1141,8 +1259,8 @@ fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
 #[tokio::test]
 async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ancestor() {
     for ancestor in [false, true] {
-        let (lock, attempted) = memory_lock("Stack");
-        let (p, txid) = declining(lock, ancestor);
+        let (p, txid, attempted) = past_the_default("Stack", ancestor);
+        let default = DEFAULT_BUDGET as u64;
         let case = if ancestor {
             "an unproven ancestor"
         } else {
@@ -1156,11 +1274,11 @@ async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ances
         let mut shown = Value::Null;
         for (door, answer) in doors {
             let error = answer.expect_err(door);
-            assert_not_judged_422(door, &error, &txid, "Stack", attempted);
+            assert_not_judged_422(door, &error, &txid, "Stack", default, attempted);
             shown = error.memory_decline_body().unwrap()["description"].clone();
             assert_eq!(
                 shown,
-                not_judged_description(&txid, 1, 1_000_000),
+                not_judged_description(&txid, 1, default),
                 "{case} {door}"
             );
         }
@@ -1171,7 +1289,7 @@ async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ances
 #[tokio::test]
 async fn a_script_that_judges_false_is_still_the_payers_400_at_every_adapter_door() {
     for ancestor in [false, true] {
-        let (lock, _) = memory_lock("false");
+        let (lock, _) = memory_lock("false", 0);
         let (p, txid) = declining(lock, ancestor);
         // A refused script rests on its coin's era, so every door asks the
         // proof's root before it answers: the doors that take a service or a
@@ -1212,7 +1330,7 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
     // decline and one it admits runs to the end.
     let mut p = duplicating(OVER_THE_DEFAULT);
     p.required += 1;
-    for limit in [1_000_002, 8_000_000] {
+    for limit in [DEFAULT_BUDGET + 2, 40_000_000] {
         let error = bsv_middleware_cloudflare::verify_brc29_payment_budgeted_with_memory_limit(
             &p.server_key,
             &p.sender,
@@ -1281,7 +1399,7 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
         p.required,
         Some(&service),
         None,
-        Some(8_000_000),
+        Some(40_000_000),
     )
     .await
     .unwrap()
@@ -1291,8 +1409,8 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door() {
-    // Peak 1,000,000 bytes on the node's count: at the budget, not past it.
-    let p = duplicating(499_968);
+    // One byte less an element than the first past the budget.
+    let p = duplicating(OVER_THE_DEFAULT - 1);
     let lookup = |height: u32| {
         let answer = p
             .roots
@@ -1318,40 +1436,66 @@ async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door()
     );
 }
 
-/// The locks of the three memory resources, each past the default budget by
-/// a byte or two, and of a script that judges false. `Stack`: one element of
-/// 500,001 bytes and its copy (1,000,002 on the main stack). `AltStack`: two
-/// such elements moved to the alt stack (1,000,002 there, the main stack
-/// never above 500,001). `ElementSize`: one element of 1,000,001 bytes,
-/// declined before it is built. `false`: `OP_0`, a script that runs and
-/// judges false.
-fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
+/// An unproven spend of a coin with an inscription of the largest size a
+/// payment can have is judged at the default memory budget, in each form.
+#[tokio::test]
+async fn an_unproven_spend_of_the_largest_inscription_is_judged_at_the_default() {
+    for form in INSCRIPTIONS {
+        let p = inscribed(form, bsv_middleware_cloudflare::DEFAULT_PAYMENT_BYTES_LIMIT);
+        for (door, answer) in service_doors(&p).await {
+            assert_eq!(answer.expect(door), p.required, "{form} {door}");
+        }
+    }
+}
+
+/// A payment of the largest size whose script keeps its content on the stack
+/// through the signature check is judged at the default memory budget.
+#[tokio::test]
+async fn the_largest_payment_whose_script_holds_its_content_through_the_signature_check_is_judged_at_the_default(
+) {
+    let p = inscribed(HELD, bsv_middleware_cloudflare::DEFAULT_PAYMENT_BYTES_LIMIT);
+    for (door, answer) in service_doors(&p).await {
+        assert_eq!(answer.expect(door), p.required, "{door}");
+    }
+}
+
+/// The locks of the three memory resources, each past `budget` by a byte or
+/// two, and of a script that judges false; with each, what the budget counts
+/// at the decline: every element's bytes and 32 of its own, and the script's
+/// instructions. `Stack`: one element and its copy. `AltStack`: two elements,
+/// each moved to the alt stack. `ElementSize`: one element longer than the
+/// budget by a byte, declined before it is built. `false`: `OP_0`, a script
+/// that runs and judges false.
+fn memory_lock(resource: &str, budget: usize) -> (Vec<u8>, u64) {
     let mut lock = Script::new();
+    // The element that, held twice in a script of `n` instructions, is past
+    // the budget.
+    let half = |n: usize| (budget - n * INSTRUCTION) / 2 - 32 + 1;
+    let number = |element: usize| i64::try_from(element).unwrap();
     let attempted = match resource {
         "Stack" => {
             lock.write_opcode(0x00)
-                .write_number(499_969)
+                .write_number(number(half(6)))
                 .write_opcode(0x80)
                 .write_opcode(0x76)
                 .write_opcode(0x6d);
-            1_000_002
+            2 * (half(6) + 32) + 6 * INSTRUCTION
         }
         "AltStack" => {
             for _ in 0..2 {
                 lock.write_opcode(0x00)
-                    .write_number(499_969)
+                    .write_number(number(half(9)))
                     .write_opcode(0x80)
                     .write_opcode(0x6b);
             }
-            1_000_002
+            2 * (half(9) + 32) + 9 * INSTRUCTION
         }
         "ElementSize" => {
             lock.write_opcode(0x00)
-                .write_number(1_000_001)
+                .write_number(number(budget + 1))
                 .write_opcode(0x80)
                 .write_opcode(0x75);
-            // The node's count: the element's bytes and 32 of its own.
-            1_000_033
+            budget + 1 + 32 + 5 * INSTRUCTION
         }
         "false" => {
             lock.write_opcode(0x00);
@@ -1360,7 +1504,7 @@ fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
         other => panic!("{other}"),
     };
     lock.write_opcode(0x51);
-    (lock.to_binary(), attempted)
+    (lock.to_binary(), attempted as u64)
 }
 
 /// A payment whose unproven transaction `T` spends two outputs of a proven
@@ -1448,13 +1592,20 @@ fn declining(lock: Vec<u8>, ancestor: bool) -> (Payment, String) {
     )
 }
 
+/// A payment past the default budget by `resource` ([`memory_lock`]), its
+/// transaction and what the budget counts at the decline.
+fn past_the_default(resource: &str, ancestor: bool) -> (Payment, String, u64) {
+    let (lock, attempted) = memory_lock(resource, DEFAULT_BUDGET);
+    let (p, txid) = declining(lock, ancestor);
+    (p, txid, attempted)
+}
+
 /// The three memory resources, each as the subject and as an ancestor.
 fn memory_declines() -> Vec<(String, Payment, String, u64)> {
     let mut cases = Vec::new();
     for resource in ["Stack", "AltStack", "ElementSize"] {
         for ancestor in [false, true] {
-            let (lock, attempted) = memory_lock(resource);
-            let (p, txid) = declining(lock, ancestor);
+            let (p, txid, attempted) = past_the_default(resource, ancestor);
             // The node's count is one budget over both stacks and every
             // element: each decline is reported as the stack's.
             let reported = "Stack";

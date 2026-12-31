@@ -55,7 +55,7 @@ use bsv_sdk::wallet::ProtoWallet;
 
 use crate::coin_era;
 use crate::header_service::{ChainTip, HeaderService, MerkleRoot, ServiceError};
-use crate::node_word::SPEND_REFUSED_CODE;
+use crate::node_word::{judging, SPEND_REFUSED_CODE};
 use crate::verdict::{PaymentVerdict, UnverifiableReason, VerifiedPayment};
 
 mod forms;
@@ -405,7 +405,7 @@ pub fn build(shape: &[Tx], coin: usize, spend: &Spend) -> Built {
 #[must_use]
 pub fn past_the_budget_in_its_proofs_era() -> Built {
     let mut lock = vec![0x51, 0x8d];
-    for _ in 0..20 {
+    for _ in 0..24 {
         lock.extend_from_slice(&[0x76, 0x7e]);
     }
     lock.extend_from_slice(&[0x75, 0x51]);
@@ -579,7 +579,7 @@ pub enum Node {
 /// the node's tip plus one, the standard word.
 #[must_use]
 pub fn node(b: &Built, coin_height: Option<u32>, node_tip: u32) -> Node {
-    let chain = ChainParams::mainnet();
+    let chain = judging(ChainParams::mainnet());
     let spend = node_tip + 1;
     let word = match chain.word_for_input(
         Word::Standard,

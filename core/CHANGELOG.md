@@ -3,6 +3,56 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## 0.6.0 (adapter 0.9.0) - 2026-12-31
+
+The crate moves to the key library's 0.12 line.
+
+- The crate asks `bsv-rs = "0.12.3"` (caret) and Rust 1.89. A host moves its own `bsv-rs` requirement to 0.12 with it:
+  the library's types are in the crate's public signatures.
+- A coin made before Genesis is not judged, by the key library's setting, whatever the host's `chain_params` say of it: a
+  payment that spends one is refused (`beforeGenesis`), naming the transaction that spends it and the input.
+- The memory a script's run is allowed is the constant `DEFAULT_STACK_MEMORY_LIMIT`: 16,000,000 bytes on wasm32, a
+  Worker's target, and 32,000,000 on a 64-bit one. It is one budget for both stacks, a step's working memory, both
+  scripts' instructions and a signature check's copies of the script. A run that stays within it is judged. The default
+  is a million instructions' worth, in the unit the library counts an instruction in on that target; a host that needs a
+  figure that does not move with the library names its own (`verify_brc29_payment_stream_with_memory_limit`). A decline
+  keeps its code and its fields; its sentence reads "bytes for one script's run".
+- A host that admits a larger payment names a memory figure with it: the figure covers a script's instructions and a
+  signature check's copies of the script. A figure named on an earlier line covers more on this one: a host measures its
+  own payments again before it keeps a figure or raises a size.
+- What one run holds on a 64-bit host. The published key library states a bound for 64-bit targets (its changelog,
+  `[0.12.3]`): judging a spend holds at most `3 * B + 2 * S + 17 * T + 160 KiB` of heap, where `B` is the memory budget,
+  `S` the bytes of script, `T` the bytes of the transactions handed in, and 160 KiB is 163,840 bytes. At a 64-bit host's
+  default and the largest payment read by default (614,400 bytes, counted whole as `S` and as `T`) that is 107,837,440
+  bytes for one run. In that formula a byte more of `memory_limit` adds 3 bytes, a byte more of `payment_bytes_limit`
+  19.
+- What is held in a Worker (wasm32). The published library states its bound for 64-bit targets and none for wasm32. What
+  this repository's checks hold in a Worker is the budget: the default there is 16,000,000 bytes, and at the largest
+  payment a run the library counts at that figure is judged and one it counts a byte over is declined. They hold no
+  figure for what a run allocates there. The 64-bit formula worked with a Worker's default gives 59,837,440 bytes: a
+  guide for a host's own measure, not a bound. A host measures its own payments, on its own target, before it raises
+  either figure.
+- A coin is spent by one input of a payment, whatever proofs its transactions carry. The check that runs a payment's
+  scripts (`verify_brc29_payment` and its forms) does not take a payment whose transactions spend one twice, and answers
+  the first fault it meets: `SpendRefused` (400 `ERR_PAYMENT_INVALID` in the adapter) for the transaction that spends the
+  coin again; `NotJudged` (`other`, 422 `ERR_NOT_JUDGED`) where the payment shows that transaction mined, by a proof of
+  it or of one that rests on it; `MemoryNotJudged` (422 `ERR_PAYMENT_MEMORY`) where a script past the memory budget is
+  met first, or `WorkNotJudged` (422 `ERR_PAYMENT_WORK`) where one past a work limit the host names is. Another fault met
+  first keeps its own answer.
+- The text of one answer: `NotJudged` (`other`, 422 `ERR_NOT_JUDGED` in the adapter), given where the payment shows the
+  transaction it names mined, says "where this transaction's own proof is not in the payment,
+  present the same payment again with it; a payment that spends a coin twice is not taken with any proof".
+  Its status, its code and its fields are as they were.
+- Where two proofs of a payment carry one transaction, its coins are judged at the height of the last.
+- A work limit a host names stays the host's. Each byte a script pushes is charged to it, each signature check at least
+  188 units, `OP_ROLL` its depth and `OP_IFDUP` the bytes it reads: a one-input P2PKH spend is 694 units. A host
+  measures its own payments on this line before it sets a tighter figure.
+- A payment with an unproven confiscation transaction (its first output's script begins `00 6a 04 63 66 74 78`) is not
+  judged (`other`, 422 in the adapter): present it again with that transaction's proof. A coin of a
+  proven one is judged by its script once it is 1,000 blocks deep, by the tip the check asks the header service for. One
+  less deep is not judged (`other`): present the payment again when it is. With no tip from the header service the answer
+  is `MiningContextUnavailable` (`needsTip`, 503 in the adapter).
+
 ## 0.5.4 (adapter 0.8.5) - 2026-12-24
 
 The wait a header service asks reaches the payment check's answer, and two of its answers are cured by a transaction's

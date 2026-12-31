@@ -2,22 +2,42 @@
 
 The runtime-free rules of BSV BRC-103/104 authentication and BRC-29 payment verification: what a server must
 compute and decide, with no transport, no store, no clock and no network of its own. A host crate adapts these
-rules to its runtime; `bsv-middleware-cloudflare` 0.8.0 is the Cloudflare Workers host.
+rules to its runtime; `bsv-middleware-cloudflare` 0.9.0 is the Cloudflare Workers host.
 
 ## Install
 
 ```toml
-bsv-middleware-core = "0.5.0"
+bsv-middleware-core = "0.6.0"
 ```
 
-The SDK requirement is bsv-rs 0.9.15 (caret: 0.9.15 or a later 0.9 patch, since core 0.5.2); core 0.4.0 provides a source API and an optional work limit.
+The SDK requirement is bsv-rs 0.12.3 (caret: 0.12.3 or a later 0.12 patch), and Rust 1.89; core 0.4.0 provides a source API and an optional work limit.
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
-The crates set no work bound themselves; every script is held to
-`DEFAULT_STACK_MEMORY_LIMIT` (1,000,000) bytes of stack memory per stack unless the
-host names another figure; bsv-rs advisory GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB
-isolate is 8,000,000.
+The crates set no work bound themselves. The run of each script is allowed `DEFAULT_STACK_MEMORY_LIMIT` bytes of memory:
+16,000,000 on wasm32, 32,000,000 on a 64-bit target. The default is a million instructions' worth, in the unit the
+library counts an instruction in on that target; a host that needs a figure that does not move with the library names
+its own (`memory_limit`), with `verify_brc29_payment_stream_with_memory_limit`.
+
+- A larger payment goes with a named memory figure: the figure covers a script's instructions and the copies a signature
+  check makes of it, so a host that raises `payment_bytes_limit` names `memory_limit` in the same call.
+- A figure named on an earlier line covers more on this one (it bounded each stack; it is now one budget for both
+  stacks, a step's working memory, both scripts' instructions and those copies): measure your own payments again before you
+  keep a figure or raise a size.
+- What one run holds on a 64-bit host. The published key library states a bound for 64-bit targets (its changelog,
+  `[0.12.3]`): judging a spend holds at most `3 * B + 2 * S + 17 * T + 160 KiB` of heap, where `B` is the memory budget,
+  `S` the bytes of script, `T` the bytes of the transactions handed in, and 160 KiB is 163,840 bytes. At a 64-bit host's
+  default and the largest payment read by default (614,400 bytes, counted whole as `S` and as `T`) that is 107,837,440
+  bytes for one run. In that formula a byte more of `memory_limit` adds 3 bytes, a byte more of `payment_bytes_limit`
+  19.
+- What is held in a Worker (wasm32). The published library states its bound for 64-bit targets and none for wasm32. What
+  this repository's checks hold in a Worker is the budget: the default there is 16,000,000 bytes, and at the largest
+  payment a run the library counts at that figure is judged and one it counts a byte over is declined. They hold no
+  figure for what a run allocates there. The 64-bit formula worked with a Worker's default gives 59,837,440 bytes: a
+  guide for a host's own measure, not a bound.
+- What is left is for everything else. Beside a run, a host holds the payment as the door itself reads it, every other
+  payment held at that moment and its own state: measure your own payments, on your own target, before you raise either
+  figure or admit many at once.
 
 A script this host declines memory for under that budget is **not judged**: the
 budget is the host's memory bound, not a rule of the chain, and the answer is no
@@ -28,12 +48,13 @@ payment itself or one of its ancestors (bsv-rs runs the scripts of a transaction
 only when it carries no merkle path of its own), and its input (from the payer's own
 bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the budget in force at the door;
 `PaymentVerdict::is_memory_decline()` names it. Its text (`reason.to_string()`) is
-the description to give the payer, with the way out:
+the description to give the payer, with the way out (here at a 64-bit target's default;
+on wasm32 the default's figure is 16000000):
 
 > Not judged: this host declined memory for the script of input 1 of transaction
 > \<txid\>, an unproven transaction in this payment's BEEF (the payment itself or one
-> of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of
-> this host, not a rule of the chain, and no verdict on the payment. Present this
+> of its ancestors). This host's memory bound is 32000000 bytes for one script's run: a
+> bound of this host, not a rule of the chain, and no verdict on the payment. Present this
 > payment again once transaction \<txid\> has its proof; do not pay a second time for it.
 
 The adapter answers it 422 `ERR_PAYMENT_MEMORY`. The reference verifier runs under no
@@ -71,7 +92,8 @@ before any reader is built; `verify_brc29_payment_stream` counts the bytes as it
 them from the source and pulls no further once it holds one byte past the figure, so no
 reader and no tap sees a byte past it. A host that needs another figure names it with
 `verify_brc29_payment_stream_with_limits` (`verify_brc29_payment_stream_with_memory_limit`
-with a last `payment_bytes_limit: Option<usize>`; `None` means the default).
+with a last `payment_bytes_limit: Option<usize>`; `None` means the default), and names
+`memory_limit` with a larger one.
 
 The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's. An ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
 
@@ -175,7 +197,8 @@ the other differences.
 Core callers add `work_limit: None` to `verify_brc29_payment` and
 `verify_brc29_payment_verified`. `verify_brc29_payment_stream` takes an
 `AsyncByteSource`; `SliceSource` is the bounded-chunk slice wrapper.
-Implement `HeaderService::mining_tip` for finality and coinbase maturity.
+Implement `HeaderService::mining_tip` for finality and the maturity of a coin of a coinbase or a
+confiscation transaction.
 Missing context is a server-side `MiningContextUnavailable`, never a guessed verdict.
 
 The adapter keeps its existing verify signatures with no budget. Read
@@ -183,7 +206,8 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 490.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 694.
+A host measures its own payments on this line before it sets a tighter one.
 A resource decline is payer-side, 400 `ERR_PAYMENT_INVALID`, with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
 total request work (Paid defaults to 30 seconds); this release adds no request clock.
@@ -255,14 +279,18 @@ header is asked. The check never rewrites a payer's bytes. The same holds at `ve
    that differs from its header is `RootMismatch`; one the service could not answer is `Unverifiable` with
    `HeaderLookupFailed { height, .. }`, a refusal (fail closed, by the rule adopted 2026-10-08: an unchecked root is
    not evidence);
-4. the tip, only where it can move the spend's era or where a lock time or a coinbase's depth needs it;
+4. the tip, only where it can move the spend's era or where a lock time or a coin's depth needs it;
 5. the scripts, under the node's standard word: a spend judged and refused is `SpendRefused { txid, input, .. }`; one
    not judged (this host's memory or work bound, a coin's era not settled, a parent the payment gives by its id
    alone) is `MemoryNotJudged`, `WorkNotJudged` or `NotJudged`, never a refusal; all taken is `Verified`. A refused
    transaction that the payment's own proofs show is mined, itself or by one that rests on it, is `NotJudged` (`other`);
    one that pays a script hash is refused where every height it can have is at or past Genesis, else `NotJudged`
    (`beforeGenesis`). Both name the transaction and no input: present the same payment again with that transaction's own
-   proof.
+   proof. The text of the first (`other`) says: "where this transaction's own proof is not in the payment, present the
+   same payment again with it; a payment that spends a coin twice is not taken with any proof".
+   A payment whose transactions spend one coin twice is not taken, and no proof cures it: it is answered by the
+   first fault met, `SpendRefused` or `NotJudged` (`other`) of the transaction that spends the coin again, or the word of
+   a fault met before it.
 
 `verify_brc29_payment_verified` answers the same with the subject's txid (`VerifiedPayment { satoshis, txid }`).
 
@@ -333,7 +361,7 @@ waiting. The kit can show that a store races; it cannot show that a store never 
 and runs it in its own tests:
 
 ```rust,ignore
-// [dev-dependencies] bsv-middleware-core = { version = "0.5.0", features = ["conformance"] }
+// [dev-dependencies] bsv-middleware-core = { version = "0.6.0", features = ["conformance"] }
 let fail = |on: bool| store.fail(on); // the store's fault switch, if it has one
 conformance::prefix_store(&store, "run-1").fault(&fail).run().await.unwrap();
 ```

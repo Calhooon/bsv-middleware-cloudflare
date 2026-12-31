@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-middleware-cloudflare"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-middleware-core"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bsv-rs",
@@ -144,9 +144,9 @@ dependencies = [
 
 [[package]]
 name = "bsv-rs"
-version = "0.9.15"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fa97d67f2668975dfedc29f3cfb4e50be45ed1a9a0f41675958ba8bc3f7e530"
+checksum = "e51cb2079273749ca315281d8312d674378a4b69734ea637a9a241a5acd7ae5d"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1139,9 +1139,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

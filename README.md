@@ -49,17 +49,39 @@ Where the payment door answers a situation otherwise than the reference's paymen
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.8.1"
+bsv-middleware-cloudflare = "0.9.0"
 # Runtime-free hosts:
-bsv-middleware-core = "0.5.0"
+bsv-middleware-core = "0.6.0"
 ```
 
-Both crates require bsv-rs 0.9.15 or a later 0.9 patch (caret). Work limits are optional, default `None`. Every script a
-payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
-GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
-and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
-needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit`
-or `verify_brc29_payment_source_with_memory_limit`.
+Both crates require bsv-rs 0.12.3 or a later 0.12 patch (caret). The adapter needs Rust 1.91, the core Rust 1.89. Work
+limits are optional, default `None`. The run of each script of a payment is allowed `DEFAULT_STACK_MEMORY_LIMIT` bytes
+of memory: 16,000,000 in a Worker (wasm32), 32,000,000 on a 64-bit host. The default is a million instructions' worth,
+in the unit the library counts an instruction in on that target; a host that needs a figure that does not move with the
+library names its own (`memory_limit`), with `verify_brc29_payment_budgeted_with_memory_limit` or
+`verify_brc29_payment_source_with_memory_limit`.
+
+- **A larger payment goes with a named memory figure.** The figure covers a script's instructions and the copies a
+  signature check makes of it, so it is used up by a script's length: a host that raises `payment_bytes_limit` names
+  `memory_limit` in the same call.
+- **A figure named on an earlier line covers more on this one.** It is one budget for both stacks, a step's working
+  memory, both scripts' instructions and those copies, where it bounded each stack: measure your own payments again before
+  you keep a figure or raise a size.
+- **What one run holds on a 64-bit host.** The published key library states a bound for 64-bit targets (its changelog,
+  `[0.12.3]`): judging a spend holds at most `3 * B + 2 * S + 17 * T + 160 KiB` of heap, where `B` is the memory budget,
+  `S` the bytes of script, `T` the bytes of the transactions handed in, and 160 KiB is 163,840 bytes. At a 64-bit host's
+  default and the largest payment read by default (614,400 bytes, counted whole as `S` and as `T`) that is 107,837,440
+  bytes for one run. In that formula a byte more of `memory_limit` adds 3 bytes, a byte more of `payment_bytes_limit`
+  19.
+- **What is held in a Worker (wasm32).** The published library states its bound for 64-bit targets and none for wasm32.
+  What this repository's checks hold in a Worker is the budget: the default there is 16,000,000 bytes, and at the
+  largest payment a run the library counts at that figure is judged and one it counts a byte over is declined. They hold
+  no figure for what a run allocates there. The 64-bit formula worked with a Worker's default gives 59,837,440 bytes: a
+  guide for a host's own measure, not a bound.
+- **What is left is for everything else.** Beside a run, a host holds the payment as the door itself reads it, every
+  other payment held at that moment and its own state: measure your own payments, on your own target, before you raise
+  either figure or admit many at once.
+
 A script this host declines memory for under the budget is **not judged**: the budget is this host's memory bound, not
 a rule of the chain, and the answer is no verdict on the payment. The core's reason is `UnverifiableReason::MemoryNotJudged`
 (the unproven transaction whose script was running, which is the payment itself or one of its ancestors, and its input,
@@ -69,7 +91,7 @@ scripts of a transaction only when it carries no merkle path of its own, so a tr
 `PaymentVerifyError::memory_decline_body()`:
 
 ```json
-{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
+{"status":"error","code":"ERR_PAYMENT_MEMORY","description":"Not judged: this host declined memory for the script of input 1 of transaction <txid>, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 16000000 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction <txid> has its proof; do not pay a second time for it.","resource":"Stack","budget":16000000,"txid":"<txid>","input":1}
 ```
 
 The way out for the payer: present the same payment again once that transaction has its proof
@@ -155,7 +177,7 @@ Each door logs one line per such decline, for a host to count them: `payment.not
 resource=Size size=<bytes or none> budget=<bytes> payer=<the sender's public identity key>`. A host that needs another
 figure names it with `verify_brc29_payment_budgeted_with_limits` (a slice) or `verify_brc29_payment_source_with_limits`
 (a source), each the `_with_memory_limit` function with a last `payment_bytes_limit: Option<usize>`; `None` means the
-default.
+default. A host that names a larger size names `memory_limit` with it ([Install](#install)).
 
 ### A request body larger than this host reads: 413; 503 while it holds as many as it reads at once; 408 when it does not arrive in time
 
@@ -286,7 +308,8 @@ refused after (`ERR_REPLAYED_REQUEST`). What each store holds of that is under
 Core callers add `work_limit: None` to `verify_brc29_payment` and
 `verify_brc29_payment_verified`. `verify_brc29_payment_stream` takes an
 `AsyncByteSource`; `SliceSource` is the bounded-chunk slice wrapper.
-Implement `HeaderService::mining_tip` for finality and coinbase maturity.
+Implement `HeaderService::mining_tip` for finality and the maturity of a coin of a coinbase or a
+confiscation transaction.
 Missing context is a server-side `MiningContextUnavailable`, never a guessed verdict.
 
 The adapter keeps its existing verify signatures with no budget. Read
@@ -294,7 +317,8 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 490.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 694.
+A host measures its own payments on this line before it sets a tighter one.
 A work decline is this host's, not the payer's: not judged, 422 `ERR_PAYMENT_WORK`
 (`WorkNotJudged`), with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
@@ -915,8 +939,8 @@ is the one predicate the table needs.
 | `Underpaid`, `WrongScript`, `RootMismatch` | 400 | `ERR_PAYMENT_INVALID` | kept |
 | `Ok(satoshis)` | serve | | |
 
-Two of the `NotJudged` answers name a transaction and no input, and are cured by that transaction's own proof. A refusal
-is of a transaction not yet mined, and these may be mined already:
+Two of the `NotJudged` answers name a transaction and no input, and are cured by that transaction's own proof, save where
+the payment spends a coin twice (below). A refusal is of a transaction not yet mined, and these may be mined already:
 
 | the transaction | the answer |
 |---|---|
@@ -925,7 +949,15 @@ is of a transaction not yet mined, and these may be mined already:
 | pays a script hash, and rests on a transaction proven at Genesis or later | refused, `ERR_SPEND_REFUSED` |
 | either of the first two, given with its own proof | judged by that proof: its scripts are not run |
 
-The payer sends the same payment again with that transaction's own proof, and makes no new payment.
+The payer sends the same payment again with that transaction's own proof, and makes no new payment. The text of the first
+(`other`) says: "where this transaction's own proof is not in the payment, present the same payment again with it; a
+payment that spends a coin twice is not taken with any proof".
+
+A payment whose transactions spend one coin twice is not taken, and no proof cures it. It is answered by the first fault
+the check meets: 400 `ERR_PAYMENT_INVALID` (`data.code` `ERR_SPEND_REFUSED`) for the transaction that spends the coin
+again; 422 `ERR_NOT_JUDGED` (`other`) where the payment shows that transaction mined; 422 `ERR_PAYMENT_MEMORY`, or 422
+`ERR_PAYMENT_WORK` under a work limit the host names, where a script past that bound is met first. Another fault met first
+keeps its own answer.
 
 `PaymentVerifyError::retry_after_seconds()` is the wait the header service asked: the `Retry-After` of the call it
 refused, in whole seconds; `None` where it asked none, or named a date. This crate's own 503 carries it as
@@ -1029,7 +1061,7 @@ and a write at one edge reaches the others after about 60 seconds.
 A DO auth backend does not change the payment backend; select D1 separately.
 
 ```toml
-bsv-middleware-cloudflare = { version = "0.8.0", features = ["d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.9.0", features = ["d1-claims"] }
 ```
 
 ## Session storage backends

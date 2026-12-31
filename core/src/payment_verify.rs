@@ -27,7 +27,7 @@
 //! names the offset and one of the reader's twenty-four kinds
 //! ([`UnverifiableReason::InvalidBeef`]), none of which is a count. The
 //! caller may set a local work bound per input. Every script run
-//! is held to a per-stack memory budget, [`DEFAULT_STACK_MEMORY_LIMIT`]
+//! is held to a memory budget, [`DEFAULT_STACK_MEMORY_LIMIT`]
 //! unless the host names another
 //! ([`verify_brc29_payment_stream_with_memory_limit`]). The primary API takes
 //! an asynchronous byte source; slice APIs read the slice in bounded chunks.
@@ -271,7 +271,7 @@ pub async fn verify_brc29_payment<H: HeaderService + ?Sized>(
 /// second time); `Ok(Err(word))` is a refusal in the core's words (never
 /// `Verified`); `Err(fault)` is the host's own fault.
 /// `work_limit` bounds each unproven input; `None` imposes no local budget.
-/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack,
+/// Every script's run is held to [`DEFAULT_STACK_MEMORY_LIMIT`],
 /// and a slice longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`] is
 /// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged) with its length,
 /// before any reader is built.
@@ -385,34 +385,30 @@ fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
     bytes.reserve_exact(target - bytes.len());
 }
 
-/// The per-stack memory budget, in bytes, every script this door runs is held
-/// to unless the host names another: 1,000,000 bytes.
+/// The memory, in bytes, a script's run is allowed unless the host names
+/// another figure, whatever the payment's length: what the key library counts
+/// for a million instructions. That is 16,000,000 on wasm32, a Worker's target,
+/// and 32,000,000 on a 64-bit one. A host that needs a figure that does not
+/// move with the library names its own.
 ///
-/// bsv-rs advisory GHSA-7vx5-cf5p-5c48 asks a host for a budget at or below a
-/// sixteenth of its memory ceiling (8,000,000 bytes for a 128 MB Workers
-/// isolate), because a script's heaviest arithmetic step momentarily holds
-/// about 13 times the bytes on its stack. A Worker holds the request and its
-/// own state beside the verifier, so this door names a figure well under that
-/// ceiling. An ordinary payment's scripts hold well under a kilobyte of
-/// stack, so no ordinary payment is near it. bsv-rs's own default sets no
-/// budget, so this door never leaves the budget to it. The budget bounds a
-/// script step's working memory as it bounds an element's storage. An input whose script the interpreter declines
-/// memory for under the budget is not judged:
+/// The figure is one budget for what is counted of a script's run: both
+/// stacks, a step's working memory, the copies a signature check makes of the
+/// script, and the instructions of its two scripts. An input whose script the
+/// interpreter declines memory for under the budget is not judged:
 /// [`UnverifiableReason::MemoryNotJudged`], naming the unproven transaction
-/// (the payment itself or one of its ancestors), the input and this budget. The bound
-/// is this host's, not a rule of the chain, and the answer is no verdict on
-/// the script or the payment; the reference verifier runs under no such
-/// ceiling and names no budget here.
+/// (the payment itself or one of its ancestors), the input and the budget. The
+/// bound is this host's, not a rule of the chain, and the answer is no verdict
+/// on the script or the payment.
 ///
 /// Every verifying function of this crate applies it; a host that needs
 /// another figure names it with
 /// [`verify_brc29_payment_stream_with_memory_limit`].
-pub const DEFAULT_STACK_MEMORY_LIMIT: usize = 1_000_000;
+pub const DEFAULT_STACK_MEMORY_LIMIT: usize = 1_000_000 * size_of::<bsv_sdk::script::ScriptChunk>();
 
 /// Verify a source with an optional local work bound per unproven input.
 /// Source failures are host faults. Missing mining context is server-side,
 /// never evidence that a payer's time lock or coinbase spend is invalid.
-/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack,
+/// Every script's run is held to [`DEFAULT_STACK_MEMORY_LIMIT`],
 /// and the source is read no further than [`DEFAULT_PAYMENT_BYTES_LIMIT`]
 /// plus one byte ([`verify_brc29_payment_stream_with_limits`]).
 #[allow(clippy::too_many_arguments)]
@@ -442,18 +438,19 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
     .await
 }
 
-/// [`verify_brc29_payment_stream`] with the per-stack memory budget named by
+/// [`verify_brc29_payment_stream`] with the memory budget named by
 /// the host, for a host that needs another figure: `Some(n)` holds every
-/// script to `n` bytes per stack (the advisory asks for a figure at or below
-/// a sixteenth of the host's memory ceiling; `n` is passed to bsv-rs as
-/// given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
-/// own default (no budget). A decline under the budget is
+/// script's run to `n` bytes, whatever the payment's length (`n` is passed to
+/// bsv-rs as given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`]. A decline
+/// under the budget is
 /// [`Unverifiable`](PaymentVerdict::Unverifiable) with
 /// [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged)
 /// ([`PaymentVerdict::is_memory_decline`]): not judged at this host's bound,
 /// with the transaction, the input, the resource and the budget; never
 /// served, never server-side. A decline under the work bound is
 /// [`WorkNotJudged`](UnverifiableReason::WorkNotJudged), not judged as well.
+/// A figure named on an earlier line covers more on this one: a host measures
+/// its own payments again before it keeps one.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_stream_with_memory_limit<
     S: AsyncByteSource,
@@ -497,8 +494,11 @@ pub async fn verify_brc29_payment_stream_with_memory_limit<
 /// read no further), before any transaction is parsed: no reader is built
 /// and no tap sees a byte of it. A payment within the figure is held in
 /// hand (at most the figure's bytes) and read through the streaming reader.
-/// `memory_limit` is the per-stack budget, as in
+/// `memory_limit` is the budget for a script's run, as in
 /// [`verify_brc29_payment_stream_with_memory_limit`].
+/// The memory budget covers a script's instructions and a signature check's
+/// copies of the script, so a host that names a larger payment size names a
+/// `memory_limit` with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_stream_with_limits<
     S: AsyncByteSource,
@@ -760,7 +760,7 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
     // The tip is asked where it can move the spend's era or where only a
     // tip settles a check; it is never below a height the payment's proofs
     // give, so the spend has one height for the whole judgment.
-    let chain = service.chain_params();
+    let chain = node_word::judging(service.chain_params());
     let highest = bundle.highest();
     let latest = chain.genesis_height.max(chain.chronicle_height);
     // No header is asked for the era of a payment whose output already
@@ -790,10 +790,10 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
         answer.unwrap_or(None)
     };
     let tip = match &bundle {
-        // A lock time or a coinbase's depth: the tip and its median time.
+        // A lock time or a coin's depth: the tip and its median time.
         b if b.needs_tip() => no_older_than(heard(service.mining_tip().await), highest),
         // Only the spend's era: the tip's height alone decides it. No lock
-        // time is in force and no proven coinbase is spent here (the bundle
+        // time is in force and no coin that matures is spent here (the bundle
         // says so, by the reader's own rule), so the reader never reads a
         // median time; it is set to 0, under which a time lock would read as
         // not yet final: a refusal, never a taking.
@@ -1067,7 +1067,7 @@ struct Tap<'p> {
     unanchored: Option<Hash32>,
     /// A BUMP claims a height no header service can be asked for.
     beyond_headers: Option<Refusal>,
-    /// The per-stack memory budget in force at this door, in bytes: the
+    /// The memory budget in force at this door, in bytes: the
     /// figure a memory decline names as its `budget`.
     memory_budget: u64,
 }
@@ -1840,7 +1840,7 @@ mod tests {
             assert_eq!(
                 text,
                 format!(
-                    "Not judged: this host declined memory for the script of input 3 of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 10 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
+                    "Not judged: this host declined memory for the script of input 3 of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 10 bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
                 )
             );
             for word in ["invalid", "bad", "malformed", "rejected"] {
@@ -2047,7 +2047,7 @@ mod tests {
                     assert_eq!(
                         reason.to_string(),
                         format!(
-                            "Not judged: this host declined memory for the script of input 1 of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
+                            "Not judged: this host declined memory for the script of input 1 of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes for one script's run: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof; do not pay a second time for it."
                         )
                     );
                 }
@@ -3499,10 +3499,10 @@ mod tests {
             beef_written_at(&[&parent, &subject], 0, AFTER_CHRONICLE)
         };
         match name {
-            // Storage past the memory budget: twenty doublings.
+            // Storage past the memory budget: twenty-four doublings.
             "memory" => {
                 let mut lock = doubled(&[]);
-                for _ in 0..20 {
+                for _ in 0..24 {
                     lock.extend_from_slice(&[0x76, 0x7e]);
                 }
                 lock.extend_from_slice(&[0x75, 0x51]);

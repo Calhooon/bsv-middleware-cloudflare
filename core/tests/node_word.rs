@@ -10,9 +10,12 @@
 
 #![cfg(feature = "conformance")]
 
+#[path = "support/before_genesis.rs"]
+mod before_genesis;
 #[path = "support/doors.rs"]
 mod doors;
 
+use before_genesis::{over, proven, written, Entry};
 use bsv_middleware_core::conformance::payment::{
     self, build, class_of, every_form, node_word_rules, Case, Class, Spend, Tx, EVERY_FORM_SEED,
     PRICE, VECTORS,
@@ -303,7 +306,9 @@ async fn a_parent_by_id_alone_is_not_judged_at_every_door() {
 }
 
 /// The two answers a transaction's own proof cures: each names the
-/// transaction, no input, and that remedy, on the wallet server's wire.
+/// transaction, no input, and that remedy, on the wallet server's wire. The
+/// first, given to a payment that spends a coin twice as well, says that no
+/// proof has such a payment taken.
 #[tokio::test]
 async fn the_two_answers_a_transactions_own_proof_cures() {
     let held = std::cell::RefCell::new(Vec::new());
@@ -331,14 +336,16 @@ async fn the_two_answers_a_transactions_own_proof_cures() {
         }
     })
     .await;
-    for (name, cause) in [
+    for (name, cause, ends) in [
         (
             "a refused ancestor that a proven parent of the payment rests on",
             "other",
+            "and a rule for a transaction not yet mined does not refuse it: where this transaction's own proof is not in the payment, present the same payment again with it; a payment that spends a coin twice is not taken with any proof",
         ),
         (
             "an ancestor pays a script hash, its coin proven before Genesis",
             "beforeGenesis",
+            "present the same payment again with this transaction's own proof",
         ),
     ] {
         let held = held.borrow();
@@ -353,13 +360,8 @@ async fn the_two_answers_a_transactions_own_proof_cures() {
         let text = reason.to_string();
         let named = format!("Not judged here ({cause}): transaction {}: ", answer.txid);
         assert!(text.starts_with(&named), "{text}");
-        assert!(
-            text.contains(
-                "present the same payment again with this transaction's own proof. No verdict on \
-                 the payment: do not pay a second time for it."
-            ),
-            "{text}"
-        );
+        let ends = format!("{ends}. No verdict on the payment: do not pay a second time for it.");
+        assert!(text.ends_with(&ends), "{text}");
     }
 }
 
@@ -457,4 +459,99 @@ fn the_rule_itself_on_every_row_of_the_stacks_coin_era_vectors() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A payment over a coin made before Genesis is not judged, naming that
+/// spend, however the payment writes the coin's transaction; one over a coin
+/// made at Genesis or after is judged. The same payments run on wasm32 in
+/// `tests/workerd`.
+#[tokio::test]
+async fn a_coin_made_before_genesis_is_not_judged() {
+    let answers = before_genesis::answers().await;
+    assert_eq!(answers.len(), 18);
+    for (name, got, want) in answers {
+        assert_eq!(got, want, "{name}");
+    }
+}
+
+/// A payment with an unproven transaction whose first output's script is a
+/// confiscation transaction's is not judged, naming that transaction, through
+/// every door.
+#[tokio::test]
+async fn a_payment_with_an_unproven_confiscation_transaction_is_not_judged() {
+    use payment::NOW;
+    let confiscation = [0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78];
+    let built = build(
+        &[Tx::proven(950_000), Tx::over(&[0])],
+        1,
+        &Spend::plain(&confiscation),
+    );
+    let case = built.case("an unproven confiscation transaction", Some(NOW));
+    let named = hex::encode(txid_at(&case.bytes, 1));
+    let answer = every_door(&case.bytes, 0, PRICE, &case.roots, Ok(case.tip), None).await;
+    let Err(bsv_middleware_core::PaymentVerdict::Unverifiable { reason }) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(
+        reason.node_answer().expect("a spend's answer").data(),
+        serde_json::json!({
+            "code": "ERR_NOT_JUDGED", "cause": "other", "txid": named, "input": 0
+        })
+    );
+}
+
+/// A coin of a proven confiscation transaction matures 1,000 blocks deep, and
+/// the check asks the header service for the tip that settles it: a coin that
+/// deep is judged by its script; one less deep is not judged, naming the
+/// spend; with no tip to be had the answer is the header service's.
+#[tokio::test]
+async fn a_coin_of_a_proven_confiscation_transaction_is_judged_by_the_tip() {
+    use bsv_middleware_core::PaymentVerdict;
+    const CONFISCATION: &[u8] = &[0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78];
+    const TRUE: &[u8] = &payment::ANY_ERA;
+    const FALSE: &[u8] = &[0x00];
+    for height in [800_000, 950_000] {
+        // The confiscation transaction, and the subject over its output 1.
+        let spends = |lock| {
+            let txs = [
+                proven(height, &[(0, CONFISCATION), (PRICE, lock)]),
+                over(&[(0, 1)], &[]),
+            ];
+            written(&txs, &[Entry::Whole(0), Entry::Whole(1)]).0
+        };
+        let ask = |built: payment::Built, tip| async move {
+            let case = built.case("a confiscation transaction's coin", None);
+            every_door(&case.bytes, 0, PRICE, &case.roots, tip, None).await
+        };
+        // The next block is the coin's 1,000th.
+        let deep = height + 999;
+        let class = |answer| class_of(&answer).to_string();
+        assert_eq!(class(ask(spends(TRUE), Ok(Some(deep))).await), "taken");
+        assert_eq!(class(ask(spends(FALSE), Ok(Some(deep))).await), "refused");
+        let named = hex::encode(txid_at(&spends(TRUE).bytes, 1));
+        for (tip, cause, server_side) in [
+            (Ok(Some(deep - 1)), "other", false),
+            (Ok(None), "needsTip", true),
+            (Err(()), "needsTip", true),
+        ] {
+            let answer = ask(spends(TRUE), tip).await;
+            let Err(PaymentVerdict::Unverifiable { reason }) = &answer else {
+                panic!("{height} {tip:?}: {answer:?}");
+            };
+            assert_eq!(
+                reason.node_answer().expect("a spend's answer").data(),
+                serde_json::json!({
+                    "code": "ERR_NOT_JUDGED", "cause": cause, "txid": named, "input": 0
+                }),
+                "{height} {tip:?}"
+            );
+            assert_eq!(reason.is_server_side(), server_side, "{height} {tip:?}");
+        }
+    }
+}
+
+/// The txid (display order) of the transaction written at `place`.
+fn txid_at(bytes: &[u8], place: usize) -> [u8; 32] {
+    let beef = bsv_sdk::transaction::Beef::from_binary(bytes).unwrap();
+    beef.txs()[place].txid().to_display_bytes()
 }

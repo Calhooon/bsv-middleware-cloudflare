@@ -46,7 +46,8 @@
 //! the transaction's height can lie before Genesis (`beforeGenesis`): no
 //! transaction its inputs reach, each line ended at the first a proof
 //! carries, is proven at Genesis or later. Neither is ever a taking, and the
-//! cure of both is that transaction with its own proof.
+//! cure of both is that transaction with its own proof, save for a payment
+//! whose transactions spend one coin twice, which no proof cures.
 //!
 //! NOT JUDGED here is no verdict on the payment: a host asks the wallet's
 //! door (the storage server's `internalizeAction`, which judges the payment
@@ -84,7 +85,7 @@ pub const BEFORE_GENESIS: &str = "beforeGenesis";
 pub const WORK_BUDGET: &str = "workBudget";
 /// `data.cause`: a run past the memory budget.
 pub const MEMORY_BUDGET: &str = "memoryBudget";
-/// `data.cause`: a lock time or a coinbase's depth that only a tip settles,
+/// `data.cause`: a lock time or a coin's depth that only a tip settles,
 /// with no tip.
 pub const NEEDS_TIP: &str = "needsTip";
 /// `data.cause`: anything else this check did not judge.
@@ -94,8 +95,8 @@ pub const OTHER: &str = "other";
 /// ([`coin_era::COIN_ERA_UNSETTLED`]): the cure.
 pub(crate) const ERA_UNSETTLED_TEXT: &str = "the coin's creator is not proven, and the eras its height can lie in read the coin differently: present the same payment again with the creator's proof, or once the creator is mined";
 /// What this check says of a refused transaction the payment shows is mined
-/// ([`OTHER`]): the cure.
-pub(crate) const MINED_TEXT: &str = "the payment shows this transaction mined, by a proof of it or of one that rests on it, and a rule for a transaction not yet mined does not refuse it: present the same payment again with this transaction's own proof";
+/// ([`OTHER`]): the cure, and the payment it does not cure.
+pub(crate) const MINED_TEXT: &str = "the payment shows this transaction mined, by a proof of it or of one that rests on it, and a rule for a transaction not yet mined does not refuse it: where this transaction's own proof is not in the payment, present the same payment again with it; a payment that spends a coin twice is not taken with any proof";
 /// What this check says of a transaction not proven that pays a script hash
 /// and whose height can lie before Genesis ([`BEFORE_GENESIS`]): the cure.
 pub(crate) const SCRIPT_HASH_BEFORE_GENESIS_TEXT: &str = "this transaction pays a script hash, an output refused from Genesis on, and its height can lie before Genesis: present the same payment again with this transaction's own proof";
@@ -195,6 +196,13 @@ pub(crate) fn other_readings_run() -> u64 {
 #[cfg(test)]
 pub(crate) fn other_work_spent() -> u64 {
     OTHER_WORK.with(Cell::get)
+}
+
+/// `chain`'s parameters as this check judges under them: a coin proven before
+/// Genesis is not judged ([`BEFORE_GENESIS`]). The one place the setting is
+/// made; whatever the host's parameters say of it, it is on.
+pub(crate) fn judging(chain: ChainParams) -> ChainParams {
+    chain.with_pre_genesis_coins_not_judged(true)
 }
 
 /// What the check settles on: the spend's height and era, and what the
@@ -457,21 +465,23 @@ impl Bundle {
     }
 
     /// Whether only a tip settles something here: an unproven transaction
-    /// with a lock time in force, or a proven coinbase beside an unproven
-    /// transaction.
+    /// with a lock time in force, or a proven transaction whose coins mature
+    /// by depth (a coinbase, a confiscation transaction) beside an unproven
+    /// one.
     pub(crate) fn needs_tip(&self) -> bool {
-        let coinbase = self.0.values().any(|h| {
+        let matures = self.0.values().any(|h| {
             h.proven.is_some()
-                && h.tx.inputs().len() == 1
-                && h.tx.inputs()[0].source_output_index == u32::MAX
-                && h.tx.inputs()[0].source_txid.is_none_or(|t| t.is_null())
+                && (is_confiscation(&h.tx)
+                    || h.tx.inputs().len() == 1
+                        && h.tx.inputs()[0].source_output_index == u32::MAX
+                        && h.tx.inputs()[0].source_txid.is_none_or(|t| t.is_null()))
         });
         let timed = self.0.values().any(|h| {
             h.proven.is_none()
                 && h.tx.lock_time() != 0
                 && h.tx.inputs().iter().any(|i| i.sequence != u32::MAX)
         });
-        timed || (coinbase && self.has_unproven())
+        timed || (matures && self.has_unproven())
     }
 
     /// Every transaction's creator: proven at its proof's height, or
@@ -512,6 +522,17 @@ impl Bundle {
         }
         done
     }
+}
+
+/// Whether `tx` is a confiscation transaction: its first output's script
+/// begins `OP_FALSE OP_RETURN "cftx"`, the reader's own rule.
+fn is_confiscation(tx: &Transaction) -> bool {
+    tx.outputs().first().is_some_and(|output| {
+        output
+            .locking_script
+            .to_binary()
+            .starts_with(&[0x00, 0x6a, 0x04, b'c', b'f', b't', b'x'])
+    })
 }
 
 /// The rule's answer on one input.

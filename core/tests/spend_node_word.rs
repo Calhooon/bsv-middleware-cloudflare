@@ -1,5 +1,5 @@
 //! The full check runs an unproven spend under the node's standard word of
-//! the spend's era (mainnet's parameters), with the door's per-stack memory
+//! the spend's era (mainnet's parameters), with the door's memory
 //! budget (`DEFAULT_STACK_MEMORY_LIMIT`) on the node's count: an unlocking
 //! script must be push-only at a transaction version of 1 or below alone
 //! (the Chronicle era relaxes it above); the Chronicle opcodes run for a
@@ -156,7 +156,7 @@ async fn arithmetic_is_held_to_the_standard_number_length_and_storage_to_the_bud
     let word = verify(&bytes, root).await.unwrap_err();
     assert!(spend_refused(&word).contains("number overflow"), "{word:?}");
     // An element's storage past the budget is declined: not judged.
-    let (bytes, root) = payment(doubling(20, &[0x75, 0x51]), 1, vec![]);
+    let (bytes, root) = payment(doubling(24, &[0x75, 0x51]), 1, vec![]);
     let word = verify(&bytes, root).await.unwrap_err();
     assert!(word.is_memory_decline(), "{word:?}");
     assert!(matches!(
