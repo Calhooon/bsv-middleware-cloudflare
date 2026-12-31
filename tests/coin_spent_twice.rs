@@ -234,6 +234,12 @@ fn answer<T>(result: Result<T, PaymentVerifyError>) -> Answer {
         }
         _ => None,
     };
+    // No proof cures a coin spent twice, and this answer offers none.
+    if cause == Some("other") {
+        let text = error.to_string();
+        assert!(text.contains("the payment shows this transaction mined"));
+        assert!(!text.contains("present the same payment"), "{text}");
+    }
     Some((status, code, cause))
 }
 

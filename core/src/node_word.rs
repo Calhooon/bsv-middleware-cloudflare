@@ -95,8 +95,9 @@ pub const OTHER: &str = "other";
 /// ([`coin_era::COIN_ERA_UNSETTLED`]): the cure.
 pub(crate) const ERA_UNSETTLED_TEXT: &str = "the coin's creator is not proven, and the eras its height can lie in read the coin differently: present the same payment again with the creator's proof, or once the creator is mined";
 /// What this check says of a refused transaction the payment shows is mined
-/// ([`OTHER`]): the cure.
-pub(crate) const MINED_TEXT: &str = "the payment shows this transaction mined, by a proof of it or of one that rests on it, and a rule for a transaction not yet mined does not refuse it: present the same payment again with this transaction's own proof";
+/// ([`OTHER`]). It offers no cure: where the payment spends a coin twice no
+/// proof is one.
+pub(crate) const MINED_TEXT: &str = "the payment shows this transaction mined, by a proof of it or of one that rests on it, and a rule for a transaction not yet mined does not refuse it";
 /// What this check says of a transaction not proven that pays a script hash
 /// and whose height can lie before Genesis ([`BEFORE_GENESIS`]): the cure.
 pub(crate) const SCRIPT_HASH_BEFORE_GENESIS_TEXT: &str = "this transaction pays a script hash, an output refused from Genesis on, and its height can lie before Genesis: present the same payment again with this transaction's own proof";
