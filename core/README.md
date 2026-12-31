@@ -14,24 +14,30 @@ The SDK requirement is bsv-rs 0.12.3 (caret: 0.12.3 or a later 0.12 patch), and 
 Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
 A script declined under a work bound the host names is the host's `Unverifiable` with
 `WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
-The crates set no work bound themselves. The run of each script is allowed
-`DEFAULT_STACK_MEMORY_LIMIT` bytes of memory: 16,000,000 on wasm32, 32,000,000 on a 64-bit target. A host
-that needs another figure names it with `verify_brc29_payment_stream_with_memory_limit`.
+The crates set no work bound themselves. The run of each script is allowed `DEFAULT_STACK_MEMORY_LIMIT` bytes of memory:
+16,000,000 on wasm32, 32,000,000 on a 64-bit target. The default is a million instructions' worth, in the unit the
+library counts an instruction in on that target; a host that needs a figure that does not move with the library names
+its own (`memory_limit`), with `verify_brc29_payment_stream_with_memory_limit`.
 
 - A larger payment goes with a named memory figure: the figure covers a script's instructions and the copies a signature
   check makes of it, so a host that raises `payment_bytes_limit` names `memory_limit` in the same call.
 - A figure named on an earlier line covers more on this one (it bounded each stack; it is now one budget for both
   stacks, a step's working memory, both scripts' instructions and those copies): measure your own payments again before you
   keep a figure or raise a size.
-- What one run allocates. By the key library's own bound, at most three times the memory figure, twice the scripts'
-  bytes, 17 times the transaction's bytes and 163,840 bytes more. At the default and the largest payment read by
-  default (614,400 bytes) that is 59,837,440 bytes in a Worker and 107,837,440 on a 64-bit host. The library states the
-  bound for 64-bit targets and gives no figure for wasm32: the 64-bit bound is the one that holds there.
-- Either figure raised raises that sum. A byte more of `memory_limit` adds 3 bytes to it, a byte more of
-  `payment_bytes_limit` 19.
-- What is left is for everything else. Of an isolate's 128,000,000 bytes that sum leaves 68,162,560 for the payment as
-  the door itself reads it, every other payment held at that moment and the host's own state: measure your own payments
-  before you raise either figure or admit many at once.
+- What one run holds on a 64-bit host. The published key library states a bound for 64-bit targets (its changelog,
+  `[0.12.3]`): judging a spend holds at most `3 * B + 2 * S + 17 * T + 160 KiB` of heap, where `B` is the memory budget,
+  `S` the bytes of script, `T` the bytes of the transactions handed in, and 160 KiB is 163,840 bytes. At a 64-bit host's
+  default and the largest payment read by default (614,400 bytes, counted whole as `S` and as `T`) that is 107,837,440
+  bytes for one run. In that formula a byte more of `memory_limit` adds 3 bytes, a byte more of `payment_bytes_limit`
+  19.
+- What is held in a Worker (wasm32). The published library states its bound for 64-bit targets and none for wasm32. What
+  this repository's checks hold in a Worker is the budget: the default there is 16,000,000 bytes, and at the largest
+  payment a run the library counts at that figure is judged and one it counts a byte over is declined. They hold no
+  figure for what a run allocates there. The 64-bit formula worked with a Worker's default gives 59,837,440 bytes: a
+  guide for a host's own measure, not a bound.
+- What is left is for everything else. Beside a run, a host holds the payment as the door itself reads it, every other
+  payment held at that moment and its own state: measure your own payments, on your own target, before you raise either
+  figure or admit many at once.
 
 A script this host declines memory for under that budget is **not judged**: the
 budget is the host's memory bound, not a rule of the chain, and the answer is no
@@ -42,7 +48,8 @@ payment itself or one of its ancestors (bsv-rs runs the scripts of a transaction
 only when it carries no merkle path of its own), and its input (from the payer's own
 bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the budget in force at the door;
 `PaymentVerdict::is_memory_decline()` names it. Its text (`reason.to_string()`) is
-the description to give the payer, with the way out:
+the description to give the payer, with the way out (here at a 64-bit target's default;
+on wasm32 the default's figure is 16000000):
 
 > Not judged: this host declined memory for the script of input 1 of transaction
 > \<txid\>, an unproven transaction in this payment's BEEF (the payment itself or one

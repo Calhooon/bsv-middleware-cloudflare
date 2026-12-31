@@ -27,11 +27,12 @@ pub const INSTRUCTION: usize = size_of::<ScriptChunk>();
 /// What the library counts for one element beside its bytes.
 const ELEMENT: usize = 32;
 
-/// What the key library allocates at most between a call that runs a script and
-/// its return, by its changelog's `[0.12.3]`: "at most `3 * B + 2 * S + 17 * T +
-/// 160 KiB` of heap on 64-bit targets, where `S` is the bytes of script and `T`
-/// the bytes of the transaction(s) handed in", `B` the memory budget. It gives no
-/// figure for wasm32, where the same bound is held to.
+/// The key library's formula for 64-bit targets, worked for a budget and a
+/// payment counted whole as script and as transaction. Its changelog's
+/// `[0.12.3]`: "at most `3 * B + 2 * S + 17 * T + 160 KiB` of heap on 64-bit
+/// targets, where `S` is the bytes of script and `T` the bytes of the
+/// transaction(s) handed in", `B` the memory budget. The published library
+/// states no bound for wasm32: there the sum is arithmetic, not a bound.
 fn allocated_at_most(budget: usize, payment: usize) -> usize {
     let (a_budget, a_script, a_transaction, fixed) = (3, 2, 17, 163_840);
     a_budget * budget + (a_script + a_transaction) * payment + fixed
@@ -465,8 +466,9 @@ pub async fn checks() -> Vec<Check> {
         format!("{taken:?}, {word:?}"),
     );
 
-    // The figures of the READMEs: a run at the default beside the largest
-    // payment, what a byte more of either adds, and the rest of an isolate.
+    // Arithmetic, nothing measured: this target's default, the library's
+    // formula for 64-bit targets worked with it and the largest payment, and
+    // what a byte more of either adds. On wasm32 the sum is no bound.
     let most = allocated_at_most(budget, DEFAULT_PAYMENT_BYTES_LIMIT);
     let (figure, holds) = if INSTRUCTION == 16 {
         (
@@ -481,7 +483,7 @@ pub async fn checks() -> Vec<Check> {
         allocated_at_most(budget, DEFAULT_PAYMENT_BYTES_LIMIT + 1) - most,
     );
     check(
-        "the default, and what one run allocates at most beside the largest payment".into(),
+        "the default, and the 64-bit formula worked with it and the largest payment".into(),
         budget == figure && holds && of_a_byte == (3, 19),
         format!("{budget}, {most}, {of_a_byte:?}"),
     );

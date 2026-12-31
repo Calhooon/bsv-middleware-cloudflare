@@ -388,7 +388,8 @@ fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
 /// The memory, in bytes, a script's run is allowed unless the host names
 /// another figure, whatever the payment's length: what the key library counts
 /// for a million instructions. That is 16,000,000 on wasm32, a Worker's target,
-/// and 32,000,000 on a 64-bit one.
+/// and 32,000,000 on a 64-bit one. A host that needs a figure that does not
+/// move with the library names its own.
 ///
 /// The figure is one budget for what is counted of a script's run: both
 /// stacks, a step's working memory, the copies a signature check makes of the
