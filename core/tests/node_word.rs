@@ -306,7 +306,9 @@ async fn a_parent_by_id_alone_is_not_judged_at_every_door() {
 }
 
 /// The two answers a transaction's own proof cures: each names the
-/// transaction, no input, and that remedy, on the wallet server's wire.
+/// transaction and no input, on the wallet server's wire. The text of the
+/// second names that remedy; the first's, given to a payment that spends a coin
+/// twice as well, names none.
 #[tokio::test]
 async fn the_two_answers_a_transactions_own_proof_cures() {
     let held = std::cell::RefCell::new(Vec::new());
@@ -334,14 +336,16 @@ async fn the_two_answers_a_transactions_own_proof_cures() {
         }
     })
     .await;
-    for (name, cause) in [
+    for (name, cause, ends) in [
         (
             "a refused ancestor that a proven parent of the payment rests on",
             "other",
+            "and a rule for a transaction not yet mined does not refuse it",
         ),
         (
             "an ancestor pays a script hash, its coin proven before Genesis",
             "beforeGenesis",
+            "present the same payment again with this transaction's own proof",
         ),
     ] {
         let held = held.borrow();
@@ -356,13 +360,8 @@ async fn the_two_answers_a_transactions_own_proof_cures() {
         let text = reason.to_string();
         let named = format!("Not judged here ({cause}): transaction {}: ", answer.txid);
         assert!(text.starts_with(&named), "{text}");
-        assert!(
-            text.contains(
-                "present the same payment again with this transaction's own proof. No verdict on \
-                 the payment: do not pay a second time for it."
-            ),
-            "{text}"
-        );
+        let ends = format!("{ends}. No verdict on the payment: do not pay a second time for it.");
+        assert!(text.ends_with(&ends), "{text}");
     }
 }
 
