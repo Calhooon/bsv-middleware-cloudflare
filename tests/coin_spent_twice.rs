@@ -234,11 +234,14 @@ fn answer<T>(result: Result<T, PaymentVerifyError>) -> Answer {
         }
         _ => None,
     };
-    // No proof cures a coin spent twice, and this answer offers none.
+    // No proof cures a coin spent twice, and this answer says so.
     if cause == Some("other") {
         let text = error.to_string();
         assert!(text.contains("the payment shows this transaction mined"));
-        assert!(!text.contains("present the same payment"), "{text}");
+        assert!(
+            text.contains("a payment that spends a coin twice is not taken with any proof"),
+            "{text}"
+        );
     }
     Some((status, code, cause))
 }
@@ -357,6 +360,17 @@ async fn a_payment_that_spends_a_coin_twice_is_not_taken() {
                 "{}, written {order:?}: {refused:?}",
                 shape.name
             );
+            // The text's word: presented again with the own proof of any
+            // ancestor that lacks it, the one named among them, it is not taken.
+            for k in 0..shape.txs.len() - 1 {
+                if refused.2 == Some("other") && !shape.txs[k].0 {
+                    let mut with = shape.txs.clone();
+                    with[k].0 = true;
+                    let again = payment(&with, shape.locked.as_ref(), &order);
+                    let again = every_door(&again, shape.work_limit).await;
+                    assert!(again.is_some(), "{}, {order:?}, {k}: taken", shape.name);
+                }
+            }
             let once = every_door(&payment(&once, None, &order), None).await;
             assert_eq!(once, None, "{}, written {order:?}: spent once", shape.name);
             met.insert(refused);
@@ -366,4 +380,29 @@ async fn a_payment_that_spends_a_coin_twice_is_not_taken() {
         println!("{}: {answers:?}", shape.name);
     }
     assert_eq!(met, named, "each answer named is met");
+}
+
+/// The other half of that text: a payment that spends each coin once, answered
+/// so for a transaction whose own proof it does not hold, is taken when the
+/// same payment is presented again with that proof, in every order.
+#[tokio::test]
+async fn the_same_payment_with_the_named_transactions_own_proof_is_taken() {
+    // A push of one byte written longer than it need be: a script refused of a
+    // transaction not yet mined, and one a block may hold.
+    let locked = Some((0, vec![0x01, 0x01]));
+    let mut txs = vec![
+        (true, vec![Outside(1)]),
+        (false, vec![Of(0, 0)]),
+        (true, vec![Of(1, 0)]),
+        (false, vec![Of(1, 1), Of(2, 0)]),
+    ];
+    for order in orders(txs.len()) {
+        txs[1].0 = false;
+        let without = every_door(&payment(&txs, locked.as_ref(), &order), None).await;
+        let other = Some((422, "ERR_NOT_JUDGED", Some("other")));
+        assert_eq!(without, other, "written {order:?}");
+        txs[1].0 = true;
+        let with = every_door(&payment(&txs, locked.as_ref(), &order), None).await;
+        assert_eq!(with, None, "written {order:?}: with its own proof");
+    }
 }

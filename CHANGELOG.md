@@ -31,9 +31,10 @@ Both crates move to the key library's 0.12 line.
   again; 422 `ERR_NOT_JUDGED` (`other`) where the payment shows that transaction mined, by a proof of it or of one that
   rests on it; 422 `ERR_PAYMENT_MEMORY` where a script past the memory budget is met first, or 422 `ERR_PAYMENT_WORK`
   where one past a work limit the host names is. Another fault met first keeps its own answer.
-- The text of one answer: 422 `ERR_NOT_JUDGED` (`other`), given where the payment shows the transaction it names mined, ends
-  "and a rule for a transaction not yet mined does not refuse it". It names no cure. Its status, its code and its fields
-  are as they were.
+- The text of one answer: 422 `ERR_NOT_JUDGED` (`other`), given where the payment shows the
+  transaction it names mined, says "where this transaction's own proof is not in the payment,
+  present the same payment again with it; a payment that spends a coin twice is not taken with any proof".
+  Its status, its code and its fields are as they were.
 - Where two proofs of a payment carry one transaction, its coins are judged at the height of the last.
 - A work limit a host names stays the host's. Each byte a script pushes is charged to it, each signature check at least
   188 units, `OP_ROLL` its depth and `OP_IFDUP` the bytes it reads: a one-input P2PKH spend is 694 units. A host

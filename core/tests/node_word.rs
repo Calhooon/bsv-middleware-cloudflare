@@ -306,9 +306,9 @@ async fn a_parent_by_id_alone_is_not_judged_at_every_door() {
 }
 
 /// The two answers a transaction's own proof cures: each names the
-/// transaction and no input, on the wallet server's wire. The text of the
-/// second names that remedy; the first's, given to a payment that spends a coin
-/// twice as well, names none.
+/// transaction, no input, and that remedy, on the wallet server's wire. The
+/// first, given to a payment that spends a coin twice as well, says that no
+/// proof has such a payment taken.
 #[tokio::test]
 async fn the_two_answers_a_transactions_own_proof_cures() {
     let held = std::cell::RefCell::new(Vec::new());
@@ -340,7 +340,7 @@ async fn the_two_answers_a_transactions_own_proof_cures() {
         (
             "a refused ancestor that a proven parent of the payment rests on",
             "other",
-            "and a rule for a transaction not yet mined does not refuse it",
+            "and a rule for a transaction not yet mined does not refuse it: where this transaction's own proof is not in the payment, present the same payment again with it; a payment that spends a coin twice is not taken with any proof",
         ),
         (
             "an ancestor pays a script hash, its coin proven before Genesis",

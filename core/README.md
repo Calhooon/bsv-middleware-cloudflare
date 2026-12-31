@@ -279,7 +279,9 @@ header is asked. The check never rewrites a payer's bytes. The same holds at `ve
    transaction that the payment's own proofs show is mined, itself or by one that rests on it, is `NotJudged` (`other`);
    one that pays a script hash is refused where every height it can have is at or past Genesis, else `NotJudged`
    (`beforeGenesis`). Both name the transaction and no input: present the same payment again with that transaction's own
-   proof. A payment whose transactions spend one coin twice is not taken, and no proof cures it: it is answered by the
+   proof. The text of the first (`other`) says: "where this transaction's own proof is not in the payment, present the
+   same payment again with it; a payment that spends a coin twice is not taken with any proof".
+   A payment whose transactions spend one coin twice is not taken, and no proof cures it: it is answered by the
    first fault met, `SpendRefused` or `NotJudged` (`other`) of the transaction that spends the coin again, or the word of
    a fault met before it.
 

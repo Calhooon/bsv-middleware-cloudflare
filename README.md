@@ -943,7 +943,9 @@ the payment spends a coin twice (below). A refusal is of a transaction not yet m
 | pays a script hash, and rests on a transaction proven at Genesis or later | refused, `ERR_SPEND_REFUSED` |
 | either of the first two, given with its own proof | judged by that proof: its scripts are not run |
 
-The payer sends the same payment again with that transaction's own proof, and makes no new payment.
+The payer sends the same payment again with that transaction's own proof, and makes no new payment. The text of the first
+(`other`) says: "where this transaction's own proof is not in the payment, present the same payment again with it; a
+payment that spends a coin twice is not taken with any proof".
 
 A payment whose transactions spend one coin twice is not taken, and no proof cures it. It is answered by the first fault
 the check meets: 400 `ERR_PAYMENT_INVALID` (`data.code` `ERR_SPEND_REFUSED`) for the transaction that spends the coin
